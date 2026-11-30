@@ -250,6 +250,13 @@ export const zh = {
   "wbStats.usage.keys.caption": "每条是一次网关请求：token 数 / 请求次数 / 占比。\n数据来自网关请求日志的 keyId —— 升级前的历史条目没有这个字段，单列在最后一行。",
   "wbStats.usage.keys.empty": "这个时间窗口内没有带密钥的请求",
   "wbStats.usage.keys.emptyHint": "密钥用量从升级后开始记录；也可能是这段时间的调用都没带 Key（本地直连）。",
+  // 「按密钥」视图内部的文案（聚合层的三个特殊行 + 两个控件）
+  "wbStats.usage.keys.reread": "重新读取日志",
+  "wbStats.usage.keys.requests": "{count} 次",
+  "wbStats.usage.keys.anonymous": "无密钥调用",
+  "wbStats.usage.keys.legacy": "（升级前的历史条目）",
+  "wbStats.usage.keys.crossScope": "{scope} 的密钥（{id}）",
+  "wbStats.usage.keys.scope.unified": "统一网关",
   "wbStats.usage.view.credits": "积分",
 
   // 视图参数条（每页唯一：窗口 + 合并）
@@ -274,6 +281,8 @@ export const zh = {
   "wbStats.usage.chart.table": "表格",
   "wbStats.usage.chart.viewToggleAria": "图表与表格切换",
   "wbStats.usage.chart.export": "导出为图片",
+  "wbStats.usage.chart.exportRange": "范围：{value}",
+  "wbStats.usage.chart.exportedAt": "导出时间：{value}",
 
   // 趋势视图
   "wbStats.usage.trend.total": "区间总 Token",
@@ -291,7 +300,8 @@ export const zh = {
   "wbStats.usage.trend.cumulativeTitle": "累计消耗曲线",
   "wbStats.usage.trend.donutTitle": "模型占比",
   "wbStats.usage.trend.heatmapTitle": "使用时段分布",
-  "wbStats.usage.trend.heatmapDesc": "越亮 = 该时段越忙（相对强度，非绝对量）",
+  "wbStats.usage.trend.heatmapDescAll": "全时段 · 越亮 = 该时段越忙（相对强度，非绝对量；不随窗口变化）",
+  "wbStats.usage.trend.heatmapDescSpan": "最近 {days} 天 · 越亮 = 该时段越忙（相对强度，非绝对量；不随窗口变化）",
   "wbStats.usage.trend.heatmapAria": "一周七天 × 24 小时的使用强度热力图",
   "wbStats.usage.trend.totalSegment": "合计",
   // 网关逐日图（**独立小图**，不并进主堆叠柱 —— 见 TokenStatsPage 文件头「为什么」）。
@@ -330,6 +340,8 @@ export const zh = {
   "wbStats.usage.credits.in": "区间入账",
   "wbStats.usage.credits.out": "区间消耗",
   "wbStats.usage.credits.expiring": "即将过期",
+  "wbStats.usage.credits.expiringHint": "7 天内 · 最早 {days} 天后",
+  "wbStats.usage.credits.expiringNone": "7 天内无到期",
   // 「可用积分合计」的副标题（原型 `statTile("可用积分合计", …, `${allAcc.length} 个账号`)`）。
   // 两平台的积分视图共用这一条 —— 只写一个裸数字（改造前的写法）看不出它是什么。
   "wbStats.usage.credits.accountsHint": "{count} 个账号",
@@ -340,6 +352,8 @@ export const zh = {
   "wbStats.usage.credits.expiryDesc": "未来 30 天",
   "wbStats.usage.credits.expiryAria": "未来 30 天积分到期分布",
   "wbStats.usage.credits.flowTitle": "积分流水",
+  "wbStats.usage.credits.flowNote": "当前窗口 · 按时间倒序",
+  "wbStats.usage.credits.flowNoteRetained": "当前窗口 · 按时间倒序 · 仅保留最近 {days} 天",
   "wbStats.usage.credits.colTime": "时间",
   "wbStats.usage.credits.colAccount": "账号",
   "wbStats.usage.credits.colAmount": "变动",
@@ -354,10 +368,12 @@ export const zh = {
   "wbStats.usage.caption.cumulative": "区间累计 {total}（单日峰值 {peak}）",
   "wbStats.usage.caption.balance": "{first} → {last}（回推值；基线 {baseline}，非 0）",
   "wbStats.usage.caption.balanceZero": "{first} → {last}（回推值）",
+  "wbStats.usage.caption.balancePast": "{first} → {last}（回推值；末值 = 当前余额，不是窗口末日的余额；基线 {baseline}，非 0）",
+  "wbStats.usage.caption.balancePastZero": "{first} → {last}（回推值；末值 = 当前余额，不是窗口末日的余额）",
   "wbStats.usage.caption.scatterAxis": "横轴 = 记录数",
   "wbStats.usage.caption.singleSide": "入账明细不可得，仅画消耗侧",
   // 网关逐日图：**恒披露覆盖率** —— 历史只覆盖 App 运行过的日子，未记录日不是 0。
-  "wbStats.usage.caption.gateway": "网关独立记录 · 已记录 {recorded}/{total} 天，未记录日按 0 计",
+  "wbStats.usage.caption.gateway": "网关独立记录 · 已记录 {recorded}/{total} 天，未记录日不等于 0",
   "wbStats.usage.caption.gatewayLower": "{n} 天为下界",
 
   // 空态（四要素含出口）

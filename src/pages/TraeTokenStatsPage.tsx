@@ -1,5 +1,5 @@
 /**
- * 「用量」· **Token 视图**（Trae 分区）：趋势 / 模型 —— 与 WorkBuddy **同一套骨架与图表**。
+ * 「用量」· **Token 视图**（Trae 分区）：趋势 / 模型 / 密钥 —— 与 WorkBuddy **同一套骨架与图表**。
  *
  * ## 严格按原型实现（用户 2026-10-12 要求）
  *
@@ -79,6 +79,7 @@ import { normalizeTraeGatewayLogs } from "@/lib/trae-gateway";
 import { useCachedResource } from "@/lib/use-cached-resource";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { useScope } from "@/lib/use-scope";
+import type { UsageTokenView } from "@/lib/usage-tabs";
 import {
   dailyModelSeries,
   heatmapMatrix,
@@ -86,8 +87,8 @@ import {
 } from "@/lib/usage-charts";
 import { usageWindowDays, usageWindowSpanDays, type UsageWindow } from "@/lib/usage-window";
 
-/** 本页承载的视图（积分视图在 `TraeCreditsPage`）。与原型 `tabs` 的前两项同名。 */
-export type TraeUsageView = "trend" | "models" | "keys";
+/** 本页承载的视图（积分视图在 `TraeCreditsPage`）。类型定义在 `lib/usage-tabs.ts`。 */
+export type TraeUsageView = UsageTokenView;
 
 /** 「按密钥」取数（Trae：网关日志 + 密钥名）。模块级 ⇒ 引用稳定。 */
 async function loadTraeKeyUsage() {
@@ -104,13 +105,13 @@ async function loadTraeKeyUsage() {
 /**
  * 「用量 · Token」视图（Trae 分区）。
  *
- * `range` / `combineAll` 受控；`view` 决定画趋势还是模型。
+ * `range` / `combineAll` 受控；`view` 决定画趋势 / 模型 / 密钥。
  */
 export default function TraeTokenStatsPage({
   view = "trend",
   viewWindow,
   combineAll,
-}: { view?: TraeUsageView } & UsageViewProps) {
+}: { view?: UsageTokenView } & UsageViewProps) {
   const t = useT();
   const [region] = useScope("trae");
   const scope = scopeOf("trae", region);
@@ -153,6 +154,24 @@ export default function TraeTokenStatsPage({
     [source, viewWindow],
   );
   const matrix = useMemo(() => (source ? heatmapMatrix(source.hours) : null), [source]);
+
+  /* ★ 2026-11-30：「密钥」是**独立数据源**（网关请求日志），在统计的加载 / 失败 /
+     空窗口守卫**之前**返回 —— 统计接口挂了也不该让按密钥排行跟着不可用。
+     此前它挂在空窗口分支之后：`summary.records === 0` 时只显示「暂无数据」，
+     用户根本看不到密钥排行。 */
+  if (view === "keys") {
+    return (
+      <KeysView
+        window={viewWindow}
+        selfScope="trae"
+        loader={loadTraeKeyUsage}
+        title={t("wbStats.usage.keys.title")}
+        caption={t("wbStats.usage.keys.caption")}
+        emptyTitle={t("wbStats.usage.keys.empty")}
+        emptyHint={t("wbStats.usage.keys.emptyHint")}
+      />
+    );
+  }
 
   /* ⚠️ 加载 / 失败态不带页头与页容器：页头由上层 `UsagePage` 统一渲染。 */
   if (loading && !stats) {
@@ -219,24 +238,13 @@ export default function TraeTokenStatsPage({
           }
         />
       ) : view === "models" ? (
-        <ModelsView slices={slices} onRefresh={() => void refresh()} />
-      ) : view === "keys" ? (
-        <KeysView
-          window={viewWindow}
-          selfScope="trae"
-          loader={loadTraeKeyUsage}
-          title={t("wbStats.usage.keys.title")}
-          caption={t("wbStats.usage.keys.caption")}
-          emptyTitle={t("wbStats.usage.keys.empty")}
-          emptyHint={t("wbStats.usage.keys.emptyHint")}
-        />
+        <ModelsView slices={slices} viewWindow={viewWindow} onRefresh={() => void refresh()} />
       ) : (
         <TrendView
           columns={columns}
           slices={slices}
           matrix={matrix}
           accounts={accounts.length}
-          summaryTotal={summary?.total ?? 0}
           viewWindow={viewWindow}
           scopeName={combineAll ? t("shared.region.combine.all") : scopeLabel(t, scope)}
         />
@@ -266,7 +274,6 @@ function TrendView({
   slices,
   matrix,
   accounts,
-  summaryTotal,
   viewWindow,
   scopeName,
 }: {
@@ -274,12 +281,13 @@ function TrendView({
   slices: ReturnType<typeof modelSlices>;
   matrix: ReturnType<typeof heatmapMatrix> | null;
   accounts: number;
-  summaryTotal: number;
   viewWindow: UsageWindow;
   scopeName: string;
 }) {
   const t = useT();
   const windowLabel = useUsageWindowLabel();
+  /** 后端 `days` 是「现在往前 N×24h」的滚动窗口，活跃账号只能按这个口径统计（见 tile 注释）。 */
+  const accountSpanDays = usageWindowSpanDays(viewWindow);
 
   const total = columns.reduce((sum, column) => sum + column.total, 0);
   /* 日均的分母是**窗口天数**（不是「有数据的天数」）—— 与 WB 的 A1-3 同一口径。 */
@@ -300,12 +308,16 @@ function TrendView({
 
   /* 四枚统计卡 = 原型 `statTile` 的区间总 Token / 日均 / 峰值 / **活跃账号**。
      ⚠️ 原型第 4 枚是「活跃账号」—— WB 侧**没有账号维度**，用「模型数」替代（已登记）；
-     Trae 有 `accounts` ⇒ **按原型原样**用「活跃账号」。这是数据差异，不是做法差异。 */
+     Trae 有 `accounts` ⇒ **按原型原样**用「活跃账号」。这是数据差异，不是做法差异。
+     ★ 2026-11-30：总量改用 `columns` 求和（**日历窗口**口径）。后端 `summary.total`
+     是「now - N×24h」的滚动总和，窗口起点在昨天时会把昨天的一部分算进来 ——
+     于是「tile 恒大于图中之和」。活跃账号同理只有滚动口径（后端无逐日账号维度），
+     故不改数、在 hint 里写明跨度。 */
   const tiles: StatTile[] = [
     {
       icon: MessagesSquare,
       label: t("wbStats.usage.trend.total"),
-      value: compactTokens(summaryTotal),
+      value: compactTokens(total),
       hint: windowLabel(viewWindow),
     },
     {
@@ -324,7 +336,7 @@ function TrendView({
       icon: Users,
       label: t("trae.stats.token.summary.activeAccounts"),
       value: exactTokens(accounts),
-      hint: scopeName,
+      hint: `${scopeName} · ${t("trae.stats.token.activeAccountsHint", { days: accountSpanDays })}`,
     },
   ];
 
@@ -337,6 +349,7 @@ function TrendView({
           title={t("wbStats.usage.trend.stackedTitle")}
           caption={t("wbStats.usage.trend.stackedDesc")}
           ariaLabel={t("wbStats.usage.trend.stackedAria")}
+          exportRange={windowLabel(viewWindow)}
         >
           <StackedDailyBar columns={columns} />
         </ChartFrame>
@@ -348,6 +361,7 @@ function TrendView({
             title={t("wbStats.usage.trend.cumulativeTitle")}
             caption={cumulativeCaption(t, cumulative[cumulative.length - 1].value, peakDelta)}
             ariaLabel={t("wbStats.usage.trend.cumulativeTitle")}
+            exportRange={windowLabel(viewWindow)}
           >
             <CumulativeArea points={cumulative} />
           </ChartFrame>
@@ -357,6 +371,7 @@ function TrendView({
             title={t("wbStats.usage.trend.donutTitle")}
             caption={`${exactTokens(slices.length)} · ${compactTokens(total)}`}
             ariaLabel={t("wbStats.usage.trend.donutTitle")}
+            exportRange={windowLabel(viewWindow)}
           >
             <ModelDonut slices={slices} size={150} />
           </ChartFrame>
@@ -366,7 +381,9 @@ function TrendView({
       {heatmapHasData && matrix ? (
         <ChartFrame
           title={t("wbStats.usage.trend.heatmapTitle")}
-          caption={t("wbStats.usage.trend.heatmapDesc")}
+          /* 热力图只有「周 × 小时」槽位、没有逐日维度 ⇒ **无法**按视图窗口切片；
+             图注必须写明它统计的是取数跨度，否则会被读成「当前窗口的时段分布」。 */
+          caption={t("wbStats.usage.trend.heatmapDescSpan", { days: accountSpanDays })}
           ariaLabel={t("wbStats.usage.trend.heatmapAria")}
           exportable={false}
         >
@@ -381,12 +398,15 @@ function TrendView({
 
 function ModelsView({
   slices,
+  viewWindow,
   onRefresh,
 }: {
   slices: ReturnType<typeof modelSlices>;
+  viewWindow: UsageWindow;
   onRefresh: () => void;
 }) {
   const t = useT();
+  const windowLabel = useUsageWindowLabel();
   const total = slices.reduce((sum, slice) => sum + slice.value, 0);
   const top = slices[0];
 
@@ -425,6 +445,7 @@ function ModelsView({
         title={t("wbStats.usage.models.donutTitle")}
         caption={`${exactTokens(slices.length)} · ${compactTokens(total)}`}
         ariaLabel={t("wbStats.usage.models.donutTitle")}
+        exportRange={windowLabel(viewWindow)}
       >
         <ModelDonut slices={slices} />
       </ChartFrame>

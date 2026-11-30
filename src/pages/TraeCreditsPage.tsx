@@ -54,7 +54,7 @@ import { CreditExpiryBars } from "@/components/usage/credit-expiry-bars";
 import { formatCredits } from "@/components/usage/format";
 import { ModelDonut } from "@/components/usage/model-donut";
 import { StatTiles, type StatTile } from "@/components/usage/stat-tiles";
-import type { UsageViewProps } from "@/components/usage/view-param-bar";
+import { useUsageWindowLabel, type UsageViewProps } from "@/components/usage/view-param-bar";
 import * as api from "@/lib/api";
 import { balanceCaption } from "@/lib/chart-caption";
 import { displayText } from "@/lib/display-text";
@@ -70,7 +70,7 @@ import type { TraeRegionId, TraeTokenScope, TraeTokenStatistics } from "@/lib/tr
 import { useCachedResource } from "@/lib/use-cached-resource";
 import { useTraeVariant } from "@/lib/use-trae-variant";
 import { balanceCurve, expiryBuckets } from "@/lib/usage-charts";
-import { usageWindowSpanDays } from "@/lib/usage-window";
+import { usageWindowEndsToday, usageWindowKeys, usageWindowSpanDays } from "@/lib/usage-window";
 
 /** 原型的两个环形只展示**前 6 名**账号（`accountShare.slice(0, 6)`）。 */
 const ACCOUNT_SHARE_LIMIT = 6;
@@ -80,8 +80,9 @@ const ACCOUNT_SHARE_LIMIT = 6;
  *
  * `range` / `combineAll` 由 `UsagePage` 传入（受控）；本页不放任何页内区域选择器。
  */
-export default function TraeCreditsPage({ viewWindow, combineAll }: UsageViewProps) {
+export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowChange }: UsageViewProps) {
   const t = useT();
+  const windowLabel = useUsageWindowLabel();
   /** 当前区域（由路径作用域 / `?line=` 决定），决定默认读哪一份积分与账号数据。 */
   const [region] = useTraeVariant();
   const [refreshing, setRefreshing] = useState(false);
@@ -145,8 +146,16 @@ export default function TraeCreditsPage({ viewWindow, combineAll }: UsageViewPro
   const balancePoints = useMemo(() => balanceCurve(bars, merged.total), [bars, merged.total]);
   const buckets = useMemo(() => expiryBuckets(traeCreditExpiry(merged.rows)), [merged.rows]);
   const hasExpiry = buckets.some((bucket) => bucket.value > 0);
-  const expiringTotal = buckets.reduce((sum, bucket) => sum + bucket.value, 0);
-  const soonestDay = buckets.find((bucket) => bucket.value > 0)?.day ?? null;
+  /* ★ 2026-11-30：「即将过期」统一为 **7 天**口径（与账号卡的 `expiringSoon` 同源）。
+     此前这里把 30 天轴全加总，而 WB 用后端的 7 天字段 ⇒ 同一标签跨域含义不同。 */
+  const soonBuckets = buckets.slice(0, 7);
+  const expiringTotal = soonBuckets.reduce((sum, bucket) => sum + bucket.value, 0);
+  const soonestDay = soonBuckets.find((bucket) => bucket.value > 0)?.day ?? null;
+  /** 流水表与图表同窗口：后端保留 30 天，但参数条选了 7 天就该只看 7 天。 */
+  const windowRecords = useMemo(() => {
+    const keys = new Set(usageWindowKeys(viewWindow));
+    return merged.records.filter((record) => keys.has(record.date));
+  }, [merged.records, viewWindow]);
 
   const inAmount = bars.reduce((sum, bar) => sum + bar.inAmt, 0);
   const outAmount = bars.reduce((sum, bar) => sum + bar.outAmt, 0);
@@ -174,6 +183,7 @@ export default function TraeCreditsPage({ viewWindow, combineAll }: UsageViewPro
           balancePoints[0].value,
           balancePoints[balancePoints.length - 1].value,
           balancePoints[0].baseline,
+          usageWindowEndsToday(viewWindow),
         )
       : "";
 
@@ -201,8 +211,8 @@ export default function TraeCreditsPage({ viewWindow, combineAll }: UsageViewPro
       label: t("wbStats.usage.credits.expiring"),
       value: formatCredits(expiringTotal),
       hint: soonestDay
-        ? t("trae.stats.credits.soonestHint", { days: soonestDay })
-        : t("trae.stats.credits.noExpiryHint"),
+        ? t("wbStats.usage.credits.expiringHint", { days: soonestDay })
+        : t("wbStats.usage.credits.expiringNone"),
     },
   ];
 
@@ -271,6 +281,7 @@ export default function TraeCreditsPage({ viewWindow, combineAll }: UsageViewPro
               title={t("trae.stats.credits.dailyTitle")}
               caption={t("trae.stats.credits.dailyNote")}
               ariaLabel={t("trae.stats.credits.dailyAria")}
+              exportRange={windowLabel(viewWindow)}
             >
               <CreditDivergingBar bars={bars} />
             </ChartFrame>
@@ -283,6 +294,7 @@ export default function TraeCreditsPage({ viewWindow, combineAll }: UsageViewPro
                 title={t("wbStats.usage.credits.balanceTitle")}
                 caption={balanceCaptionText}
                 ariaLabel={t("wbStats.usage.credits.balanceTitle")}
+                exportRange={windowLabel(viewWindow)}
               >
                 <CreditBalanceArea points={balancePoints} />
               </ChartFrame>
@@ -306,7 +318,7 @@ export default function TraeCreditsPage({ viewWindow, combineAll }: UsageViewPro
           <div className="grid min-w-0 gap-6 lg:grid-cols-2">
             <ChartFrame
               title={t("trae.stats.credits.accountShareTitle")}
-              caption={t("trae.stats.credits.shareNote")}
+              caption={t("trae.stats.credits.shareNote", { days: spanDays })}
               ariaLabel={t("trae.stats.credits.accountShareAria")}
             >
               {accountSlices.length > 0 ? (
@@ -319,7 +331,7 @@ export default function TraeCreditsPage({ viewWindow, combineAll }: UsageViewPro
             </ChartFrame>
             <ChartFrame
               title={t("trae.stats.credits.statusTitle")}
-              caption={t("trae.stats.credits.statusNote")}
+              caption={t("trae.stats.credits.statusNote", { days: spanDays })}
               ariaLabel={t("trae.stats.credits.statusAria")}
             >
               {statusSlices.length > 0 ? (
@@ -332,12 +344,16 @@ export default function TraeCreditsPage({ viewWindow, combineAll }: UsageViewPro
             </ChartFrame>
           </div>
 
-          {/* 6 · 积分流水（原型：时间 / 账号 / 变动 / 说明） */}
-          {merged.records.length > 0 ? (
+          {/* 6 · 积分流水（原型：时间 / 账号 / 变动 / 说明）—— 与图表同窗口 */}
+          {windowRecords.length > 0 ? (
             <Card className="min-w-0 gap-0 overflow-hidden rounded-lg py-0 shadow-none">
               <CardHead
                 title={t("wbStats.usage.credits.flowTitle")}
-                caption={t("trae.stats.credits.flowNote")}
+                caption={
+                  merged.historyDays > 0
+                    ? t("wbStats.usage.credits.flowNoteRetained", { days: merged.historyDays })
+                    : t("trae.stats.credits.flowNote")
+                }
               />
               <div className="min-w-0 overflow-x-auto">
                 <table className="w-full min-w-[560px] text-left text-xs">
@@ -358,7 +374,7 @@ export default function TraeCreditsPage({ viewWindow, combineAll }: UsageViewPro
                     </tr>
                   </thead>
                   <tbody>
-                    {merged.records.map((record) => {
+                    {windowRecords.map((record) => {
                       const name = nameByKey.get(`${record.region}:${record.userId}`) ?? record.userId;
                       return (
                         <tr key={record.key} className="border-t border-border/60">
@@ -394,6 +410,22 @@ export default function TraeCreditsPage({ viewWindow, combineAll }: UsageViewPro
                 </table>
               </div>
             </Card>
+          ) : merged.records.length > 0 ? (
+            /* 有流水、但都不在当前窗口 ⇒ 与图表口径一致地说明「被窗口筛没」，给出口。 */
+            <EmptyState
+              icon={Coins}
+              title={t("wbStats.usage.empty.filtered")}
+              description={t("wbStats.usage.empty.filteredHint")}
+              action={
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onViewWindowChange({ kind: "preset", days: 30 })}
+                >
+                  {t("wbStats.usage.empty.viewAll")}
+                </Button>
+              }
+            />
           ) : (
             <EmptyState
               icon={Coins}

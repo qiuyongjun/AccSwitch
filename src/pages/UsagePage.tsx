@@ -19,20 +19,26 @@
  *
  * ## 平台差异以**数据**表达（§6 #5）
  *
- * - **WorkBuddy**：四个视图齐备（趋势 / 模型 / 会话来自 Token 统计，积分来自积分统计）；
+ * - **WorkBuddy**：五个视图（趋势 / 模型 / 会话 / 密钥 / 积分）；
  * - **Trae**：Token 统计数据源形状不同、且**没有会话副本能力** ⇒
- *   **不渲染缺数据源的 Tab**（不画空壳）：只保留**趋势 + 积分**。
+ *   **不渲染缺数据源的 Tab**（不画空壳）：趋势 / 模型 / 密钥 / 积分；
+ * - **Qoder**：单位是 credits，模型 / 会话无数据源 ⇒ 趋势 / 密钥 / 积分。
+ *
+ * ⚠️ 上表只是**当前快照**，真值在 `PLATFORM_TABS`（平台 → Tab）与
+ * `USAGE_PAGES`（平台 → 子页面）。两张表不一致时，门禁
+ * 「每个声明的 Tab 都有渲染分支」会红 —— 2026-11-30 之前这里缺的就是这道检查：
+ * WorkBuddy / Qoder 声明了「密钥」却没有渲染分支，点击后静默显示趋势。
  *
  * 差异只体现在 `PLATFORM_TABS` / `USAGE_PAGES` 两张**数据表**上 ——
  * 本页**不写** `product === "workbuddy" ? … : …`，骨架（页头 / Tab 条 / 参数条）逐值相同。
  *
- * ## 为什么仍 lazy 四个页面
+ * ## 为什么仍 lazy 这些页面
  *
  * 这些页面各自很重（含 recharts）；合并进一个目的地后若都静态引入，
  * 「用量」的首次加载会同时拉多页。分开 lazy 之后，切 Tab 才加载另一个。
  */
 
-import { lazy, Suspense, useState, type ElementType } from "react";
+import { lazy, Suspense, useState, type ComponentType } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -41,17 +47,23 @@ import { useLocation } from "react-router-dom";
 import { ScopeChip } from "@/components/scope-chip";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ViewParamBar } from "@/components/usage/view-param-bar";
+import { ViewParamBar, type UsageViewProps } from "@/components/usage/view-param-bar";
 import { useT } from "@/lib/i18n";
 import { type Product, platformOfPath } from "@/lib/platforms/registry";
 import { scopeOf } from "@/lib/scope";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { useScope } from "@/lib/use-scope";
-import { readPreferredCombineAll } from "@/lib/usage-params";
+import { readPreferredCombineAll, writePreferredCombineAll } from "@/lib/usage-params";
+import type { UsageTab, UsageTokenView } from "@/lib/usage-tabs";
 import { DEFAULT_USAGE_WINDOW, type UsageWindow } from "@/lib/usage-window";
 import type { TranslationKey } from "@/locales/zh";
 
-/* 四个页面**各自 lazy**（见文件头注释）。 */
+/* 类型**只有一份**（`lib/usage-tabs.ts`）：视图页也从那里取，不再各写窄化版本。
+   这里 re-export 只为保持外部既有 import 路径不变（当前无人使用，但别让改路径
+   变成一次全仓搜索）。 */
+export type { UsageTab, UsageTokenView };
+
+/* 每个视图页**各自 lazy**（见文件头注释）。 */
 const TokenStatsPage = lazy(() => import("@/pages/TokenStatsPage"));
 const CreditStatsPage = lazy(() => import("@/pages/CreditStatsPage"));
 const TraeTokenStatsPage = lazy(() => import("@/pages/TraeTokenStatsPage"));
@@ -59,9 +71,7 @@ const TraeCreditsPage = lazy(() => import("@/pages/TraeCreditsPage"));
 const QoderUsagePage = lazy(() => import("@/pages/QoderUsagePage"));
 const QoderCreditsPage = lazy(() => import("@/pages/QoderCreditsPage"));
 
-/** 一级四视图（与原型 `tabs` 一一对应）。 */
-export type UsageTab = "trend" | "models" | "sessions" | "keys" | "credits";
-
+/** 一级视图（与原型 `tabs` 一一对应；`keys` 为 2026-10-22 新增的第五项）。 */
 const TAB_LABEL: Record<UsageTab, TranslationKey> = {
   trend: "wbStats.usage.view.trend",
   models: "wbStats.usage.view.models",
@@ -85,12 +95,13 @@ const TAB_LABEL: Record<UsageTab, TranslationKey> = {
  * 当时那条「Trae 没有与 WB 同形的数据源」的判断只对**趋势**视图的会话维度成立。
  */
 const PLATFORM_TABS: Record<Product, UsageTab[]> = {
-  /* ★ issue #76 / U4：「按密钥」出现在 **WB 与 Trae** —— 判据是**日志里有没有 `keyId`**：
+  /* ★ issue #76 / U4：「按密钥」出现在 **WB / Trae / Qoder** —— 判据是**日志里有没有 `keyId`**：
        · WB：`RequestMeta.key_id`（`8f1a1c4`）；
-       · Trae：`record_request` 的 `key_id` 参数（本轮）；
-       · Qoder：`record_request` 的 `key_id` 参数（本轮）—— 但 Qoder 用量页是**另一套
-         组件**（`QoderUsagePage`，按 credits 计），它的 keys 视图另排；
+       · Trae：`record_request` 的 `key_id` 参数；
+       · Qoder：`record_request` 的 `key_id` 参数（日志同样带归属 `keyScope`）；
        · 统一网关：中继未接，日志没有 keyId。
+     ★ 2026-11-30：三个域的 keys 视图**都已接线**（此前 WB / Qoder 只有 Tab，
+        没有渲染分支 —— 点击落在趋势视图上）。
      缺数据源就**不画空壳**（§6 #5）—— 一张全是「无密钥调用」的表比没有这一页更糟。 */
   workbuddy: ["trend", "models", "sessions", "keys", "credits"],
   trae: ["trend", "models", "keys", "credits"],
@@ -99,13 +110,23 @@ const PLATFORM_TABS: Record<Product, UsageTab[]> = {
   qoder: ["trend", "keys", "credits"],
 };
 
-/** 平台 → 子页面（Token 页 / 积分页）。 */
+/**
+ * 平台 → 子页面（Token 页 / 积分页）。
+ *
+ * ⚠️ **`tokens` 必须是 `ComponentType<{ view?: UsageTokenView } & UsageViewProps>`**
+ * （2026-11-30 收紧）。此前是 `ElementType`，它把子页的 props 类型整个抹掉 ——
+ * `PLATFORM_TABS` 里声明了 `keys`、子页却没有对应分支时，`tsc` 依然全绿，
+ * 运行时静默落到 `TrendView`（WorkBuddy / Qoder 的「密钥」Tab 就这样死过）。
+ *
+ * 收紧后：子页的 `view` 若不含某个已声明的取值，**编译期**就会报「类型不兼容」；
+ * 「声明了但没写分支」由 `check-scope-registry.cjs` 的
+ * 「每个声明的 Tab 都有渲染分支」断言兜住（类型只能保证收下，不能保证渲染）。
+ */
 const USAGE_PAGES: Record<
   Product,
   {
-    tokens: ElementType;
-    credits: ElementType;
-    tokenViews: boolean;
+    tokens: ComponentType<{ view?: UsageTokenView } & UsageViewProps>;
+    credits: ComponentType<UsageViewProps>;
     /** 该平台的数据源能否**跨区域合并**（决定参数条要不要渲染合并态控件）。 */
     mergeScopes: boolean;
   }
@@ -113,25 +134,23 @@ const USAGE_PAGES: Record<
   workbuddy: {
     tokens: TokenStatsPage,
     credits: CreditStatsPage,
-    tokenViews: true,
     mergeScopes: true,
   },
   trae: {
     tokens: TraeTokenStatsPage,
     credits: TraeCreditsPage,
-    tokenViews: true,
     mergeScopes: true,
   },
   /* Qoder：**单位是 credits，不是 Token**（客户端按 credits 计费、token 计数恒为 0，
      三处取证见 `QoderUsagePage` 文件头）。
      积分页用 `QoderCreditsPage`（实时余额快照），趋势页仍是本地会话记录。
-     `tokenViews: false` 因为它不消费 `view` 参数（没有视图可切）。
+     ★ 2026-11-30：`tokens` 也消费 `view`（趋势 / 密钥）—— 原来的 `tokenViews: false`
+        让「密钥」Tab 永远拿到趋势内容（死 Tab）。
      ⚠️ `mergeScopes: false`（2026-10-18）：Qoder 用量来自**本机客户端会话记录**，
         只扫当前区域的目录 ⇒ 合并两个区域没有可合并的数据，参数条那枚控件是死的。 */
   qoder: {
     tokens: QoderUsagePage,
     credits: QoderCreditsPage,
-    tokenViews: false,
     mergeScopes: false,
   },
 };
@@ -157,13 +176,20 @@ export default function UsagePage({ defaultTab = "trend" }: { defaultTab?: Usage
    * ⚠️ 局部变量**不叫 `window`**：那会屏蔽全局 `window`（`localStorage`、事件、
    * 未来任何一处 `window.*` 都会静默指向这个对象，`tsc` 也不报错）。
    *
-   * `combineAll` 的初始值读**历史偏好键**（`readPreferredCombineAll`，只读不回写）：
-   * 老用户存过 `all` 时不该被静默重置成「仅本作用域」。
+   * `combineAll` 的初始值读**历史偏好键**（`readPreferredCombineAll`，兼容老用户），
+   * 之后每次选择写入独立的新键（`writePreferredCombineAll`）⇒ 刷新后保持，
+   * 且不再回写「各页独立」的两份旧键。
    */
   const [viewWindow, setViewWindow] = useState<UsageWindow>(DEFAULT_USAGE_WINDOW);
   const [combineAll, setCombineAll] = useState(() => readPreferredCombineAll());
 
-  const { tokens: TokenPage, credits: CreditPage, tokenViews, mergeScopes } = USAGE_PAGES[product];
+  /** 合并态是**页面级视图参数**：改即持久化（旧键只读不写，见 `lib/usage-params.ts`）。 */
+  function handleCombineAllChange(next: boolean) {
+    setCombineAll(next);
+    writePreferredCombineAll(next);
+  }
+
+  const { tokens: TokenPage, credits: CreditPage, mergeScopes } = USAGE_PAGES[product];
   /* 页头刷新：只重挂**当前视图**（`key` 变化 ⇒ 子页面重新取数）。
      ⚠️ 不做「全局刷新信号」：四个视图数据源不同，重挂当前视图是唯一不会
      让「另一个视图的空请求」也一起打的方案。 */
@@ -175,8 +201,11 @@ export default function UsagePage({ defaultTab = "trend" }: { defaultTab?: Usage
   /** 四个视图页共用的受控 props（骨架相同、数据不同）。 */
   const viewProps = {
     viewWindow,
-    combineAll,
+    /* ★ 合并态是**有效值**：`mergeScopes === false` 的平台（Qoder）参数条不渲染该控件，
+       但全局持久化偏好仍可能为 true —— 原样透传会让「密钥」视图在看另一区域的日志。 */
+    combineAll: combineAll && mergeScopes,
     onViewWindowChange: setViewWindow,
+    refreshToken: reloadKey,
   };
 
   return (
@@ -223,7 +252,7 @@ export default function UsagePage({ defaultTab = "trend" }: { defaultTab?: Usage
         viewWindow={viewWindow}
         onViewWindowChange={setViewWindow}
         combineAll={combineAll}
-        onCombineAllChange={setCombineAll}
+        onCombineAllChange={handleCombineAllChange}
         canMergeScopes={mergeScopes}
       />
 
@@ -234,22 +263,15 @@ export default function UsagePage({ defaultTab = "trend" }: { defaultTab?: Usage
             ⚠️ **不写 `product === "workbuddy" ? … : …`**（P2 收敛清单第 5 项）：
             「哪些视图存在」由 `PLATFORM_TABS` 给出、「用哪个页面」由 `USAGE_PAGES` 给出，
             两者都已是**按平台的数据**。这里再判一次平台就是**第三份**平台知识，
-            新增平台时必漏改。`tokenViews` 同样是数据（该平台的 Token 页是否消费 `view`）。
+            新增平台时必漏改。
+            ★ 2026-11-30：`view` **无条件传给 Token 页**。此前 Qoder 因为
+            `tokenViews: false` 拿不到 `view`，它的「密钥」Tab 只能渲染趋势内容。
+            收下之后是否真的有分支，由类型 + 门禁两侧保证（见 `USAGE_PAGES` 注释）。
           */}
           {active === "credits" ? (
             <CreditPage key={reloadKey} {...viewProps} />
-          ) : tokenViews ? (
-            <TokenPage
-              key={reloadKey}
-              view={
-                active === "models" || active === "sessions" || active === "keys"
-                  ? active
-                  : "trend"
-              }
-              {...viewProps}
-            />
           ) : (
-            <TokenPage key={reloadKey} {...viewProps} />
+            <TokenPage key={reloadKey} view={active} {...viewProps} />
           )}
         </Suspense>
       </div>

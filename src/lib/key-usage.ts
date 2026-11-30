@@ -58,6 +58,34 @@ export const SCOPE_LABELS: Record<string, string> = {
 export const LEGACY_KEY_LABEL = "（升级前的历史条目）";
 
 /**
+ * 聚合时用到的**可本地化文案**。
+ *
+ * ## 为什么由调用方注入
+ *
+ * `aggregateByKey` 是纯函数（可被 `scripts/check-key-usage.mjs` 直接求值），
+ * 它拿不到 `useT()`；而「无密钥调用」「升级前的历史条目」「网关的密钥」这三处
+ * 都是**给人看的文案**，写死中文会让英文界面露出中文（2026-11-30 审查实测）。
+ *
+ * 默认值 = 中文原文 ⇒ 既有调用方（门禁脚本）不必改签名；渲染层（`KeysView`）
+ * 传自己的本地化实现即可。
+ */
+export interface KeyUsageLabels {
+  /** `keyId: null`（确实没有 Key 的调用）。 */
+  anonymous: string;
+  /** `keyId` 键不存在（升级前写入的老条目）。 */
+  legacy: string;
+  /** 跨台账的 Key：`scope` 为台账标签，`shortId` 已截短。 */
+  crossScope: (scope: string, shortId: string) => string;
+}
+
+/** 中文默认文案（门禁脚本与未接 i18n 的调用方用）。 */
+export const DEFAULT_KEY_USAGE_LABELS: KeyUsageLabels = {
+  anonymous: "无密钥调用",
+  legacy: LEGACY_KEY_LABEL,
+  crossScope: (scope, id) => `${SCOPE_LABELS[scope] ?? scope} 的密钥（${id}）`,
+};
+
+/**
  * 把日志条目按 `keyId` 聚合成排行（**纯函数**，不依赖 React / 网络）。
  *
  * @param entries 已在时间窗口内过滤过的日志条目
@@ -68,6 +96,8 @@ export function aggregateByKey(
   keyNames: ReadonlyMap<string, string>,
   /** 本页所属的台账（`"wb"` / `"trae"` / `"qoder"`）；跨台账的 Key 单独命名。 */
   selfScope: string,
+  /** 可本地化文案（缺省 = 中文原文；渲染层应传 `useT()` 的版本）。 */
+  labels: KeyUsageLabels = DEFAULT_KEY_USAGE_LABELS,
 ): KeyUsageSlice[] {
   const buckets = new Map<string, KeyUsageSlice>();
 
@@ -83,7 +113,7 @@ export function aggregateByKey(
     if (!hasKey) {
       const slice = buckets.get("__legacy__") ?? {
         keyId: null,
-        name: LEGACY_KEY_LABEL,
+        name: labels.legacy,
         tokens: 0,
         requests: 0,
         credit: 0,
@@ -101,11 +131,11 @@ export function aggregateByKey(
       keyId: id,
       name:
         id === null
-          ? "无密钥调用"
+          ? labels.anonymous
           : scope && scope !== selfScope
             ? /* 跨台账：**明确标出**「这是网关（或另一条产品线）的 Key」，
                  而不是拿短 id 冒充本地 Key。 */
-              `${SCOPE_LABELS[scope] ?? scope} 的密钥（${shortId(id)}）`
+              labels.crossScope(scope, shortId(id))
             : (keyNames.get(id) ?? shortId(id)),
       tokens: 0,
       requests: 0,

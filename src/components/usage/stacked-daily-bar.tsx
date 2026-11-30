@@ -206,19 +206,28 @@ export function StackedDailyBar({ columns }: { columns: DailyModelColumn[] }) {
         </BarChart>
       </ChartContainer>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        {series.map((item) => (
-          <span
-            key={item.key}
-            className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground"
-          >
+        {series.map((item) => {
+          /* 图例是 HTML（在 `<svg>` 外）⇒ 导出 PNG 时会被序列化丢掉；
+             `data-export-*` 让 `ChartFrame` 把同一份图例画进图片。 */
+          const label = config[item.key]?.label ?? item.name;
+          return (
             <span
-              className="size-[9px] shrink-0 rounded-[3px]"
-              style={{ backgroundColor: item.color }}
-              aria-hidden="true"
-            />
-            {config[item.key]?.label ?? item.name}
-          </span>
-        ))}
+              key={item.key}
+              data-export-legend-item
+              data-export-label={label}
+              data-export-color={item.color}
+              className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground"
+            >
+              <span
+                data-export-swatch
+                className="size-[9px] shrink-0 rounded-[3px]"
+                style={{ backgroundColor: item.color }}
+                aria-hidden="true"
+              />
+              {label}
+            </span>
+          );
+        })}
       </div>
     </div>
   );

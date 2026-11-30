@@ -38,6 +38,7 @@ export const zh = {
   // WB 无账号维度才用「模型数」替代 —— 见页面注释）。
   "trae.stats.token.summaryAria": "用量汇总统计",
   "trae.stats.token.summary.activeAccounts": "活跃账号",
+  "trae.stats.token.activeAccountsHint": "按最近 {days} 天日志统计",
 
   // ---- 平台不支持的维度 ----
   "trae.stats.token.unsupportedTitle": "平台不支持的维度",
@@ -60,11 +61,9 @@ export const zh = {
   "trae.stats.credits.loadFailed": "无法读取 Trae 积分数据",
   "trae.stats.credits.overviewAria": "积分总览",
 
-  // ---- 统计卡的三条副标题（原型：签到奖励 / 净 ±Y / 最早 D+N 天后）----
+  // ---- 统计卡的三条副标题（原型：签到奖励 / 净 ±Y / 7 天内最早到期）----
   "trae.stats.credits.inHint": "签到入账",
   "trae.stats.credits.netHint": "净 {net}",
-  "trae.stats.credits.soonestHint": "最早 {days} 天后",
-  "trae.stats.credits.noExpiryHint": "30 天内无到期",
 
   // ---- 每日积分收支（Trae **两侧都有** ⇒ 双向柱；WB 只有消耗侧）----
   "trae.stats.credits.dailyTitle": "每日积分收支",
@@ -74,16 +73,16 @@ export const zh = {
 
   // ---- 原型积分页的两个环形（WB 侧无数据源 ⇒ 不渲染）----
   "trae.stats.credits.accountShareTitle": "账号 Token 占比",
-  "trae.stats.credits.shareNote": "累计",
+  "trae.stats.credits.shareNote": "最近 {days} 天（不随窗口变化）",
   "trae.stats.credits.accountShareAria": "各账号累计 Token 占比环形图",
   "trae.stats.credits.accountShareEmpty": "还没有账号产生用量。",
   "trae.stats.credits.statusTitle": "网关状态码分布",
-  "trae.stats.credits.statusNote": "当前窗口",
+  "trae.stats.credits.statusNote": "最近 {days} 天（不随窗口变化）",
   "trae.stats.credits.statusAria": "网关请求状态码分布环形图",
   "trae.stats.credits.statusEmpty": "本作用域没有网关请求。",
 
   // ---- 积分流水 ----
-  "trae.stats.credits.flowNote": "按日期倒序",
+  "trae.stats.credits.flowNote": "当前窗口 · 按日期倒序",
   "trae.stats.credits.recordEarned": "积分入账",
   "trae.stats.credits.recordSpent": "积分消耗",
   "trae.stats.credits.flowEmptyTitle": "暂无积分流水",

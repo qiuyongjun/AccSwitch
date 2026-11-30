@@ -27,15 +27,19 @@ import { useEffect, useMemo, useState } from "react";
 
 import {
   aggregateByKey,
+  SCOPE_LABELS,
+  type KeyUsageLabels,
   type KeyUsageLogEntry,
   type KeyUsageSlice,
 } from "@/lib/key-usage";
+import { useT } from "@/lib/i18n";
 import { dateKey, usageWindowKeys, type UsageWindow } from "@/lib/usage-window";
 
 import { compactTokens, sharePercent } from "./format";
 import { seriesColor } from "./palette";
 
 export function KeyRanking({ slices }: { slices: KeyUsageSlice[] }) {
+  const t = useT();
   if (slices.length === 0) return null;
   const total = slices.reduce((sum, slice) => sum + slice.tokens, 0);
   // token 全为 0（例如只有业务代理请求）⇒ 占比按**请求数**算，否则会全是「—」。
@@ -64,7 +68,7 @@ export function KeyRanking({ slices }: { slices: KeyUsageSlice[] }) {
                 {compactTokens(slice.tokens)}
               </span>
               <span className="w-14 shrink-0 text-right text-muted-foreground tabular-nums">
-                {slice.requests} 次
+                {t("wbStats.usage.keys.requests", { count: slice.requests })}
               </span>
               <span className="w-12 shrink-0 text-right text-muted-foreground tabular-nums">
                 {share}
@@ -88,8 +92,8 @@ export function KeyRanking({ slices }: { slices: KeyUsageSlice[] }) {
 
 
 /** 视图取数：返回日志条目与 `id → Key 名` 映射。 */
-export type KeyUsageLoader = () => Promise<{
-  entries: readonly KeyUsageLogEntry[];
+export type KeyUsageLoader<E extends KeyUsageLogEntry = KeyUsageLogEntry> = () => Promise<{
+  entries: readonly E[];
   keyNames: ReadonlyMap<string, string>;
 }>;
 
@@ -103,8 +107,9 @@ export type KeyUsageLoader = () => Promise<{
  * @param loader 取数函数（必须已含鉴权与错误处理语义）
  * @param window 时间窗口（用 `usageWindowKeys` + `dateKey` 过滤，与另三个视图同口径）
  */
-export function KeysView({
+export function KeysView<E extends KeyUsageLogEntry = KeyUsageLogEntry>({
   loader,
+  accept,
   window,
   selfScope,
   emptyTitle,
@@ -112,7 +117,15 @@ export function KeysView({
   title,
   caption,
 }: {
-  loader: KeyUsageLoader;
+  loader: KeyUsageLoader<E>;
+  /**
+   * 作用域过滤（可选）：单区域视图要排掉**另一区域**的网关日志。
+   *
+   * 为什么由调用方给：三条产品线的日志字段不同（WB / Qoder 是 `region`，
+   * Trae 是 `variant` 且取值不是 `cn` / `global`），在共用组件里判平台会把
+   * 三套映射塞进一处。`combineAll` 时调用方传 `undefined`（合并 = 不过滤）。
+   */
+  accept?: (entry: E) => boolean;
   window: UsageWindow;
   /** 本页所属台账（跨台账的 Key 会标出归属）。 */
   selfScope: string;
@@ -121,10 +134,30 @@ export function KeysView({
   title: string;
   caption: string;
 }) {
-  const [entries, setEntries] = useState<readonly KeyUsageLogEntry[] | null>(null);
+  const t = useT();
+  const [entries, setEntries] = useState<readonly E[] | null>(null);
   const [keyNames, setKeyNames] = useState<ReadonlyMap<string, string>>(new Map());
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
+
+  /**
+   * 聚合文案（无密钥调用 / 升级前老条目 / 跨台账归属）—— 由本层本地化后注入
+   * 纯函数 `aggregateByKey`：它拿不到 `useT()`，写死中文会让英文界面露出中文。
+   */
+  const labels = useMemo<KeyUsageLabels>(() => {
+    /* `SCOPE_LABELS` 是纯函数默认值（中文）；`unified` 是唯一非产品名的台账，
+       必须走词条，否则英文界面会露出「统一网关」。WB / Trae / Qoder 是品牌名，不译。 */
+    const scopeLabel = (scope: string) =>
+      scope === "unified"
+        ? t("wbStats.usage.keys.scope.unified")
+        : (SCOPE_LABELS[scope] ?? scope);
+    return {
+      anonymous: t("wbStats.usage.keys.anonymous"),
+      legacy: t("wbStats.usage.keys.legacy"),
+      crossScope: (scope, id) =>
+        t("wbStats.usage.keys.crossScope", { scope: scopeLabel(scope), id }),
+    };
+  }, [t]);
 
   useEffect(() => {
     let cancelled = false;
@@ -149,9 +182,11 @@ export function KeysView({
     /* 窗口过滤复用**同一个**日期键算法 —— 自己写 `toISOString().slice(0,10)`
        会按 UTC 切日，与另三个视图在时区边界上差一天。 */
     const inWindow = new Set(usageWindowKeys(window));
-    const filtered = entries.filter((entry) => inWindow.has(dateKey(new Date(entry.ts))));
-    return aggregateByKey(filtered, keyNames, selfScope);
-  }, [entries, keyNames, window, selfScope]);
+    const filtered = entries.filter(
+      (entry) => (!accept || accept(entry)) && inWindow.has(dateKey(new Date(entry.ts))),
+    );
+    return aggregateByKey(filtered, keyNames, selfScope, labels);
+  }, [entries, keyNames, window, selfScope, labels, accept]);
 
   const reloadAction = (
     <button
@@ -159,7 +194,7 @@ export function KeysView({
       className="rounded-md border border-border px-2.5 py-1 text-xs hover:bg-muted"
       onClick={() => setReload((value) => value + 1)}
     >
-      重新读取日志
+      {t("wbStats.usage.keys.reread")}
     </button>
   );
 

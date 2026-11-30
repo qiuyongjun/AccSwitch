@@ -1,5 +1,5 @@
 /**
- * 「用量」工作台 · **Token 三视图**（趋势 / 模型 / 会话）—— P3 重做。
+ * 「用量」工作台 · **Token 四视图**（趋势 / 模型 / 会话 / 密钥）—— P3 重做。
  *
  * ## 为什么重写
  *
@@ -7,6 +7,12 @@
  * 图表张数与图注口径都不是原型的四视图（COVERAGE-REPORT §2.12，12 条 ⚠️）。
  * 本版改为「**装配数据 → 渲染四视图组件**」：视图参数收敛为**一条** `ViewParamBar`
  * （范围 + 合并），图表逻辑全部下沉到 `components/usage/*` 与纯函数 `lib/usage-charts.ts`。
+ *
+ * ★ 2026-11-30：「密钥」视图（issue #76 / U4）在本页**接上渲染分支**。此前
+ * `PLATFORM_TABS.workbuddy` 早已声明该 Tab，但本页的 `view` 类型不含 `keys`
+ * ⇒ 点击落到 `TrendView`（死 Tab）。它读的是**网关请求日志**（`get_gateway_logs`），
+ * 与趋势/模型/会话的客户端会话日志是两条独立数据源，因此分支放在数据守卫**之前**：
+ * 客户端统计为空或失败时，密钥排行仍然可用。
  *
  * ## 数据装配（关键决策）
  *
@@ -55,6 +61,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ChartFrame } from "@/components/usage/chart-frame";
 import { CumulativeArea } from "@/components/usage/cumulative-area";
 import { compactTokens, exactTokens } from "@/components/usage/format";
+import { KeysView } from "@/components/usage/key-ranking";
 import { ModelDonut } from "@/components/usage/model-donut";
 import { ModelRanking } from "@/components/usage/model-ranking";
 import { SessionRanking } from "@/components/usage/session-ranking";
@@ -66,9 +73,10 @@ import { useUsageWindowLabel, type UsageViewProps } from "@/components/usage/vie
 import * as api from "@/lib/api";
 import { cumulativeCaption, gatewayTrendCaption, scatterAxisCaption } from "@/lib/chart-caption";
 import { useT } from "@/lib/i18n";
-import type { GatewayTokenTrend, Region, RegionFilter, TokenStatistics, TokenStatsSource } from "@/lib/types";
+import type { ApiKeyRecord, GatewayTokenTrend, Region, RegionFilter, TokenStatistics, TokenStatsSource } from "@/lib/types";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { useScope } from "@/lib/use-scope";
+import type { UsageTokenView } from "@/lib/usage-tabs";
 import {
   SESSION_RENDER_LIMIT,
   calendarWindowKeys,
@@ -83,8 +91,28 @@ import {
 } from "@/lib/usage-charts";
 import { usageWindowDays, type UsageWindow } from "@/lib/usage-window";
 
-/** 本页承载的视图（积分视图在 `CreditStatsPage`）。 */
-export type TokenUsageView = "trend" | "models" | "sessions";
+/** 本页承载的视图（积分视图在 `CreditStatsPage`）。类型定义在 `lib/usage-tabs.ts`。 */
+export type TokenUsageView = UsageTokenView;
+
+/**
+ * 「按密钥」取数（WorkBuddy：网关请求日志 + 密钥名）。
+ *
+ * 模块级 ⇒ 引用稳定：`KeysView` 的 effect 依赖 `loader` 身份，写成内联函数会
+ * 每次渲染都重读一遍日志。
+ *
+ * 密钥名读不到时**降级为空表**（`catch`）——聚合层会把取不到名字的 id 显示成短 id，
+ * 这比因为密钥列表失败而让整个排行不可用要好。
+ */
+async function loadWorkbuddyKeyUsage() {
+  const [raw, keys] = await Promise.all([
+    api.getGatewayLogs(),
+    api.listApiKeys().catch(() => ({ keys: [] as ApiKeyRecord[] })),
+  ]);
+  return {
+    entries: raw.logs ?? [],
+    keyNames: new Map((keys.keys ?? []).map((key) => [key.id, key.name] as const)),
+  };
+}
 
 /** 会话级缓存：切走再切回不重取（与 `CreditStatsPage` 同一约定）。 */
 const statisticsCache: Partial<Record<RegionFilter, TokenStatistics>> = {};
@@ -231,8 +259,9 @@ function TrendView({
     { icon: TrendingUp, label: t("wbStats.usage.trend.avg"), value: compactTokens(average), hint: t("wbStats.usage.trend.avgHint") },
     { icon: Gauge, label: t("wbStats.usage.trend.peak"), value: compactTokens(peak.total), hint: peak.label || undefined },
     /* 网关量单独成 tile 且**不与上面求和**：客户端与网关是两条独立记录（配置重叠时
-       同一请求两处各记一次），求和的数字好看但藏起重复计数。 */
-    { icon: Server, label: t("wbStats.usage.trend.gatewayTokens"), value: compactTokens(gatewayTotal), hint: t("wbStats.usage.trend.gatewayTokensHint"), title: t("wbStats.usage.trend.gatewayTokensTitle") },
+       同一请求两处各记一次），求和的数字好看但藏起重复计数。
+       网关趋势读取失败（`gatewayTrend === null`）时显示 `—`，不拿 0 冒充「没有用量」。 */
+    { icon: Server, label: t("wbStats.usage.trend.gatewayTokens"), value: gatewayTrend ? compactTokens(gatewayTotal) : "—", hint: t("wbStats.usage.trend.gatewayTokensHint"), title: t("wbStats.usage.trend.gatewayTokensTitle") },
     { icon: Coins, label: t("wbStats.usage.trend.models"), value: exactTokens(slices.length) },
   ];
 
@@ -244,6 +273,7 @@ function TrendView({
           title={t("wbStats.usage.trend.stackedTitle")}
           caption={t("wbStats.usage.trend.stackedDesc")}
           ariaLabel={t("wbStats.usage.trend.stackedAria")}
+          exportRange={windowLabel(viewWindow)}
         >
           <StackedDailyBar columns={columns} />
         </ChartFrame>
@@ -258,6 +288,7 @@ function TrendView({
             gatewayCoverageInfo.truncated,
           )}
           ariaLabel={t("wbStats.usage.trend.gatewayAria")}
+          exportRange={windowLabel(viewWindow)}
         >
           <StackedDailyBar columns={gatewayColumns} />
         </ChartFrame>
@@ -268,6 +299,7 @@ function TrendView({
             title={t("wbStats.usage.trend.cumulativeTitle")}
             caption={cumulativeCaption(t, cumulative[cumulative.length - 1].value, peakDelta)}
             ariaLabel={t("wbStats.usage.trend.cumulativeTitle")}
+            exportRange={windowLabel(viewWindow)}
           >
             <CumulativeArea points={cumulative} />
           </ChartFrame>
@@ -277,6 +309,7 @@ function TrendView({
             title={t("wbStats.usage.trend.donutTitle")}
             caption={`${exactTokens(slices.length)} · ${compactTokens(total)}`}
             ariaLabel={t("wbStats.usage.trend.donutTitle")}
+            exportRange={windowLabel(viewWindow)}
           >
             <ModelDonut slices={slices} size={150} />
           </ChartFrame>
@@ -285,7 +318,9 @@ function TrendView({
       {heatmapHasData ? (
         <ChartFrame
           title={t("wbStats.usage.trend.heatmapTitle")}
-          caption={t("wbStats.usage.trend.heatmapDesc")}
+          /* 后端 `hours` 只有「周 × 小时」槽位、没有逐日维度 ⇒ 本图是**全时段**聚合，
+             不随参数条窗口变化。不写明会被读成「当前窗口的时段分布」。 */
+          caption={t("wbStats.usage.trend.heatmapDescAll")}
           ariaLabel={t("wbStats.usage.trend.heatmapAria")}
           exportable={false}
         >
@@ -301,19 +336,37 @@ function TrendView({
 function ModelsView({
   source,
   viewWindow,
+  onViewWindowChange,
   onRefresh,
 }: {
   source: TokenStatsSource;
   viewWindow: UsageWindow;
+  onViewWindowChange: (next: UsageWindow) => void;
   onRefresh: () => void | Promise<void>;
 }) {
   const t = useT();
+  const windowLabel = useUsageWindowLabel();
   const { busy, run } = useRefreshAction();
   const slices = useMemo(() => modelSlices(source, viewWindow), [source, viewWindow]);
   const total = slices.reduce((sum, slice) => sum + slice.value, 0);
   const top = slices[0];
 
   if (slices.length === 0) {
+    /* 区分「真的没有模型维度」与「被时间窗口筛没」：
+       后者全时段有模型明细、只是当前窗口为 0 ⇒ 给「看近 30 天」出口，
+       不能与「从来没有模型数据」共用一句「暂无用量」（会谎报）。 */
+    const filtered = Object.keys(source.dailyByModel ?? {}).length > 0;
+    if (filtered) {
+      return (
+        <ViewEmpty
+          icon={Server}
+          title={t("wbStats.usage.empty.filtered")}
+          description={t("wbStats.usage.empty.filteredHint")}
+          actionLabel={t("wbStats.usage.empty.viewAll")}
+          onAction={() => onViewWindowChange({ kind: "preset", days: 30 })}
+        />
+      );
+    }
     /* 区块级空态（§1.6）——**四要素含出口**：缺出口等于把用户丢在原地。 */
     return (
       <EmptyState
@@ -354,6 +407,7 @@ function ModelsView({
         title={t("wbStats.usage.models.donutTitle")}
         caption={`${exactTokens(slices.length)} · ${compactTokens(total)}`}
         ariaLabel={t("wbStats.usage.models.donutTitle")}
+        exportRange={windowLabel(viewWindow)}
       >
         <ModelDonut slices={slices} />
       </ChartFrame>
@@ -469,13 +523,14 @@ function SessionsView({
           ariaLabel={t("wbStats.usage.sessions.rankTitle")}
           exportable={false}
         >
-          <SessionRanking points={visible} />
+          <SessionRanking points={visible} total={total} />
         </ChartFrame>
         <ChartFrame
           title={t("wbStats.usage.sessions.scatterTitle")}
           /* 轴语义（记录数）**必须留**（「图不能撒谎」红线，门禁断言）；截断说明接在后面。 */
           caption={`${scatterAxisCaption(t)} · ${t("wbStats.usage.sessions.scatterDesc")}${capNote ? ` · ${capNote}` : ""}`}
           ariaLabel={t("wbStats.usage.sessions.scatterAria")}
+          exportRange={windowLabel(viewWindow)}
         >
           <SessionScatter points={visible} />
         </ChartFrame>
@@ -491,7 +546,7 @@ export default function TokenStatsPage({
   viewWindow,
   combineAll,
   onViewWindowChange,
-}: { view?: TokenUsageView } & UsageViewProps) {
+}: { view?: UsageTokenView } & UsageViewProps) {
   const t = useT();
   /* P1：`cn` / `global` 统一走 `useScope`（URL 优先 + localStorage 记忆）。
      ⚠️ 只取值、不取 setter —— 切区域的动作在**侧栏**（`ScopeSwitch`），页内不再有区域选择器。 */
@@ -507,11 +562,17 @@ export default function TokenStatsPage({
     () => gatewayTrendCache.get(region) ?? null,
   );
 
-  // region 是页面级数据源：切换即重新取数；旧结果保留到新结果返回，避免闪白。
+  // region 是页面级数据源：切换即重新取数。
   useEffect(() => {
     let disposed = false;
-    setLoading(true);
+    /* ★ 2026-11-30：切区域时**先落定该区域自己的快照**。此前无论有没有缓存都保留
+       旧区域 `stats`，而页头 `ScopeChip` 已经显示新作用域 —— 加载中甚至失败时，
+       图表一直以新作用域标签展示旧数据。有缓存则秒开，没有则走骨架屏。 */
+    const cachedStats = statisticsCache[region];
+    setStats(cachedStats ?? null);
+    setLoading(!cachedStats);
     setError(null);
+    setGatewayTrend(gatewayTrendCache.get(region) ?? null);
     api
       .getTokenStatistics(undefined, region)
       .then((result) => {
@@ -572,10 +633,29 @@ export default function TokenStatsPage({
   const clientHasRecords = (source?.summary.records ?? 0) > 0;
   const trulyEmpty = Boolean(source) && !clientHasRecords && gatewayInWindow === 0;
 
+  /* ★ 2026-11-30：「密钥」是**独立数据源**（网关请求日志），必须在客户端统计的
+     错误 / 空态守卫**之前**返回 —— 客户端会话日志读不到时，按密钥排行仍然可用。
+     放在守卫之后会让「密钥」再次变成「客户端没数据就看不到」的死 Tab。 */
+  if (view === "keys") {
+    return (
+      <KeysView
+        window={viewWindow}
+        selfScope="wb"
+        loader={loadWorkbuddyKeyUsage}
+        /* 单作用域时排掉另一区域的网关日志（合并态才看全部）。 */
+        accept={combineAll ? undefined : (entry) => entry.region === scopeRegion}
+        title={t("wbStats.usage.keys.title")}
+        caption={t("wbStats.usage.keys.caption")}
+        emptyTitle={t("wbStats.usage.keys.empty")}
+        emptyHint={t("wbStats.usage.keys.emptyHint")}
+      />
+    );
+  }
+
   return (
     /* ⚠️ 页头 / 子 Tab / **视图参数条**都由**上层** `UsagePage` 统一渲染
        （原型 `viewUsage` 只有一个「用量」页头、一条参数条）⇒ 本页只渲染视图内容。
-       `view` 决定画趋势 / 模型 / 会话哪一个。 */
+       `view` 决定画趋势 / 模型 / 会话哪一个（密钥已在上方早退）。 */
     <div className="min-w-0">
       {error && (
         <Alert variant="destructive" className="mb-5">
@@ -637,7 +717,12 @@ export default function TokenStatsPage({
           }
         />
       ) : view === "models" ? (
-        <ModelsView source={source} viewWindow={viewWindow} onRefresh={() => setReload((value) => value + 1)} />
+        <ModelsView
+          source={source}
+          viewWindow={viewWindow}
+          onViewWindowChange={onViewWindowChange}
+          onRefresh={() => setReload((value) => value + 1)}
+        />
       ) : view === "sessions" ? (
         <SessionsView
           source={source}

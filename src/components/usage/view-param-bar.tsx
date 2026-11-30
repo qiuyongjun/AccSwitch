@@ -96,6 +96,14 @@ export interface UsageViewProps {
   viewWindow: UsageWindow;
   combineAll: boolean;
   onViewWindowChange: (next: UsageWindow) => void;
+  /**
+   * 页头「刷新」的信号（每次点击 +1）。
+   *
+   * 大多数视图页被 `UsagePage` 用 `key` 重挂，重挂即重新取数；但带**短期缓存**的页面
+   * （Qoder 积分）重挂时仍会命中缓存，光靠重挂无法强制刷新 —— 它们用这个令牌区分
+   * 「切 Tab 回来」与「用户点了刷新」。
+   */
+  refreshToken?: number;
 }
 
 /**

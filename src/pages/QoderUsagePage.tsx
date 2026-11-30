@@ -1,5 +1,5 @@
 /**
- * 「用量」· Qoder 分区（趋势）。
+ * 「用量」· Qoder 分区（趋势 / 密钥）。
  *
  * ## ★★ 为什么这里的单位是 **credits**，不是 Token
  *
@@ -32,7 +32,7 @@
  * 宁可这里写一段 20 行的自有列表，也不要一个说错单位的共用组件。
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo } from "react";
 import { AlertTriangle, Coins, Hash, Layers, MessagesSquare, RefreshCw } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 
@@ -42,24 +42,54 @@ import { Card } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ChartFrame } from "@/components/usage/chart-frame";
+import { KeysView } from "@/components/usage/key-ranking";
 import { StatTiles, type StatTile } from "@/components/usage/stat-tiles";
+import type { UsageViewProps } from "@/components/usage/view-param-bar";
 import * as api from "@/lib/api";
 import { creditTrendCaption } from "@/lib/chart-caption";
 import { formatCredits } from "@/components/usage/format";
 import { useT } from "@/lib/i18n";
 import { platformOfPath } from "@/lib/platforms/registry";
+import { normalizeQoderApiKeys, normalizeQoderGatewayLogs } from "@/lib/qoder-gateway";
 import { scopeOf } from "@/lib/scope";
 import { useLocation } from "react-router-dom";
 import { useScope } from "@/lib/use-scope";
+import { useCachedResource } from "@/lib/use-cached-resource";
 import { useRefreshAction } from "@/lib/use-refresh-action";
-import { usageWindowKeys, usageWindowSpanDays, type UsageWindow } from "@/lib/usage-window";
+import type { UsageTokenView } from "@/lib/usage-tabs";
+import { usageWindowKeys, usageWindowSpanDays } from "@/lib/usage-window";
 
-interface Props {
-  /** 受控的取数窗口（参数条在 `UsagePage`）。 */
-  viewWindow: UsageWindow;
+/**
+ * 「按密钥」取数（Qoder：网关请求日志 + 密钥名）。
+ *
+ * 与趋势视图**两条独立数据源**：趋势读本机客户端会话记录，这里读网关日志。
+ * 模块级常量 ⇒ `KeysView` 的 effect 依赖稳定，不会每次渲染重读日志。
+ */
+async function loadQoderKeyUsage() {
+  const [raw, keysRaw] = await Promise.all([
+    api.getQoderGatewayLogs(),
+    api.listQoderApiKeys().catch(() => null),
+  ]);
+  return {
+    entries: normalizeQoderGatewayLogs(raw),
+    keyNames: new Map(normalizeQoderApiKeys(keysRaw).map((key) => [key.id, key.name] as const)),
+  };
 }
 
-export default function QoderUsagePage({ viewWindow }: Props) {
+interface Props extends UsageViewProps {
+  /**
+   * 视图：趋势 / 密钥（积分在 `QoderCreditsPage`）。
+   *
+   * ⚠️ `viewWindow` / `combineAll` / `onViewWindowChange` 来自 `UsageViewProps`：
+   * 窗口是趋势的取数依据；`combineAll` 只用于「密钥」视图的区域过滤（`UsagePage`
+   * 对 `mergeScopes:false` 的平台会传有效值 false），「切窗口」出口本页用不到
+   * （没有「被参数筛没」的兜底按钮），但**按契约接收** —— 视图页的 props 形状统一，
+   * `UsagePage` 才能用同一段代码渲染所有子页。
+   */
+  view?: UsageTokenView;
+}
+
+export default function QoderUsagePage({ view = "trend", viewWindow, combineAll }: Props) {
   const t = useT();
   const location = useLocation();
   const product = platformOfPath(location.pathname);
@@ -73,22 +103,24 @@ export default function QoderUsagePage({ viewWindow }: Props) {
    *   —— 参数条回执写着 A~B，图上却是 A~今天。
    */
   const days = usageWindowSpanDays(viewWindow);
-  const [data, setData] = useState<api.QoderUsageView | null>(null);
-  const [error, setError] = useState("");
+  const load = useCallback(() => api.qoderUsage(scope, days), [scope, days]);
+
+  /**
+   * 走统一缓存：同 scope + 跨度复用快照（切窗口回来不再全量扫 jsonl），
+   * 后台仍会 revalidate（`useCachedResource` 挂载即取数）。
+   * 密钥视图不读这份数据 ⇒ key 为 null，避免为一屏用不上的图表扫日志。
+   */
+  const {
+    data: cached,
+    error: loadError,
+    refresh,
+  } = useCachedResource<api.QoderUsageView>(
+    view === "keys" ? null : `qoder:usage:${scope}:${days}`,
+    load,
+  );
+  const data = cached ?? null;
+  const error = loadError ?? "";
   const { busy, run } = useRefreshAction();
-
-  const load = useCallback(async () => {
-    setError("");
-    try {
-      setData(await api.qoderUsage(scope, days));
-    } catch (e) {
-      setError(api.asError(e));
-    }
-  }, [scope, days]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
 
   /** 窗口键集合（`today` / 档位 / 自定义三态统一口径）。 */
   const windowKeys = useMemo(() => new Set(usageWindowKeys(viewWindow)), [viewWindow]);
@@ -174,6 +206,26 @@ export default function QoderUsagePage({ viewWindow }: Props) {
     [bars],
   );
 
+  /* ★ 2026-11-30：「密钥」是**独立数据源**（网关请求日志），在趋势的
+     错误 / 缺目录 / 空窗口守卫**之前**返回。此前 Qoder 的「密钥」Tab 没有
+     渲染分支，`UsagePage` 也不传 `view` ⇒ 点击后看到的是趋势内容（死 Tab）。
+     它同时不受 `data.source.exists` 影响：只用网关的人（不装客户端）也应能看排行。 */
+  if (view === "keys") {
+    return (
+      <KeysView
+        window={viewWindow}
+        selfScope="qoder"
+        loader={loadQoderKeyUsage}
+        /* 单作用域时排掉另一区域的网关日志（合并态才看全部）。 */
+        accept={combineAll ? undefined : (entry) => entry.region === region}
+        title={t("wbStats.usage.keys.title")}
+        caption={t("wbStats.usage.keys.caption")}
+        emptyTitle={t("wbStats.usage.keys.empty")}
+        emptyHint={t("wbStats.usage.keys.emptyHint")}
+      />
+    );
+  }
+
   if (error) {
     return (
       <Alert variant="destructive">
@@ -182,7 +234,7 @@ export default function QoderUsagePage({ viewWindow }: Props) {
         <AlertDescription>
           <span>{error}</span>
           <div className="mt-2">
-            <Button size="sm" variant="outline" onClick={() => void run(() => load())} disabled={busy}>
+            <Button size="sm" variant="outline" onClick={() => void run(() => refresh())} disabled={busy}>
               {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
               {t("qoder.page.usage.recheck")}
             </Button>
@@ -208,7 +260,7 @@ export default function QoderUsagePage({ viewWindow }: Props) {
             path: data.source.paths[0] ?? "~/.qoder-cn/projects",
           })}
           action={
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => load())}>
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => refresh())}>
               {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
               {t("qoder.page.usage.recheck")}
             </Button>
@@ -226,7 +278,7 @@ export default function QoderUsagePage({ viewWindow }: Props) {
           title={t("qoder.page.usage.empty.title")}
           description={t("qoder.page.usage.empty.description")}
           action={
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => load())}>
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => refresh())}>
               {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
               {t("qoder.page.usage.recheck")}
             </Button>

@@ -38,7 +38,7 @@ import { CreditDivergingBar } from "@/components/usage/credit-diverging-bar";
 import { CreditExpiryBars } from "@/components/usage/credit-expiry-bars";
 import { formatCredits } from "@/components/usage/format";
 import { StatTiles, type StatTile } from "@/components/usage/stat-tiles";
-import type { UsageViewProps } from "@/components/usage/view-param-bar";
+import { useUsageWindowLabel, type UsageViewProps } from "@/components/usage/view-param-bar";
 import * as api from "@/lib/api";
 import { balanceCaption, singleSideCaption } from "@/lib/chart-caption";
 import { displayText } from "@/lib/display-text";
@@ -47,6 +47,7 @@ import type { CreditExpiry, CreditResource, CreditStatistics, RegionFilter } fro
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { useScope } from "@/lib/use-scope";
 import { balanceCurve, creditDailyBars, expiryBuckets } from "@/lib/usage-charts";
+import { dateKey, usageWindowEndsToday, usageWindowKeys } from "@/lib/usage-window";
 import { useAccountsStore } from "@/stores/accounts";
 
 /** 会话级缓存：切走再切回不重取。 */
@@ -67,8 +68,13 @@ function formatDateTime(timestamp: number | null | undefined): string {
   });
 }
 
-export default function CreditStatsPage({ viewWindow, combineAll }: UsageViewProps) {
+export default function CreditStatsPage({
+  viewWindow,
+  combineAll,
+  onViewWindowChange,
+}: UsageViewProps) {
   const t = useT();
+  const windowLabel = useUsageWindowLabel();
   const [scopeRegion] = useScope("workbuddy");
   const region: RegionFilter = combineAll ? "all" : scopeRegion;
   const [stats, setStats] = useState<CreditStatistics | null>(() => statisticsCache[region] ?? null);
@@ -105,6 +111,10 @@ export default function CreditStatsPage({ viewWindow, combineAll }: UsageViewPro
       }
       setLoading(true);
       setError(null);
+      /* ★ 切到一个**没有缓存**的区域时先清空旧区域的 stats：页头 `ScopeChip` 已经显示
+         新作用域，继续挂着旧区域的图表等于用新标签展示旧数据（失败时更甚）。
+         同区域手动刷新（`refresh=true`）不清 —— 那是「原地刷」，保留旧值避免闪白。 */
+      if (!refresh && !statisticsCache[target]) setStats(null);
       try {
         // 资源包（到期分布数据源）来自 store；统计来自后端。
         await fetchAllRegions();
@@ -172,15 +182,19 @@ export default function CreditStatsPage({ viewWindow, combineAll }: UsageViewPro
 
   const buckets = useMemo(() => expiryBuckets(mergedExpiry), [mergedExpiry]);
   const hasExpiry = buckets.some((bucket) => bucket.value > 0);
-  const expiringTotal = useMemo(
-    () =>
-      Object.values(creditByAccount).reduce(
-        (sum, entry) => sum + (entry?.expiringSoonRemaining ?? 0),
-        0,
-      ),
-    [creditByAccount],
-  );
-  const soonestDay = buckets.find((bucket) => bucket.value > 0)?.day;
+  /* ★ 2026-11-30：「即将过期」统一为 **7 天**口径，且数值与 hint **同源**。
+     此前数值取 `expiringSoonRemaining`（后端 7 天），hint 却取 30 天轴的首个到期日
+     ⇒ 会出现「0 · D+20」。现在两处都从 30 天轴的前 7 格派生。 */
+  const soonBuckets = buckets.slice(0, 7);
+  const expiringTotal = soonBuckets.reduce((sum, bucket) => sum + bucket.value, 0);
+  const soonestDay = soonBuckets.find((bucket) => bucket.value > 0)?.day;
+
+  /** 流水与图表同窗口：后端只保留最近一段历史，但参数条选了 7 天就只展示 7 天。 */
+  const windowEvents = useMemo(() => {
+    if (!stats) return [];
+    const keys = new Set(usageWindowKeys(viewWindow));
+    return stats.events.filter((event) => keys.has(dateKey(new Date(event.ts))));
+  }, [stats, viewWindow]);
 
   const accountCount = stats?.accounts.length ?? 0;
   const hasAnyData =
@@ -205,7 +219,9 @@ export default function CreditStatsPage({ viewWindow, combineAll }: UsageViewPro
       icon: CalendarDays,
       label: t("wbStats.usage.credits.expiring"),
       value: formatCredits(expiringTotal),
-      hint: soonestDay ? `D+${soonestDay}` : undefined,
+      hint: soonestDay
+        ? t("wbStats.usage.credits.expiringHint", { days: soonestDay })
+        : t("wbStats.usage.credits.expiringNone"),
     },
   ];
 
@@ -216,6 +232,7 @@ export default function CreditStatsPage({ viewWindow, combineAll }: UsageViewPro
           balancePoints[0].value,
           balancePoints[balancePoints.length - 1].value,
           balancePoints[0].baseline,
+          usageWindowEndsToday(viewWindow),
         )
       : "";
 
@@ -289,6 +306,7 @@ export default function CreditStatsPage({ viewWindow, combineAll }: UsageViewPro
               title={t("wbStats.usage.credits.dailyTitle")}
               caption={singleSideCaption(t)}
               ariaLabel={t("wbStats.usage.credits.dailyAria")}
+              exportRange={windowLabel(viewWindow)}
             >
               <CreditDivergingBar bars={bars} />
             </ChartFrame>
@@ -300,6 +318,7 @@ export default function CreditStatsPage({ viewWindow, combineAll }: UsageViewPro
                 title={t("wbStats.usage.credits.balanceTitle")}
                 caption={balanceCaptionText}
                 ariaLabel={t("wbStats.usage.credits.balanceTitle")}
+                exportRange={windowLabel(viewWindow)}
               >
                 <CreditBalanceArea points={balancePoints} />
               </ChartFrame>
@@ -315,11 +334,18 @@ export default function CreditStatsPage({ viewWindow, combineAll }: UsageViewPro
             ) : null}
           </div>
 
-          {stats.events.length > 0 ? (
+          {windowEvents.length > 0 ? (
             <section className="min-w-0 space-y-2.5" aria-labelledby="credit-ledger-title">
-              <h2 id="credit-ledger-title" className="px-1 text-[13px] font-medium leading-5">
-                {t("wbStats.usage.credits.flowTitle")}
-              </h2>
+              <div className="px-1">
+                <h2 id="credit-ledger-title" className="text-[13px] font-medium leading-5">
+                  {t("wbStats.usage.credits.flowTitle")}
+                </h2>
+                <p className="text-[11px] text-muted-foreground">
+                  {stats.retentionDays > 0
+                    ? t("wbStats.usage.credits.flowNoteRetained", { days: stats.retentionDays })
+                    : t("wbStats.usage.credits.flowNote")}
+                </p>
+              </div>
               <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
                 <div className="min-w-0 overflow-x-auto">
                   <table className="w-full min-w-[560px] text-left text-xs">
@@ -340,7 +366,7 @@ export default function CreditStatsPage({ viewWindow, combineAll }: UsageViewPro
                       </tr>
                     </thead>
                     <tbody>
-                      {stats.events.map((event, index) => {
+                      {windowEvents.map((event, index) => {
                         const account = displayText(event.accountName) || t("wbStats.usage.credits.unknownAccount");
                         if (event.kind === "usage") {
                           return (
@@ -398,6 +424,22 @@ export default function CreditStatsPage({ viewWindow, combineAll }: UsageViewPro
                 </div>
               </Card>
             </section>
+          ) : stats.events.length > 0 ? (
+            /* 有流水、但都不在当前窗口 ⇒ 与 Trae 口径一致地说明「被窗口筛没」，给出口。 */
+            <EmptyState
+              icon={Coins}
+              title={t("wbStats.usage.empty.filtered")}
+              description={t("wbStats.usage.empty.filteredHint")}
+              action={
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onViewWindowChange({ kind: "preset", days: 30 })}
+                >
+                  {t("wbStats.usage.empty.viewAll")}
+                </Button>
+              }
+            />
           ) : null}
 
           {accountCount > 0 ? (

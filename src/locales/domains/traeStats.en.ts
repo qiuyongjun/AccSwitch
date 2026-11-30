@@ -29,6 +29,7 @@ export const en = {
   // ---- Stat tiles (labels come from the shared keys) ----
   "trae.stats.token.summaryAria": "Usage summary",
   "trae.stats.token.summary.activeAccounts": "Active accounts",
+  "trae.stats.token.activeAccountsHint": "From the last {days} days of logs",
 
   // ---- Dimensions the platform cannot provide ----
   "trae.stats.token.unsupportedTitle": "Dimensions not supported by the platform",
@@ -51,11 +52,9 @@ export const en = {
   "trae.stats.credits.loadFailed": "Cannot read Trae credits",
   "trae.stats.credits.overviewAria": "Credits overview",
 
-  // ---- Stat-tile captions (prototype: check-in reward / net ±Y / earliest in D+N days) ----
+  // ---- Stat-tile captions (prototype: check-in reward / net ±Y / earliest expiry within 7 days) ----
   "trae.stats.credits.inHint": "Check-in rewards",
   "trae.stats.credits.netHint": "Net {net}",
-  "trae.stats.credits.soonestHint": "Earliest in {days} days",
-  "trae.stats.credits.noExpiryHint": "Nothing expires within 30 days",
 
   // ---- Daily credits flow (Trae has both sides ⇒ two-way bars; WB only has spend) ----
   "trae.stats.credits.dailyTitle": "Daily credits flow",
@@ -65,16 +64,16 @@ export const en = {
 
   // ---- The prototype's two donuts (WB has no data source ⇒ not rendered) ----
   "trae.stats.credits.accountShareTitle": "Token share by account",
-  "trae.stats.credits.shareNote": "Cumulative",
+  "trae.stats.credits.shareNote": "Last {days} days (does not follow the window)",
   "trae.stats.credits.accountShareAria": "Donut chart of cumulative token share per account",
   "trae.stats.credits.accountShareEmpty": "No account has produced usage yet.",
   "trae.stats.credits.statusTitle": "Gateway status codes",
-  "trae.stats.credits.statusNote": "Current window",
+  "trae.stats.credits.statusNote": "Last {days} days (does not follow the window)",
   "trae.stats.credits.statusAria": "Donut chart of gateway response status codes",
   "trae.stats.credits.statusEmpty": "No gateway requests in this scope.",
 
   // ---- Credits ledger ----
-  "trae.stats.credits.flowNote": "Newest first",
+  "trae.stats.credits.flowNote": "Current window · newest first",
   "trae.stats.credits.recordEarned": "Credits earned",
   "trae.stats.credits.recordSpent": "Credits spent",
   "trae.stats.credits.flowEmptyTitle": "No credits ledger yet",

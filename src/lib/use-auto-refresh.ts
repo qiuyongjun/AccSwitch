@@ -15,9 +15,10 @@ export const CREDIT_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
  *
  * ## 为什么抽出来
  *
- * 三平台的积分视图（`CreditStatsPage` / `TraeCreditsPage` / `QoderCreditsPage`）与
- * 账号页的卡片余额都要「每 10 分钟自动刷新 + 显示上次刷新时间」。各写一份 `setInterval`
+ * 三平台的余额类视图都会「每 10 分钟自动刷新 + 显示上次刷新时间」。各写一份 `setInterval`
  * 会立刻分叉：一处记得判可见性、一处忘了、一处把「上次刷新」写成相对时间永远不会走。
+ * 当前唯一使用者是 `QoderCreditsPage`（WB / Trae 的积分页走各自的统计接口与缓存，
+ * 不按这个节拍轮询）；保留通用签名的目的是让后来者直接复用同一套可见性语义。
  *
  * ## 判据是**数据自己的时刻**，不是定时器的时刻
  *

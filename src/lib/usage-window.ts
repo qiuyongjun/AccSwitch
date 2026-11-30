@@ -148,6 +148,16 @@ export function usageWindowDays(window: UsageWindow, now: number = Date.now()): 
 }
 
 /**
+ * 窗口末日是否就是今天。
+ *
+ * 余额曲线以**当前余额**为末值回推（后端没有逐日余额快照）⇒ 窗口锚在过去时，
+ * 横轴末日与数值的时点不再对应。渲染层据此切换图注措辞。
+ */
+export function usageWindowEndsToday(window: UsageWindow, now: number = Date.now()): boolean {
+  return usageWindowBounds(window, now).to === todayKey(now);
+}
+
+/**
  * 从今天往回数多少天才能**覆盖**该窗口 —— Trae 侧取数用（它的统计接口按
  * 「最近 N 天」拉日志，`days <= 0` 表示不限）。
  *

@@ -939,11 +939,85 @@ check("★ P3 用量页三平台共用同一组件（Qoder 于 2026-10-18 接回
       throw new Error(`用量页没有 lazy 加载 \`${c}\``);
     }
   }
-  /* Qoder 只有 credits 视图（tokens 数据源不存在）⇒ 必须显式关掉 token 视图与子 Tab。 */
-  if (!/qoder:\s*\{[^}]*tokenViews: false/.test(page)) {
-    throw new Error("`USAGE_PAGES.qoder` 没有关掉 token 视图（Qoder 无 token 台账）");
+  /* ★ 2026-11-30：Qoder 的 Token 页**不再**是「只有 credits」—— 它有趋势 / 密钥两个
+     真实视图（密钥走网关日志）。原来的 `tokenViews: false` 断言已删除：那个开关
+     正是「密钥」Tab 在 Qoder 上拿不到 `view`、只能渲染趋势的成因。
+     现在由下一条「每个声明的 Tab 都有渲染分支」统一兜住，且 `tokens` 的类型
+     从 `ElementType` 收紧为 `ComponentType<{ view?: UsageTokenView } & UsageViewProps>`。 */
+  if (!/qoder:\s*\{[^}]*tokens:\s*QoderUsagePage/.test(page)) {
+    throw new Error("`USAGE_PAGES.qoder.tokens` 没有指向 `QoderUsagePage`");
   }
-  return "三平台共用 · 从路由推平台 · 5 个子页面均 lazy · Qoder 仅 credits 视图";
+  return "三平台共用 · 从路由推平台 · 5 个子页面均 lazy · Qoder Token 页消费 view";
+});
+
+check("★ 用量页每个声明的 Tab 都有渲染分支（防「死 Tab」）", () => {
+  /* 2026-11-30 审查实测：`PLATFORM_TABS` 在 WorkBuddy / Qoder 上都声明了「密钥」，
+     但 Token 页没有对应分支、`UsagePage` 又用 `ElementType` 抹掉了 props 类型 ⇒
+     点击「密钥」静默渲染趋势视图，`tsc` 全绿、门禁也不红。
+     本检查把「Tab 表」和「渲染分支」钉在一起：
+       · `trend` 是视图页的默认分支，不需要显式判断；
+       · `credits` 是另一个页面（`USAGE_PAGES.credits`），同样不在此检查；
+       · 其余取值必须在该平台的 Token 页里出现 `view === "<tab>"`。
+     变异：删掉 `TokenStatsPage` 的 `view === "keys"` 分支 ⇒ WB 的 keys 立刻红。 */
+  const page = stripComments(fs.readFileSync(path.join(ROOT, "src/pages/UsagePage.tsx"), "utf8"));
+  const table = page.match(/const PLATFORM_TABS[\s\S]*?\n\};/);
+  if (!table) throw new Error("找不到 `PLATFORM_TABS` 表");
+
+  const pages = {
+    workbuddy: "TokenStatsPage",
+    trae: "TraeTokenStatsPage",
+    qoder: "QoderUsagePage",
+  };
+  /* 从**表本身**解析平台行，而不是只遍历上面这份映射：
+     新增平台时若忘了登记映射，本条必须红（否则「每个声明的 Tab 都有分支」会被绕过）。 */
+  const rows = [...table[0].matchAll(/^\s*([a-z][a-z0-9]*):\s*\[([^\]]*)\]/gm)];
+  if (rows.length === 0) throw new Error("无法从 `PLATFORM_TABS` 解析平台行");
+  const declared = new Set(rows.map((row) => row[1]));
+  for (const product of Object.keys(pages)) {
+    if (!declared.has(product)) {
+      throw new Error(`门禁映射里的 ${product} 不在 \`PLATFORM_TABS\` —— 映射已过期`);
+    }
+  }
+  let checked = 0;
+  for (const [, product, content] of rows) {
+    const file = pages[product];
+    if (!file) {
+      throw new Error(
+        `\`PLATFORM_TABS\` 新增了 ${product}，但门禁没有它的 Token 页映射 —— ` +
+          "请补 mapping，否则无法校验「声明的 Tab 都有渲染分支」",
+      );
+    }
+    const tabs = [...content.matchAll(/"([a-z]+)"/g)].map((match) => match[1]);
+    if (!tabs.includes("trend")) {
+      throw new Error(`${product} 的 Tab 表没有 \`trend\` —— 默认视图必须存在`);
+    }
+    const source = stripComments(fs.readFileSync(path.join(ROOT, `src/pages/${file}.tsx`), "utf8"));
+    for (const tab of tabs) {
+      if (tab === "trend" || tab === "credits") continue;
+      if (!new RegExp(`view === "${tab}"`).test(source)) {
+        throw new Error(
+          `${product} 声明了「${tab}」Tab，但 ${file}.tsx 没有 \`view === "${tab}"\` 分支 —— ` +
+            "点击会落到兜底视图（死 Tab）",
+        );
+      }
+      checked += 1;
+    }
+  }
+
+  /* 类型必须能约束 `view`：退回 `ElementType` 会让同一类错误再次逃过 `tsc`。 */
+  if (!/tokens:\s*ComponentType</.test(page)) {
+    throw new Error(
+      "`USAGE_PAGES.tokens` 不是 `ComponentType` —— `ElementType` 会抹掉子页 props 类型",
+    );
+  }
+  /* 反向：不许再按平台决定「传不传 view」（Qoder 的旧 `tokenViews` 就是这种写法）。 */
+  if (/tokenViews/.test(page)) {
+    throw new Error("`UsagePage` 又出现 `tokenViews` 分支 —— 所有平台的 Token 页都必须收 `view`");
+  }
+  if (!/view=\{active\}/.test(page)) {
+    throw new Error("`UsagePage` 没有把当前 Tab 作为 `view` 传给 Token 页");
+  }
+  return `${rows.length} 个平台 · ${checked} 个非默认 Tab 都有显式分支 · tokens 受 ComponentType 约束 · view 已透传`;
 });
 
 check("★ P2 顶栏作用域选择器：存在 ScopeSelector · 由 TopBar 渲染 · 覆盖全部作用域 · 不在页面内", () => {

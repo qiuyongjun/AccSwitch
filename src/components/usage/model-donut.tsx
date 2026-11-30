@@ -60,15 +60,31 @@ export function ModelDonut({ slices, size = 170 }: { slices: ModelSlice[]; size?
             </Pie>
           </PieChart>
         </ChartContainer>
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
+        <div
+          className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center"
+          /* 中心总量是 HTML 覆盖层（不在 `<svg>` 内）⇒ 导出时由 `ChartFrame` 按这两个属性补画。 */
+          data-export-center={compactTokens(total)}
+          data-export-center-sub={t("wbStats.usage.trend.totalSegment")}
+        >
           <span className="text-sm font-semibold tabular-nums">{compactTokens(total)}</span>
           <span className="text-[10px] text-muted-foreground">{t("wbStats.usage.trend.totalSegment")}</span>
         </div>
       </div>
       <div className="min-w-[160px] flex-1 space-y-1.5">
         {data.map((item) => (
-          <div key={item.name} className="flex min-w-0 items-center gap-2 text-xs">
-            <span className="size-2.5 shrink-0 rounded-[3px]" style={{ backgroundColor: item.fill }} aria-hidden="true" />
+          <div
+            key={item.name}
+            data-export-legend-item
+            data-export-label={item.name}
+            data-export-color={item.fill}
+            className="flex min-w-0 items-center gap-2 text-xs"
+          >
+            <span
+              data-export-swatch
+              className="size-2.5 shrink-0 rounded-[3px]"
+              style={{ backgroundColor: item.fill }}
+              aria-hidden="true"
+            />
             <span className="min-w-0 flex-1 truncate" title={item.name}>
               {item.name}
             </span>

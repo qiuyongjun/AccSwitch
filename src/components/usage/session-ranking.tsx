@@ -18,17 +18,23 @@ import type { SessionPoint } from "@/lib/usage-charts";
 
 import { compactTokens, exactTokens, sharePercent } from "./format";
 
-export function SessionRanking({ points }: { points: SessionPoint[] }) {
+/**
+ * `total` 是**窗口内全部会话**的 Token 之和（不是 `points` 这一批的和）。
+ *
+ * 排行只渲染前 `SESSION_RENDER_LIMIT` 个，若占比用可见切片求和当分母，
+ * 每条占比都会被系统性放大，且与卡片上的「总 Token」对不上。
+ */
+export function SessionRanking({ points, total }: { points: SessionPoint[]; total: number }) {
   const t = useT();
   if (points.length === 0) return null;
-  const total = points.reduce((sum, point) => sum + point.value, 0);
+  const denominator = total > 0 ? total : points.reduce((sum, point) => sum + point.value, 0);
 
   return (
     <div className="min-w-0 space-y-5">
       <div className="space-y-3">
         {points.map((point, index) => {
           const label = displayText(point.title) || t("wbStats.usage.sessions.unnamed");
-          const share = sharePercent(point.value, total);
+          const share = sharePercent(point.value, denominator);
           return (
             <div key={point.id}>
               <div className="mb-1.5 flex min-w-0 items-center gap-3 text-xs">
@@ -46,7 +52,7 @@ export function SessionRanking({ points }: { points: SessionPoint[] }) {
               <div className="ml-8 h-1.5 overflow-hidden rounded-full bg-muted">
                 <div
                   className="h-full rounded-full bg-primary"
-                  style={{ width: share === "—" ? "0%" : `${(point.value / total) * 100}%` }}
+                  style={{ width: share === "—" ? "0%" : `${(point.value / denominator) * 100}%` }}
                 />
               </div>
             </div>
@@ -83,7 +89,7 @@ export function SessionRanking({ points }: { points: SessionPoint[] }) {
                   <td className="px-3 py-2.5 text-right tabular-nums">{exactTokens(point.x)}</td>
                   <td className="px-3 py-2.5 text-right tabular-nums">{compactTokens(point.y)}</td>
                   <td className="px-3 py-2.5 text-right tabular-nums text-muted-foreground">
-                    {sharePercent(point.value, total)}
+                    {sharePercent(point.value, denominator)}
                   </td>
                 </tr>
               );

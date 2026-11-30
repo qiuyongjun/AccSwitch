@@ -54,24 +54,30 @@ export function cumulativeCaption(t: CaptionTranslate, total: number, peak: numb
  *
  * `baseline > 0` ⇒ 写明「非 0」；若基线确实落在 0（曲线触零），
  * 则**不写「非 0」**（写就是撒谎），改用不含该措辞的变体。
+ *
+ * `endsToday`：窗口末日不是今天时，末点画的是**今天的余额**（后端无逐日余额快照，
+ * 只能以当前余额回推）⇒ 必须写明，否则读者会把末点当成那个历史日期的余额。
  */
 export function balanceCaption(
   t: CaptionTranslate,
   first: number,
   last: number,
   baseline: number,
+  endsToday = true,
 ): string {
-  if (baseline > 0) {
-    return t("wbStats.usage.caption.balance", {
-      first: compactNumber(first),
-      last: compactNumber(last),
-      baseline: compactNumber(baseline),
-    });
-  }
-  return t("wbStats.usage.caption.balanceZero", {
+  const key = endsToday
+    ? baseline > 0
+      ? "wbStats.usage.caption.balance"
+      : "wbStats.usage.caption.balanceZero"
+    : baseline > 0
+      ? "wbStats.usage.caption.balancePast"
+      : "wbStats.usage.caption.balancePastZero";
+  const params: Record<string, string | number> = {
     first: compactNumber(first),
     last: compactNumber(last),
-  });
+  };
+  if (baseline > 0) params.baseline = compactNumber(baseline);
+  return t(key, params);
 }
 
 /** 会话散点横轴语义：**记录数**，不是消息数。 */
