@@ -927,6 +927,26 @@ pub(crate) fn windows_process_rows_for_image(image: &str) -> Vec<WindowsProcessR
     }
 }
 
+/// 运行中、映像名命中 `names`（精确匹配、大小写不敏感）的进程**可执行文件路径**。
+///
+/// 一次原生枚举（~10ms），只对匹配项取完整路径（每项 ~10µs）。供「客户端被装到
+/// 非常规目录」的安装探测兜底：客户端正在运行时，它的真实路径就是权威答案，
+/// 不必依赖固定目录表或注册表。
+///
+/// 取不到路径的进程（受保护进程 / 已退出）直接跳过；返回空集表示「没有匹配的
+/// 运行实例」或「枚举失败」—— 调用方按「没找到」处理，不伪造命中。
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_running_exe_paths_for_images(names: &[&str]) -> Vec<PathBuf> {
+    let Ok(rows) = win_proc::snapshot_rows() else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|row| names.iter().any(|name| row.name.eq_ignore_ascii_case(name)))
+        .filter_map(|row| win_proc::image_path(row.pid))
+        .filter(|path| path.is_file())
+        .collect()
+}
+
 /// 收集该 region 的 WorkBuddy/CodeBuddy 进程行，排除本工具、自身 PID 与 crashpad。
 ///
 /// **实时**入口：每次全量枚举一次（[`fresh_process_rows`]），再按

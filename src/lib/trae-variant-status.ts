@@ -154,22 +154,28 @@ let variantsInflight: Promise<TraeVariantStatus[]> | null = null;
  * 「有哪些区域」的控件，选项必须在后端不可用时依然存在，
  * 否则用户连切回另一条线的入口都没有。
  */
-export async function loadTraeVariantStatuses(): Promise<TraeVariantStatus[]> {
+export async function loadTraeVariantStatuses(force = false): Promise<TraeVariantStatus[]> {
   // ★ 在途单航班：切到 Trae 分区时，App 的 `useTraeVariantRunning` 与页面
   // `loadSnapshot` 会在同一拍各调一次 —— 不合并就是一轮切换打两次
   // `get_trae_variants`（含安装探测 + 进程快照）。
   // 只合并**在途**请求，不做 TTL 缓存：`useCachedResource.refresh()` 仍必须
   // 拿到一次真实探测，不能被「刚返回 1 秒的旧结果」冒充。
-  if (variantsInflight) return variantsInflight;
+  //
+  // ⚠️ `force`（「重新检测」）**不参与合并**：它要清后端缓存并重探，若搭上一条
+  // 普通请求的便车，拿到的仍是清缓存之前的结果 —— 按钮看起来没生效。
+  // 非强制请求仍按原口径合并（护栏 `check:scope` 逐字钉住了下面那一行）。
+  if (!force) {
+    if (variantsInflight) return variantsInflight;
+  }
   const run = (async () => {
     try {
-      const result = await api.getTraeVariants();
+      const result = await api.getTraeVariants(force);
       return result.variants?.length ? result.variants : TRAE_VARIANT_FALLBACK;
     } catch {
       return TRAE_VARIANT_FALLBACK;
     }
   })();
-  variantsInflight = run;
+  if (!force) variantsInflight = run;
   try {
     return await run;
   } finally {

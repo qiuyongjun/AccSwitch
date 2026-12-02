@@ -18,6 +18,7 @@ export const zh = {
   "trae.page.accounts.title": "账号",
   "trae.page.accounts.subtitle": "管理 {line} 账号的登录凭据、签到与登录态切换。与 WorkBuddy 的账号库彼此独立。",
   "trae.page.accounts.loadFailed": "无法读取 Trae 数据",
+  "trae.page.accounts.probeUnknown": "未能读取本机客户端状态（探测失败或后端未返回数据）。这不代表客户端未安装 —— 请点「重新检测」重试。",
 
   // ---- 通用 action 结果提示 ----
   "trae.page.accounts.actionDone": "{label}完成",

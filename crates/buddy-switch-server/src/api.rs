@@ -3635,8 +3635,19 @@ async fn api_probe_cancel(RawQuery(query): RawQuery) -> Response {
 // HTTP 状态码映射，不自行拼装业务对象——这正是为了避免 `copy_sessions` 那种
 // 「两条通道返回形状不同」的问题。
 
-async fn api_trae_env() -> Response {
-    json_ok(trae::platform::env_status())
+async fn api_trae_env(RawQuery(query): RawQuery) -> Response {
+    let refresh = refresh_flag(query.as_deref());
+    // `spawn_blocking`：探测要扫盘，未命中时还会起 PowerShell 查注册表（超时 8s）
+    // —— 与同文件其它 Trae 重操作同口径，不能占住 tokio worker。
+    match tokio::task::spawn_blocking(move || trae::platform::env_status_with_refresh(refresh))
+        .await
+    {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(
+            format!("读取 Trae 环境失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
 }
 
 /// GET /api/trae/variants —— **全部** Trae 产品线的独立环境状态（数组）。
@@ -3644,8 +3655,29 @@ async fn api_trae_env() -> Response {
 /// 与 `/api/trae/env` 的分工：`env` 回答"自动挑中的是哪一条"，本端点回答
 /// "每条各自是什么状态"（供前端并排渲染多个图标）。与 Tauri 的
 /// `get_trae_variants` 一一对应。
-async fn api_trae_variants() -> Response {
-    json_ok(trae::platform::variants_status())
+///
+/// `refresh=1` 清空安装探测缓存后再探测 —— 前端「重新检测」按钮走这条，
+/// 避免 30 秒 TTL 让刚装好的客户端仍显示「未检测到」。
+async fn api_trae_variants(RawQuery(query): RawQuery) -> Response {
+    let refresh = refresh_flag(query.as_deref());
+    // 同上：`variants_status` 会逐区域探测（含注册表兜底的 PowerShell），必须离开 worker。
+    match tokio::task::spawn_blocking(move || trae::platform::variants_status_with_refresh(refresh))
+        .await
+    {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(
+            format!("探测 Trae 产品线状态失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// `refresh` 查询参数：前端 `?refresh=true`（URLSearchParams 的字符串化），
+/// 也接受 `1` —— 手写 curl / 调试脚本常用后者。
+fn refresh_flag(query: Option<&str>) -> bool {
+    query_value(query, "refresh")
+        .map(|value| matches!(value.trim(), "1" | "true"))
+        .unwrap_or(false)
 }
 
 async fn api_trae_capabilities() -> Response {

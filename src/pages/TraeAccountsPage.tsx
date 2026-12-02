@@ -290,9 +290,20 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
      只重取账号列表（轻），不连带整份辅助快照（含进程探测）。 */
   useVisibleRevalidate(accountResource.revalidate);
 
+  /**
+   * 「下一次快照读取是否强制重探」。
+   *
+   * 只有**用户主动**触发的刷新（重新检测 / 写操作后的回读）该置 true：
+   * 后端安装探测有 30 秒 TTL，不清缓存就会让「刚装好客户端 → 点重新检测」
+   * 仍然显示「未检测到」。首次挂载不置 —— 让同一次刷新里的多次探测共用缓存。
+   */
+  const forceProbeRef = useRef(false);
+
   /** 登录态仅依赖程序清单，立即接续读取，与积分和环境读取并行。 */
   const loadSnapshot = useCallback(async (): Promise<AccountsSnapshot> => {
-    const programs = loadTraeVariantStatuses().then(async (statuses) => {
+    const force = forceProbeRef.current;
+    forceProbeRef.current = false;
+    const programs = loadTraeVariantStatuses(force).then(async (statuses) => {
       /* ★ 本页只渲染**当前区域**的程序位（`programsFor` 按 `status.variant === variant`
          过滤）⇒ 登录态也只需要当前区域那一到两个程序位。旧实现把两个区域都问一遍，
          每次切换页都多付一轮 `get_trae_profiles`（每次含一个实时 tasklist）。
@@ -304,7 +315,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
       };
     });
     const [envData, creditData, checkinData, programData] = await Promise.all([
-      api.getTraeEnv(),
+      api.getTraeEnv(force),
       api.getTraeCredits(variant),
       api.getTraeCheckinStatus(variant),
       programs,
@@ -345,6 +356,8 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
 
   /** 汇总两份快照的结果，避免辅助读取失败时仍显示「已更新」。 */
   const loadAllWithResult = useCallback(async () => {
+    // 用户主动刷新（重新检测 / 写操作后回读）⇒ 让下一次快照强制清后端探测缓存。
+    forceProbeRef.current = true;
     const results = await Promise.all([refreshAccounts(), refreshSnapshot()]);
     return {
       ok: results.every((result) => result.ok),
@@ -2117,6 +2130,20 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   const regionStatus = snapshot?.variantStatuses.find((item) => item.variant === variant);
 
   /**
+   * 探测结果是否只是「未知」兜底（后端不可用 / 返回空列表）。
+   *
+   * `TRAE_VARIANT_FALLBACK` 里 `installed` 恒为 `false`（它是**结构占位**，不是事实）。
+   * 若把它当成事实，接口一失败页面就会说「本机没有该产品线的客户端」——
+   * 用户反馈的「没有识别到本机的客户端」里就有这一种形态（客户端其实装得好好的）。
+   *
+   * 判据用**引用相等**：成功路径的 `statuses` 是反序列化出的新数组，
+   * 只有失败 / 空列表才会原样返回模块常量。
+   */
+  const probeUnknown = snapshot?.variantStatuses === TRAE_VARIANT_FALLBACK;
+  /** 「本机确定没有客户端」——未知**不算**。所有「未检测到 → 去装」的引导都用它。 */
+  const clientMissing = regionStatus?.installed === false && !probeUnknown;
+
+  /**
    * 「客户端环境」那一行要用的**本区域**客户端状态。
    *
    * ## ★ 为什么不能再用 `env`（`get_trae_env`）—— 用户报障现场
@@ -3318,10 +3345,32 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         /* 首屏空态：与 WorkBuddy 的 `EmptyRegionCard` 同构（可能原因 + 期望产物 + 动作）。 */
         emptyState={
           accounts.length === 0 ? (
-            /* ★ 无客户端形态（issue #62）：本机没有该产品线的客户端时，
+            /* ★ 「探测失败」必须与「本机没装」分开（本轮报障的形态之一）：
+               接口失败时兜底表里 `installed=false` 只是**占位**，不能据此引导用户
+               去装一个已经装好的客户端。 */
+            probeUnknown ? (
+              <Alert variant="destructive">
+                <AlertTriangle />
+                <AlertTitle>{t("trae.page.accounts.loadFailed")}</AlertTitle>
+                <AlertDescription>
+                  <span>{t("trae.page.accounts.probeUnknown")}</span>
+                  <div className="mt-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={recheckAlertBusy}
+                      onClick={() => void runRecheckAlert(() => loadAll())}
+                    >
+                      {recheckAlertBusy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                      {t("trae.page.accounts.emptyRecheck")}
+                    </Button>
+                  </div>
+                </AlertDescription>
+              </Alert>
+            ) : /* ★ 无客户端形态（issue #62）：本机**确定**没有该产品线的客户端时，
                「从本机导入 / 启动客户端」都是死路，换成「浏览器授权 + 导入备份」，
                并把「Trae 还需要客户端里的设备私钥」提前说清（`trae` 标记）。 */
-            regionStatus && regionStatus.installed === false ? (
+            clientMissing ? (
               <ClientlessEmptyCard
                 scopeLabel={scopeLabel(t, scopeOf("trae", variant))}
                 platformLabel={traeVariantLabel(variant)}
@@ -3355,9 +3404,30 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         }
         notices={
           <>
-            {/* 有账号、但本机没有该产品线的客户端：一行说清影响面（网关不受影响）。 */}
-            {regionStatus?.installed === false && accounts.length > 0 ? (
+            {/* 有账号、但本机**确定**没有该产品线的客户端：一行说清影响面（网关不受影响）。 */}
+            {clientMissing && accounts.length > 0 ? (
               <ClientlessStrip scopeLabel={scopeLabel(t, scopeOf("trae", variant))} />
+            ) : null}
+            {/* 探测失败（不是「没装」）：只在没有更具体的 error Alert 时显示，避免两条重复。 */}
+            {probeUnknown && !error ? (
+              <Alert variant="destructive" className="mb-4">
+                <AlertTriangle />
+                <AlertTitle>{t("trae.page.accounts.loadFailed")}</AlertTitle>
+                <AlertDescription>
+                  <span>{t("trae.page.accounts.probeUnknown")}</span>
+                  <div className="mt-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={recheckAlertBusy}
+                      onClick={() => void runRecheckAlert(() => loadAll())}
+                    >
+                      {recheckAlertBusy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                      {t("trae.page.accounts.emptyRecheck")}
+                    </Button>
+                  </div>
+                </AlertDescription>
+              </Alert>
             ) : null}
             {error && (
               <Alert variant="destructive" className="mb-4">

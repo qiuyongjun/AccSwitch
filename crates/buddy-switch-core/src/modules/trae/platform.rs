@@ -106,7 +106,8 @@ pub(crate) fn hidden_command(program: &str) -> std::process::Command {
 #[cfg(windows)]
 const EXE_NAMES: &[&str] = &[
     // ★ issue #28：跨变体 exe 候选同样收敛为**两个合并客户端**
-    //   （`TRAE SOLO*` 那两条客户端已被官方合并卸载）。
+    //   （`TRAE SOLO*` 那两条客户端已被官方合并卸载，且客户端会自动更新，
+    //   不存在长期停留在旧版的用户）。
     "Trae CN.exe",
     "Trae.exe",
 ];
@@ -199,12 +200,20 @@ fn install_probe_cache() -> &'static InstallProbeCache {
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// 清空安装探测缓存。
+/// 清空安装探测缓存（含 exe 路径兜底缓存）。
 ///
-/// 设置里的客户端路径变更后**必须**调用（由 [`super::settings::save`] 统一触发）——
-/// 否则用户改完路径后，30 秒内仍会看到旧的探测结果。
-pub(crate) fn invalidate_install_probe_cache() {
+/// 设置里的客户端路径变更后**必须**调用（由 [`super::settings::save`] 统一触发）；
+/// 用户点「重新检测」时也必须调用（见 [`variants_status_with_refresh`]）——
+/// 否则装完客户端后 30 秒内仍会看到旧的「未检测到」。
+///
+/// ★ 公开（而非 `pub(crate)`）：诊断命令 / 前端重检命令需要它。
+pub fn invalidate_install_probe_cache() {
     install_probe_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    #[cfg(windows)]
+    exe_path_probe_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
@@ -303,6 +312,23 @@ fn detect_install_for_uncached(variant: super::variant::TraeVariant) -> InstallP
                 installed: true,
                 version: version_from_exe(&candidate),
                 exe: Some(candidate),
+            };
+        }
+    }
+
+    // 固定目录表没命中 ⇒ 兜底问「运行中的进程」与注册表（仅 Windows，见
+    // [`exe_path_fallback_for`]）。**只对合并版生效**：退役变体不再是可选程序位，
+    // 不该被区域兜底点亮（它们的探测同时被用例用作「互不干扰」的基线）。
+    #[cfg(windows)]
+    if matches!(
+        variant,
+        super::variant::TraeVariant::TraeMerged | super::variant::TraeVariant::GlobalTraeMerged
+    ) {
+        if let Some(exe) = exe_path_fallback_for(variant.region()) {
+            return InstallProbe {
+                installed: true,
+                version: version_from_exe(&exe),
+                exe: Some(exe),
             };
         }
     }
@@ -437,6 +463,18 @@ fn snapshot_rows_match_names(
 /// `installed` 与 `dataDirExists` 分开返回：装了但从未登录过的客户端
 /// 有其安装目录、却没有 userData 目录，这两种状态在界面上要区别对待。
 pub fn variants_status() -> Value {
+    variants_status_with_refresh(false)
+}
+
+/// [`variants_status`] 的**可强制刷新**版本。
+///
+/// `refresh = true` 先清空安装探测缓存（含 exe 路径兜底）—— 用户点「重新检测」时
+/// 必须走这条，否则 30 秒 TTL 会让刚装好的客户端仍然显示「未检测到」
+/// （那正是本轮报障的形态之一）。
+pub fn variants_status_with_refresh(refresh: bool) -> Value {
+    if refresh {
+        invalidate_install_probe_cache();
+    }
     let items: Vec<Value> = super::region::TraeRegion::all()
         .iter()
         .map(|region| region_status(*region))
@@ -698,6 +736,190 @@ fn secondary_drive_roots() -> Vec<PathBuf> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// 安装探测兜底：运行中进程的 exe 路径 / 注册表（Windows）
+// ---------------------------------------------------------------------------
+//
+// 固定目录表只覆盖常见安装位置。用户把 Trae 装到 `D:\Software\Trae CN`、
+// `%LOCALAPPDATA%\Trae CN` 这类**非常规目录**时，列表扫描一无所获 ⇒ 界面报
+// 「未检测到客户端」，而客户端可能正开着、任务栏里就在眼前。
+//
+// 这里补两条**有权威依据**的兜底（与 CodeBuddy CN 同思路，见
+// `codebuddy_cn_ide.rs` 的 `windows_cn_exe_path_resolved`）：
+//
+// 1. 运行中进程的真实 exe 路径 —— 原生枚举，~10ms，保真度最高；
+// 2. 注册表 `App Paths` / `Uninstall` —— 要起一次 PowerShell，用 5 分钟负缓存摊薄。
+//
+// 两者都只产出「exe 文件路径」，并仍经过**本区域候选名**精确过滤 ——
+// 不会把国际版当成国内版（跨区误判是 issue #3 的老毛病）。
+
+/// exe 路径兜底结果的缓存时长（含「没找到」）。
+///
+/// 注册表探测要 spawn PowerShell（实测 ~1s），未安装该区域客户端的机器会成为
+/// 每次状态查询的固定开销；而安装 / 卸载是低频事件，5 分钟足够。
+/// 用户点「重新检测」会主动清空本缓存（见 [`invalidate_install_probe_cache`]），
+/// 因此不会出现「刚装完却要等 5 分钟」。
+#[cfg(windows)]
+const EXE_PATH_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[cfg(windows)]
+struct ExePathProbeCacheEntry {
+    at: std::time::Instant,
+    path: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+type ExePathProbeCache =
+    std::sync::Mutex<std::collections::HashMap<String, ExePathProbeCacheEntry>>;
+
+#[cfg(windows)]
+fn exe_path_probe_cache() -> &'static ExePathProbeCache {
+    static CACHE: std::sync::OnceLock<ExePathProbeCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 命中 TTL 内缓存则直接返回，否则执行 `probe` 并写回（含 `None` 的负缓存）。
+#[cfg(windows)]
+fn cached_exe_path_probe(key: String, probe: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    let cache = exe_path_probe_cache();
+    {
+        let cache = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache
+            .get(&key)
+            .filter(|entry| entry.at.elapsed() < EXE_PATH_PROBE_TTL)
+        {
+            return entry.path.clone();
+        }
+    }
+    let path = probe();
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            key,
+            ExePathProbeCacheEntry {
+                at: std::time::Instant::now(),
+                path: path.clone(),
+            },
+        );
+    path
+}
+
+/// 本区域**现行合并版**客户端的 exe 名（兜底探测用）。
+///
+/// 只取程序位表里该区域的合并版名字：历史 `TRAE SOLO*` 客户端不参与探测 ——
+/// 官方客户端会自动更新，长期停留在旧版的机器不在支持范围（issue #28 的收敛前提）。
+#[cfg(windows)]
+fn client_exe_names_for(region: super::region::TraeRegion) -> &'static [&'static str] {
+    super::region::program_spec(region, super::region::TraeProgram::Trae).exe_names
+}
+
+/// 运行中的本区域客户端 exe 路径（原生枚举，不 spawn 进程）。
+#[cfg(windows)]
+fn running_client_exe_for(region: super::region::TraeRegion) -> Option<PathBuf> {
+    crate::modules::process::windows_running_exe_paths_for_images(client_exe_names_for(region))
+        .into_iter()
+        .next()
+}
+
+/// 注册表里的本区域客户端 exe 候选（`App Paths` + `Uninstall`）。
+///
+/// `DisplayName` 用宽匹配 `Trae`，但返回前**按本区域 exe 名精确收口** ——
+/// 宽匹配只负责少漏，收口负责不误判（与 `process` 里 WorkBuddy 的做法一致）。
+#[cfg(windows)]
+fn registry_client_exe_candidates(region: super::region::TraeRegion) -> Vec<PathBuf> {
+    let names = client_exe_names_for(region);
+    let name_list = names
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut script = String::new();
+    script.push_str("$ErrorActionPreference='SilentlyContinue'\n$out=@()\n");
+    script.push_str(&format!("$names=@({name_list})\n"));
+    script.push_str(
+        r#"
+$appHives=@(
+  'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
+  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
+  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths'
+)
+foreach ($hive in $appHives) {
+  foreach ($n in $names) {
+    $key = Join-Path $hive $n
+    $props = Get-ItemProperty -LiteralPath $key
+    if ($props) {
+      $def = $props.'(default)'
+      if ($def) { $out += [string]$def }
+      if ($props.Path) { $out += [string](Join-Path $props.Path $n) }
+    }
+  }
+}
+$unHives=@(
+  'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+)
+foreach ($hive in $unHives) {
+  Get-ChildItem -LiteralPath $hive | ForEach-Object {
+    $dn = $_.GetValue('DisplayName')
+    if (-not $dn) { return }
+    # 排除本工具自己的卸载项；其它第三方名字由下方 Rust 侧的**精确 exe 名**收口。
+    if ([string]$dn -match 'buddy-switch|BuddySwitch|accswitch') { return }
+    if ([string]$dn -notmatch 'Trae') { return }
+    $icon = $_.GetValue('DisplayIcon')
+    if ($icon) { $out += [string]$icon }
+    $loc = $_.GetValue('InstallLocation')
+    if ($loc) { foreach ($n in $names) { $out += [string](Join-Path $loc $n) } }
+  }
+}
+$out | ForEach-Object { $_ }
+"#,
+    );
+    let Some(stdout) = crate::modules::process::ps_output(&script, 8) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for line in stdout.lines() {
+        let Some(parsed) = crate::modules::process::parse_windows_display_icon(line) else {
+            continue;
+        };
+        if crate::modules::process::is_self_image_name(&parsed) {
+            continue;
+        }
+        let path = PathBuf::from(parsed);
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(file_name))
+        {
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == &path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// 本区域「列表扫描没命中」时的 exe 兜底：先进程、后注册表。
+#[cfg(windows)]
+fn exe_path_fallback_for(region: super::region::TraeRegion) -> Option<PathBuf> {
+    if let Some(path) = running_client_exe_for(region) {
+        return Some(path);
+    }
+    cached_exe_path_probe(format!("region:{}", region.as_str()), || {
+        registry_client_exe_candidates(region).into_iter().next()
+    })
+}
+
 /// 从「可执行文件所在目录」推导版本号。
 ///
 /// Trae 是 VS Code 系 Electron 应用，`resources/app/package.json` 里带版本号。
@@ -909,8 +1131,9 @@ pub struct InstallProbe {
 /// Trae 安装器允许自选目录，装到 `D:\Programs\...` 很常见，而那几个环境变量
 /// 只覆盖系统盘，漏掉就会表现为「明明装了却提示未安装」。
 ///
-/// 仍然覆盖不到的只剩「装在任意自定义目录」（例如 `D:\Apps\Trae\`），
-/// 该场景由 `custom` 兜底，且报错文案会主动提示这一点。
+/// 仍不在上述目录的安装（例如 `D:\Software\Trae CN`）由两条兜底接住：
+/// 运行中进程的真实 exe 路径 + 注册表 `App Paths` / `Uninstall`
+/// （见 [`exe_path_fallback_for`]）。`custom` 仍是**第一优先级**。
 pub fn detect_install(custom: &[String]) -> InstallProbe {
     // 自定义路径是唯一入参 ⇒ 直接进键：路径一变，缓存自然不命中。
     let key = format!("custom:{}", custom.join("\u{1f}"));
@@ -944,19 +1167,24 @@ fn detect_install_uncached(custom: &[String]) -> InstallProbe {
         }
     }
 
-    // 刻意**不查询注册表卸载项**：
+    // 固定目录表没命中 ⇒ 兜底问「运行中的进程」与注册表（仅 Windows）。
     //
-    // 1. 参考实现用 `reg query /s /f TRAE` 兜底，代价是每次探测都起一个子进程
-    //    （Windows 上还会有控制台窗口闪烁），且在受限环境（沙箱、企业策略）里会被拦截；
-    // 2. [`candidate_exe_paths`] 已覆盖全部**常见**安装位置（`%LOCALAPPDATA%\Programs`、
-    //    `ProgramFiles` / `ProgramFiles(x86)` / `ProgramW6432`，以及非系统盘的
-    //    `<盘符>:\Programs`）；
-    // 3. 真正需要注册表兜底的场景只剩「装在任意自定义目录」（例如 `D:\Apps\Trae\`），
-    //    而该场景已有**更好的**手段：用户在设置里显式指定 `trae_path`
-    //    （见本函数开头的 `custom` 分支），且报错文案会主动提示这一点。
-    //
-    // 换句话说，注册表兜底换来的是「极少数用户少点一次设置」，代价是
-    // 「所有用户每次探测都付一次子进程」。这里选择不付。
+    // 此前这里刻意不查注册表，理由是「代价是每次探测都起子进程」。现在这两条兜底
+    // 只在**列表扫描完全没命中**时才跑，且注册表结果有 5 分钟负缓存
+    // （[`EXE_PATH_PROBE_TTL`]）—— 装了标准目录的机器一分钱不付；没装 Trae 的机器
+    // 5 分钟才起一次 PowerShell。换来的是「装在 `D:\Software\Trae CN`」这类
+    // 常见自定义位置能被自动发现，而不是甩给用户去设置里手填。
+    #[cfg(windows)]
+    for region in super::region::TraeRegion::all() {
+        if let Some(exe) = exe_path_fallback_for(region) {
+            return InstallProbe {
+                installed: true,
+                version: version_from_exe(&exe),
+                exe: Some(exe),
+            };
+        }
+    }
+
     InstallProbe {
         installed: false,
         exe: None,
@@ -1772,6 +2000,14 @@ pub fn capabilities() -> Value {
 /// 逐字拼出来的）；目录不存在时退到安装路径的 exe 名。
 /// **两者都推不出来时为 `null`**，调用方应省略该标签而不是显示一个猜测值。
 pub fn env_status() -> Value {
+    env_status_with_refresh(false)
+}
+
+/// [`env_status`] 的**可强制刷新**版本（语义同 [`variants_status_with_refresh`]）。
+pub fn env_status_with_refresh(refresh: bool) -> Value {
+    if refresh {
+        invalidate_install_probe_cache();
+    }
     let settings = crate::modules::trae::settings::load();
     // 跨区域探测：每个区域配置的路径都要试（只看一条会漏掉另一区域，issue #20）。
     let probe = detect_install(&settings.all_paths());

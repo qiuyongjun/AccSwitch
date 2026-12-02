@@ -2768,9 +2768,12 @@ function variantArgs(variant?: TraeVariantId | null): Record<string, unknown> | 
   return { variant };
 }
 
-/** Trae 客户端安装/运行/数据目录状态（**自动挑中的那一条**，单一视角）。 */
-export function getTraeEnv(): Promise<TraeEnvStatus> {
-  return call("get_trae_env");
+/** Trae 客户端安装/运行/数据目录状态（**自动挑中的那一条**，单一视角）。
+ *
+ * `force = true` 让后端**清空安装探测缓存**后再探测 —— 「重新检测」按钮必须走它，
+ * 否则 30 秒 TTL 会让刚装好的客户端仍显示「未检测到」。 */
+export function getTraeEnv(force = false): Promise<TraeEnvStatus> {
+  return call("get_trae_env", force ? { refresh: true } : undefined);
 }
 
 /**
@@ -2780,10 +2783,11 @@ export function getTraeEnv(): Promise<TraeEnvStatus> {
  * 诊断文案）；本函数回答「每条各自是什么状态」，用于**并排**渲染多个产品图标
  * （对齐 WorkBuddy 右上角三个独立产品图标）。
  *
+ * `force = true` 语义同 [`getTraeEnv`]（清缓存后重探）。
  * 演示模式下该命令会抛错，调用方按空数组处理即可。
  */
-export function getTraeVariants(): Promise<TraeVariantsStatus> {
-  return call("get_trae_variants");
+export function getTraeVariants(force = false): Promise<TraeVariantsStatus> {
+  return call("get_trae_variants", force ? { refresh: true } : undefined);
 }
 
 /** 当前平台的能力与受限项说明。 */

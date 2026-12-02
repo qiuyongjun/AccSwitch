@@ -11,6 +11,7 @@ export const en = {
   "trae.page.accounts.title": "Accounts",
   "trae.page.accounts.subtitle": "Manage credentials, check-in and sign-in state for {line} accounts. The account store is kept separate from WorkBuddy's.",
   "trae.page.accounts.loadFailed": "Cannot read Trae data",
+  "trae.page.accounts.probeUnknown": "Could not read the local client status (probe failed or the backend returned nothing). This does NOT mean the client is not installed — click “Re-check” to retry.",
 
   // ---- Generic action results ----
   "trae.page.accounts.actionDone": "{label} done",

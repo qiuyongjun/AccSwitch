@@ -3143,8 +3143,13 @@ pub async fn trae_merge_legacy_regions() -> Result<Value, String> {
 /// `async` + `spawn_blocking`：本命令要跑 `tasklist` 进程探测并扫两遍安装候选目录，
 /// 实测 0.1–0.25 s。同步执行会在账号页 / 设置页挂载时卡主线程（issue #48）。
 #[tauri::command]
-pub async fn get_trae_env() -> Value {
-    match tauri::async_runtime::spawn_blocking(trae::platform::env_status).await {
+pub async fn get_trae_env(refresh: Option<bool>) -> Value {
+    let refresh = refresh.unwrap_or(false);
+    match tauri::async_runtime::spawn_blocking(move || {
+        trae::platform::env_status_with_refresh(refresh)
+    })
+    .await
+    {
         Ok(value) => value,
         Err(error) => json!({ "error": format!("读取 Trae 环境失败: {error}") }),
     }
@@ -3163,10 +3168,13 @@ pub async fn get_trae_env() -> Value {
 /// `async` + `spawn_blocking`：`variants_status` 内部要做**进程探测**（Windows 起
 /// `tasklist` 子进程），必须离开 Tauri 主线程。
 #[tauri::command]
-pub async fn get_trae_variants() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(trae::platform::variants_status)
-        .await
-        .map_err(|error| format!("探测 Trae 产品线状态失败: {error}"))
+pub async fn get_trae_variants(refresh: Option<bool>) -> Result<Value, String> {
+    let refresh = refresh.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        trae::platform::variants_status_with_refresh(refresh)
+    })
+    .await
+    .map_err(|error| format!("探测 Trae 产品线状态失败: {error}"))
 }
 
 /// GET /api/trae/capabilities —— 当前平台的能力与受限项说明。
