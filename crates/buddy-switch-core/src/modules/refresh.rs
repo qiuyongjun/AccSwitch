@@ -6,17 +6,18 @@
 //! **region 化**：新增 `*_for(region, …)` 变体；旧 CN 签名保留为薄包装。
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 use crate::modules::account::{
-    build_auth_headers, envelope_refresh_error, find_account_for, load_accounts_for,
-    upsert_account_for,
+    envelope_refresh_error, find_account_for, get_str, load_accounts_for, upsert_account_for,
 };
 use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard, WORKBUDDY_API_PREFIX,
 };
 use crate::modules::refresh_gate::with_refresh_lock;
 use crate::modules::region::{region_spec, Region};
+use crate::modules::{at_rest, auth_file};
 
 // 保活运行标志按 region 独立：CN / Global 都会真正执行保活，若共用一个全局标志，
 // 一版的保活周期会把另一版误报为 skipped/already_running（违反 PRD G1「两版互不污染」）。
@@ -113,6 +114,172 @@ fn clear_refresh_failure(account: &mut Value) {
     map.remove("last_refresh_error_at");
 }
 
+/// 官方 auth 文件（`workbuddy-desktop.info`）里当前登录态的快照。
+///
+/// # 为什么刷新链路必须看它
+///
+/// 官方客户端（桌面主进程 / CLI Host）每次启动都会立即刷新，并把轮换后的新令牌
+/// **写回该文件**；而 AccSwitch 此前只在「切换账号」时写这个文件，刷新后只更新自己的
+/// `accounts.json`。两边各刷各的 ⇒ 同一账号出现两代 refresh token，后刷新的一方会被
+/// 服务端按「轮换令牌重用」处理，整条会话被吊销
+/// （`12153 invalid_grant: refresh token revoked (http 401)`）。
+///
+/// 因此刷新前先采用文件里更新的一代、刷新后把新一代写回，才能消除这条分叉。
+struct AuthFileSession {
+    uid: String,
+    domain: String,
+    /// 文件里的 `lastRefreshTime`（毫秒）：判断「谁更新」，并作为写回前的并发护栏。
+    last_refresh: i64,
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    expires_at: Option<i64>,
+    refresh_expires_at: Option<i64>,
+}
+
+impl AuthFileSession {
+    /// 文件里的会话是否就是 `account` 这一条登录态。
+    ///
+    /// **uid 与 domain 必须同时匹配**：同一 uid 在 codebuddy.cn / workbuddy.cn 下是
+    /// 两份不同的凭据，只按 uid 认会把另一域名的令牌写进账号，反而毁掉登录态。
+    fn matches_account(&self, account: &Value) -> bool {
+        let Some(uid) = get_str(account, "uid") else {
+            return false;
+        };
+        if uid != self.uid || self.domain.is_empty() {
+            return false;
+        }
+        get_str(account, "domain").is_some_and(|domain| domain.eq_ignore_ascii_case(&self.domain))
+    }
+}
+
+/// 取令牌字段：兼容官方驼峰与旧版下划线命名；空串视为缺失。
+fn session_secret(obj: &Value, camel: &str, snake: &str) -> Option<String> {
+    obj.get(camel)
+        .or_else(|| obj.get(snake))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// 把官方 auth 文档解析成账号级快照（纯函数，不做 IO / 不启子进程）。
+fn auth_file_session(doc: &Value) -> Option<AuthFileSession> {
+    let auth = doc.get("auth").filter(|value| value.is_object());
+    let auth = auth.unwrap_or(doc);
+    let uid = doc
+        .get("account")
+        .and_then(|account| get_str(account, "uid"))
+        .or_else(|| get_str(auth, "uid"))?;
+    Some(AuthFileSession {
+        uid,
+        domain: get_str(auth, "domain")
+            .or_else(|| get_str(doc, "domain"))
+            .unwrap_or_default(),
+        last_refresh: norm_ts(auth.get("lastRefreshTime"))
+            .or_else(|| norm_ts(auth.get("refreshedAt")))
+            .unwrap_or(0),
+        access_token: session_secret(auth, "accessToken", "access_token"),
+        refresh_token: session_secret(auth, "refreshToken", "refresh_token"),
+        expires_at: norm_ts(auth.get("expiresAt")),
+        refresh_expires_at: norm_ts(auth.get("refreshExpiresAt")),
+    })
+}
+
+/// 尽力解开文件里的加密信封令牌（仅在「同账号且比本地新」时才会走到）。
+///
+/// 解不开**不报错、不阻断**：此时 `refresh_token` 仍为 `None`，调用方会退回使用
+/// 账号库里的令牌（与改造前行为一致）。
+fn unlock_auth_file_session(region: Region, doc: &Value, session: &mut AuthFileSession) {
+    let auth = doc.get("auth").filter(|value| value.is_object());
+    let auth = auth.unwrap_or(doc);
+    let probe = json!({
+        "access_token": auth
+            .get("accessToken")
+            .or_else(|| auth.get("access_token"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "refresh_token": auth
+            .get("refreshToken")
+            .or_else(|| auth.get("refresh_token"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    });
+    if !at_rest::is_unlockable(&probe) {
+        return;
+    }
+    match at_rest::unlock_account_for(region, &probe) {
+        Ok(Some(unlocked)) => {
+            session.access_token =
+                get_str(&unlocked, "access_token").filter(|value| !value.is_empty());
+            session.refresh_token =
+                get_str(&unlocked, "refresh_token").filter(|value| !value.is_empty());
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("[refresh] 官方认证文件令牌未解锁（{}）", error.code()),
+    }
+}
+
+/// 刷新前：若官方 auth 文件里是**同一账号**且**更新**的一代会话，采用它。
+///
+/// 返回「刷新前观察到的文件 `lastRefreshTime`」，作为刷新后写回的并发护栏：
+/// 写回前若发现文件又被官方客户端推进过，就放弃写回，绝不用旧一代覆盖新会话。
+fn adopt_newer_auth_file_session(region: Region, account: &mut Value) -> i64 {
+    let Some(doc) = auth_file::read_auth_file_for(region) else {
+        return 0;
+    };
+    let Some(mut session) = auth_file_session(&doc) else {
+        return 0;
+    };
+    let observed = session.last_refresh;
+    if !session.matches_account(account) {
+        return observed;
+    }
+    let local = norm_ts(account.get("refreshedAt")).unwrap_or(0);
+    if observed <= local {
+        return observed;
+    }
+    if session.access_token.is_none() || session.refresh_token.is_none() {
+        unlock_auth_file_session(region, &doc, &mut session);
+    }
+    let (Some(access_token), Some(refresh_token)) = (session.access_token, session.refresh_token)
+    else {
+        return observed;
+    };
+    account["access_token"] = json!(access_token);
+    account["refresh_token"] = json!(refresh_token);
+    if let Some(value) = session.expires_at {
+        account["expiresAt"] = json!(value);
+    }
+    if let Some(value) = session.refresh_expires_at {
+        account["refreshExpiresAt"] = json!(value);
+    }
+    account["refreshedAt"] = json!(observed);
+    observed
+}
+
+/// 刷新成功后：把新一代令牌写回官方 auth 文件。
+///
+/// 只允许两种情况写回：
+/// 1. 文件里当前就是**同一账号**（uid + domain 都匹配）；
+/// 2. 刷新期间文件没有被官方客户端推进过（`lastRefreshTime` 未变）。
+///
+/// 第 2 条是防「我们刷新期间官方客户端也刷新了」的竞态：那时文件里的代次更新，
+/// 写回旧一代会把对方刚写好的登录态打坏。
+fn sync_refreshed_account_to_auth_file(region: Region, account: &Value, baseline: i64) {
+    let Some(doc) = auth_file::read_auth_file_for(region) else {
+        return;
+    };
+    let Some(session) = auth_file_session(&doc) else {
+        return;
+    };
+    if !session.matches_account(account) || session.last_refresh > baseline {
+        return;
+    }
+    if let Err(error) = auth_file::write_account_to_auth_file_for(region, account) {
+        eprintln!("[refresh] 回写官方认证文件失败：{error}");
+    }
+}
+
 /// 惰性刷新的判据：到期时间缺失 / 已过期 / 剩余不足 `lazy_hours`，且有 refresh token。
 fn is_refresh_due(account: &Value, lazy_hours: i64) -> bool {
     let stale = match account.get("expiresAt").and_then(Value::as_i64) {
@@ -127,6 +294,39 @@ fn is_refresh_due(account: &Value, lazy_hours: i64) -> bool {
         .unwrap_or("")
         .is_empty();
     stale && has_refresh_token
+}
+
+/// 官方刷新端点 origin：与官方客户端一致，取**账号自身的凭据域**。
+///
+/// 只认白名单里的官方主机，绝不拿账号数据拼任意 URL；域与 region 不匹配或未知域
+/// 一律回落到该 region 的默认 billing 基址（fail-closed，与 `region_of` 口径一致）。
+fn refresh_origin_for(region: Region, account: &Value) -> &'static str {
+    let domain = get_str(account, "domain")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match (region, domain.as_str()) {
+        (Region::Cn, "codebuddy.cn" | "www.codebuddy.cn") => "https://www.codebuddy.cn",
+        (Region::Cn, "workbuddy.cn" | "www.workbuddy.cn") => "https://www.workbuddy.cn",
+        (Region::Global, "workbuddy.ai" | "www.workbuddy.ai") => "https://www.workbuddy.ai",
+        _ => region_spec(region).billing_base,
+    }
+}
+
+/// 刷新请求头：逐字对齐官方客户端 `refreshSession()`（`app.asar`，2026-12-02 核实）。
+///
+/// 官方只带 `X-Domain` + `X-Refresh-Token` + `X-Auth-Refresh-Source: plugin`。
+/// **不带 `Authorization`**：拿旧 access token 去换新令牌不是官方形态，也容易被
+/// 上游当成异常来源；刷新只认 `X-Refresh-Token`。
+fn build_refresh_headers(account: &Value, refresh_token: &str) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    headers.insert("X-Refresh-Token".to_string(), refresh_token.to_string());
+    // ★ 官方客户端的刷新渠道标识，实测值就是 `plugin`；缺失可能被风控当异常来源。
+    headers.insert("X-Auth-Refresh-Source".to_string(), "plugin".to_string());
+    if let Some(domain) = get_str(account, "domain").filter(|value| !value.trim().is_empty()) {
+        headers.insert("X-Domain".to_string(), domain);
+    }
+    headers
 }
 
 /// 刷新单账号 token（CN）。
@@ -180,10 +380,17 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
     //   下面每条返回路径都会 `upsert_account_for(region, &account)`，而 `account`
     //   此刻已经是解锁后的值 —— 所以网络刷新失败也不会把解出来的明文丢掉。
     account = try_unlock(region, account);
+    // ★ 先记下「刷新前的 access token」再做 auth 文件对齐：
+    //   `sync_windows_env_for_account` 用它判断 settings env 是否仍是我们上次写入的值。
+    //   若放到 adoption 之后再取，settings 里还是旧 token，新旧都对不上 ⇒ 同步被跳过，
+    //   Windows CLI 认证配置反而更容易「脱节」。
     let previous_access_token = account
         .get("access_token")
         .and_then(|value| value.as_str())
         .map(str::to_string);
+    // 刷新前先对齐官方 auth 文件：官方客户端刚刷新过时，用它的新一代令牌，
+    // 不要拿本地旧一代去撞服务端的轮换重用检测。
+    let auth_file_baseline = adopt_newer_auth_file_session(region, &mut account);
     let rt = account
         .get("refresh_token")
         .and_then(|v| v.as_str())
@@ -201,18 +408,14 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
         return account;
     }
 
-    let mut headers = build_auth_headers(&account);
-    headers.insert("X-Refresh-Token".to_string(), rt.clone());
-    // ⚠️ 本路径**不发** `X-Auth-Refresh-Source`，而 `upstream::refresh_token`
-    // （server 侧同款实现）发 `workbuddy` —— 两处形态不一致，必有一端不像官方客户端。
-    // 该头的取值本身也未定案（详见 `upstream::refresh_token` 里的长注释：
-    // 本仓取值无出处，外部实测记录称官方客户端发 `plugin`）。
-    //
-    // 这里**刻意不动**：给一条正在正常工作的刷新请求加头，是收益未证的 wire 变更。
-    // 要动就两端一起动，且先抓包。两处实现按仓库约定互指，见 `upstream::refresh_token`。
+    // ★ 请求形态逐字对齐官方客户端（`app.asar` 的 `refreshSession()`，2026-12-02 核实）：
+    //   POST `/v2/plugin/auth/token/refresh`，头只有
+    //   `X-Domain` + `X-Refresh-Token` + `X-Auth-Refresh-Source: plugin`，body `{}`。
+    //   官方**不带** `Authorization`，也不带 `X-User-Id` / `X-Enterprise-Id` 等身份头。
+    let headers = build_refresh_headers(&account, &rt);
     let url = format!(
         "{}{WORKBUDDY_API_PREFIX}/auth/token/refresh",
-        region_spec(region).billing_base
+        refresh_origin_for(region, &account)
     );
     let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -294,6 +497,10 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
             previous_access_token.as_deref(),
         );
     }
+    // 把新一代令牌写回官方 auth 文件（仅限同一账号、且期间没被官方客户端推进）。
+    // 不写回的话，官方客户端仍持有旧一代 refresh token，下次刷新会再次触发
+    // reuse 吊销 —— 本次「WorkBuddy 需要重新登录」就是这样来的。
+    sync_refreshed_account_to_auth_file(region, &account, auth_file_baseline);
     account
 }
 
@@ -712,5 +919,244 @@ mod tests {
         assert!(!is_refresh_due(&json!({"expiresAt": now - 1_000}), 24));
         // 到期时间缺失 ⇒ 视作待刷新。
         assert!(is_refresh_due(&json!({"refresh_token": "rt"}), 24));
+    }
+
+    // ------------------------------------------------------------------
+    // 官方刷新请求形态（2026-12-02 从 `app.asar` 的 `refreshSession()` 定案）
+    // ------------------------------------------------------------------
+
+    /// 刷新只带 `X-Domain` / `X-Refresh-Token` / `X-Auth-Refresh-Source: plugin`；
+    /// **不得**带 `Authorization` 或身份头 —— 官方客户端就是不带。
+    ///
+    /// 可证伪：把 `build_auth_headers` 换回来 ⇒ 后三条断言变红。
+    #[test]
+    fn refresh_headers_match_official_client_shape() {
+        let headers = build_refresh_headers(
+            &json!({"domain": "www.workbuddy.cn", "access_token": "AT"}),
+            "RT",
+        );
+        assert_eq!(
+            headers.get("X-Auth-Refresh-Source").map(String::as_str),
+            Some("plugin")
+        );
+        assert_eq!(
+            headers.get("X-Refresh-Token").map(String::as_str),
+            Some("RT")
+        );
+        assert_eq!(
+            headers.get("X-Domain").map(String::as_str),
+            Some("www.workbuddy.cn")
+        );
+        assert!(
+            !headers.contains_key("Authorization"),
+            "刷新不得带旧 access token"
+        );
+        assert!(!headers.contains_key("X-User-Id"));
+        assert!(!headers.contains_key("X-Enterprise-Id"));
+        assert!(!headers.contains_key("X-Tenant-Id"));
+    }
+
+    /// Host 取账号凭据域，但只认白名单；未知域 / 跨 region 一律回落默认基址。
+    ///
+    /// 可证伪：删掉 match 里任一白名单分支或把 `_` 改成拼 domain ⇒ 断言变红。
+    #[test]
+    fn refresh_origin_uses_account_domain_only_for_known_hosts() {
+        for (region, domain, expected) in [
+            (Region::Cn, "www.workbuddy.cn", "https://www.workbuddy.cn"),
+            (Region::Cn, "www.codebuddy.cn", "https://www.codebuddy.cn"),
+            (
+                Region::Global,
+                "www.workbuddy.ai",
+                "https://www.workbuddy.ai",
+            ),
+        ] {
+            assert_eq!(
+                refresh_origin_for(region, &json!({ "domain": domain })),
+                expected,
+                "region={region:?} domain={domain}"
+            );
+        }
+        for (region, domain) in [
+            (Region::Cn, "evil.example.com"),
+            (Region::Cn, "www.workbuddy.ai"),
+            (Region::Global, "www.codebuddy.cn"),
+        ] {
+            assert_eq!(
+                refresh_origin_for(region, &json!({ "domain": domain })),
+                region_spec(region).billing_base,
+                "未知或跨 region 的域不得拼进 URL：{domain}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 官方 auth 文件双向同步（2026-12-02「WorkBuddy 需要重新登录」修复）
+    // ------------------------------------------------------------------
+
+    /// 毫秒级时间戳基准（`norm_ts` 会把小于 1e12 的值当「秒」换算成毫秒，
+    /// 所以用例必须用真实的毫秒量级，不能用 2000 这种小数字）。
+    const T0: i64 = 1_790_000_000_000;
+
+    fn official_doc(uid: &str, domain: &str, last_refresh: i64, at: &str, rt: &str) -> Value {
+        json!({
+            "auth": {
+                "accessToken": at,
+                "refreshToken": rt,
+                "domain": domain,
+                "lastRefreshTime": last_refresh,
+                "expiresAt": last_refresh + 60_000,
+                "refreshExpiresAt": last_refresh + 120_000,
+            },
+            "account": {"uid": uid},
+        })
+    }
+
+    fn write_official_doc(region: Region, doc: &Value) {
+        let path = auth_file::auth_file_path_for(region);
+        std::fs::create_dir_all(path.parent().expect("认证文件应有父目录")).expect("创建认证目录");
+        std::fs::write(&path, serde_json::to_string_pretty(doc).expect("序列化"))
+            .expect("写入认证文件");
+    }
+
+    fn temp_home(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        crate::modules::config::HomeOverrideGuard,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "buddy-switch-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时 home");
+        let guard = crate::modules::config::HomeOverrideGuard::set(&dir);
+        (dir, guard)
+    }
+
+    #[test]
+    fn auth_file_session_reads_official_shape() {
+        let doc = official_doc("u1", "www.workbuddy.cn", T0 + 2_000, "AT2", "RT2");
+        let session = auth_file_session(&doc).expect("应能解析官方文档");
+        assert_eq!(session.uid, "u1");
+        assert_eq!(session.domain, "www.workbuddy.cn");
+        assert_eq!(session.last_refresh, T0 + 2_000);
+        assert_eq!(session.access_token.as_deref(), Some("AT2"));
+        assert_eq!(session.refresh_token.as_deref(), Some("RT2"));
+    }
+
+    /// 加密信封不是「缺失」：解析结果为 `None`，留给解锁步骤填；
+    /// 绝不能把对象当字符串折成空串。
+    #[test]
+    fn auth_file_session_keeps_envelope_as_missing_token() {
+        let doc = json!({
+            "auth": {
+                "accessToken": {"$wbEncrypted": 1, "envelope": "x"},
+                "refreshToken": {"$wbEncrypted": 1, "envelope": "y"},
+                "domain": "www.workbuddy.cn",
+                "lastRefreshTime": 2_000,
+            },
+            "account": {"uid": "u1"},
+        });
+        let session = auth_file_session(&doc).expect("应能解析");
+        assert!(session.access_token.is_none());
+        assert!(session.refresh_token.is_none());
+    }
+
+    /// 同一 uid 在不同域名下是两份凭据：只按 uid 认会把 workbuddy.cn 的令牌
+    /// 写进 codebuddy.cn 的账号，必须拒绝。
+    #[test]
+    fn session_matching_requires_same_uid_and_domain() {
+        let doc = official_doc("u1", "www.workbuddy.cn", 2_000, "AT", "RT");
+        let session = auth_file_session(&doc).expect("应能解析");
+        assert!(session.matches_account(&json!({
+            "uid": "u1", "domain": "www.workbuddy.cn"
+        })));
+        assert!(!session.matches_account(&json!({
+            "uid": "u1", "domain": "www.codebuddy.cn"
+        })));
+        assert!(!session.matches_account(&json!({
+            "uid": "u2", "domain": "www.workbuddy.cn"
+        })));
+    }
+
+    /// 刷新前采用文件里更新的一代；域不一致或文件更旧时不得改账号。
+    ///
+    /// 可证伪：去掉 `matches_account` 里任一条件 ⇒ 第 2/3 段断言变红。
+    #[test]
+    fn adopt_newer_auth_file_session_only_for_same_account() {
+        let (dir, guard) = temp_home("auth-adopt");
+        write_official_doc(
+            Region::Cn,
+            &official_doc("u1", "www.workbuddy.cn", T0 + 5_000, "AT-file", "RT-file"),
+        );
+
+        let mut account = json!({
+            "id": "a1", "uid": "u1", "domain": "www.workbuddy.cn",
+            "access_token": "AT-local", "refresh_token": "RT-local", "refreshedAt": T0 + 1_000
+        });
+        assert_eq!(
+            adopt_newer_auth_file_session(Region::Cn, &mut account),
+            T0 + 5_000
+        );
+        assert_eq!(account["access_token"], json!("AT-file"));
+        assert_eq!(account["refresh_token"], json!("RT-file"));
+        assert_eq!(account["refreshedAt"], json!(T0 + 5_000));
+
+        // 同 uid、不同域名：不得采用。
+        let mut other_domain = json!({
+            "id": "a2", "uid": "u1", "domain": "www.codebuddy.cn",
+            "access_token": "AT-local", "refresh_token": "RT-local", "refreshedAt": T0 + 1_000
+        });
+        let _ = adopt_newer_auth_file_session(Region::Cn, &mut other_domain);
+        assert_eq!(other_domain["refresh_token"], json!("RT-local"));
+
+        // 文件更旧：不得回退本地更新的一代。
+        let mut newer = json!({
+            "id": "a1", "uid": "u1", "domain": "www.workbuddy.cn",
+            "access_token": "AT-local", "refresh_token": "RT-local", "refreshedAt": T0 + 9_000
+        });
+        let _ = adopt_newer_auth_file_session(Region::Cn, &mut newer);
+        assert_eq!(newer["refresh_token"], json!("RT-local"));
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 刷新后写回：只允许同一账号、且刷新期间文件未被官方客户端推进。
+    ///
+    /// 可证伪：去掉 `session.last_refresh > baseline` 护栏 ⇒ 第一段会写出 `RT-new`。
+    #[test]
+    fn sync_refreshed_account_respects_newer_auth_file() {
+        let (dir, guard) = temp_home("auth-sync");
+        write_official_doc(
+            Region::Cn,
+            &official_doc("u1", "www.workbuddy.cn", T0 + 9_000, "AT-old", "RT-old"),
+        );
+        let account = json!({
+            "id": "a1", "uid": "u1", "domain": "www.workbuddy.cn",
+            "access_token": "AT-new", "refresh_token": "RT-new",
+            "token_type": "Bearer",
+            "expiresAt": 4_000_000_000_000i64,
+            "refreshExpiresAt": 4_000_000_000_000i64,
+        });
+
+        // baseline 比文件旧 ⇒ 官方客户端在本次刷新期间推进过，放弃写回。
+        sync_refreshed_account_to_auth_file(Region::Cn, &account, T0 + 1_000);
+        let doc = auth_file::read_auth_file_for(Region::Cn).expect("认证文件应存在");
+        assert_eq!(
+            doc["auth"]["refreshToken"],
+            json!("RT-old"),
+            "不得用旧一代覆盖官方刚写入的新一代"
+        );
+
+        // 基线一致 ⇒ 写回新一代。
+        sync_refreshed_account_to_auth_file(Region::Cn, &account, T0 + 9_000);
+        let doc = auth_file::read_auth_file_for(Region::Cn).expect("认证文件应存在");
+        assert_eq!(doc["auth"]["refreshToken"], json!("RT-new"));
+        assert_eq!(doc["auth"]["accessToken"], json!("AT-new"));
+        assert_eq!(doc["auth"]["domain"], json!("www.workbuddy.cn"));
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

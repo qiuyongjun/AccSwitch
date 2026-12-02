@@ -408,6 +408,11 @@ tauri-plugin: updater / single-instance(deep-link) / autostart / process / windo
 
 ### 5.3 核实后判定「不盲改，仅留档」
 
+> **2026-12-02 更新（已定案）**：直接从官方客户端 `app.asar` 的 `refreshSession()`
+> 读到其刷新请求形态 —— `X-Auth-Refresh-Source: plugin`、不带 `Authorization`、
+> `X-Domain` 取账号凭据域。`core` 与 `upstream` 两端均已对齐为 `plugin`；
+> `core` 刷新不再带 `Authorization`，Host 也改为账号自身的凭据域。以下为当时的决策记录，保留原样。
+
 **① `X-Auth-Refresh-Source` 的取值与缺失**
 
 - 现状：server 侧（`upstream.rs::refresh_token`）发 `workbuddy`；**core 侧（`refresh.rs`）压根不发** ⇒ 两处形态不一致。
@@ -429,7 +434,7 @@ tauri-plugin: updater / single-instance(deep-link) / autostart / process / windo
 | 项 | 事实 | 说明 |
 |---|---|---|
 | **更新签名私钥在 CI 里** | `.github/workflows/build.yml` 用 `secrets.TAURI_SIGNING_PRIVATE_KEY` 在 CI 内签名 | 参考的做法是「**CI 只构建，签名只在本机**」，理由是「能合并 PR 的人可改 workflow 把密钥外传」。⚠️ 但要认清边界：**CI 持有私钥时，签名只防「CDN/传输被篡改」，不防「仓库被攻陷」**（能改源码的人让 CI 签出来的包同样会被用户接受）。改成离线签名是一次**流程变更**，收益是抬高攻击门槛，代价是每次发版多一步手工签名 |
-| **`X-Auth-Refresh-Source` 取值** | 见 5.3 ① | 需要一次抓包定案，两端一起改 |
+| **`X-Auth-Refresh-Source` 取值** | 见 5.3 ① | **2026-12-02 已定案为 `plugin`**（取自官方 `app.asar`），两端已对齐 |
 
 
 ---

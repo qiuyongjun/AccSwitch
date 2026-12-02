@@ -271,13 +271,17 @@ pub fn build_auth_obj(acc: &Value) -> Value {
             "expiresIn".to_string(),
             json!(((expires_at - now) / 1000).max(0)),
         );
-        let refresh_exp = raw
-            .and_then(|r| r.get("refreshExpiresAt"))
-            .and_then(|v| v.as_i64())
+        // 刷新令牌到期时间以账号库的**最新值**为准：`auth_raw` 是导入时的旧快照，
+        // 若先取它，刷新后写回会把过期时间倒退（令牌是新的、有效期是旧的）。
+        let refresh_exp = acc
+            .get("refreshExpiresAt")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                raw.and_then(|r| r.get("refreshExpiresAt"))
+                    .and_then(Value::as_i64)
+            })
             .unwrap_or(expires_at);
-        if !obj.contains_key("refreshExpiresAt") {
-            obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
-        }
+        obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
         obj.insert(
             "refreshExpiresIn".to_string(),
             json!(((refresh_exp - now) / 1000).max(0)),
