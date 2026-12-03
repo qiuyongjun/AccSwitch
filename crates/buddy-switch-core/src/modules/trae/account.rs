@@ -1268,7 +1268,8 @@ pub(crate) struct ExchangedToken {
 /// refresh 交换的失败详情。
 ///
 /// 三态（**三者不得混为一谈**，用户动作完全不同）：
-/// - `server_rejected = true`：服务端**明确拒绝**（旧形态数字 `code != 0`）
+/// - `server_rejected = true`：服务端**明确拒绝**（旧形态数字 `code != 0`，
+///   或火山信封 `20101/040012` = refresh token 无效）
 ///   ⇒ refresh_token 已确定失效 ⇒ 文案「凭据已失效，请重新登录该账号」；
 /// - `invalid_param = true`：上游判**请求参数无效**（火山 `10101/040004` 一类）
 ///   ⇒ **请求形状**与上游协议不符，与凭据无关 ⇒ 文案必须指向「工具需要更新」，
@@ -1303,6 +1304,28 @@ impl RefreshExchangeError {
     /// 字段名还是**未替换的占位符**，所以只能靠码判定，不能靠文案。
     fn params_invalid(code: &str, standard: &str) -> bool {
         code == "10101" || standard == "040004"
+    }
+
+    /// refresh token 已确定失效的两种码：`Code=20101` 与 `StandardCode=040012`。
+    ///
+    /// 实测真机响应：`code=20101/040012: Token 无效：refresh token is invalid.`
+    /// 该 token 已被上游轮换 / 吊销，**任何刷新变体都换不回来**，只能重新登录
+    /// （`docs/specs/api-trae-qoder-per-account-refresh.md` §8.4）。必须认码：
+    /// 同一信封的 `Message` 是本地化文案，不可靠。
+    fn refresh_token_invalid(code: &str, standard: &str) -> bool {
+        code == "20101" || standard == "040012"
+    }
+
+    /// 火山信封错误 → 三态分类（纯函数，便于单测）。
+    ///
+    /// 此前这里把 `20101/040012`（refresh token 失效）也归成「短暂失败」，
+    /// 文案让用户「稍后重试」—— 重试永远不会成功，真正动作是重新登录。
+    fn envelope(code: &str, standard: &str, message: &str) -> Self {
+        Self {
+            message: format!("code={code}/{standard}: {message}"),
+            server_rejected: Self::refresh_token_invalid(code, standard),
+            invalid_param: Self::params_invalid(code, standard),
+        }
     }
 }
 
@@ -1685,8 +1708,9 @@ pub(crate) fn refresh_error_message(error: &RefreshExchangeError) -> String {
 ///
 /// 与 AuthCode 场景的差异：
 /// - refresh_token 可能**不轮换**：响应缺 `RefreshToken` 视为成功（调用方保留旧值）；
-/// - 仅旧形态数字 `code != 0` 判为「服务端明确拒绝」（`server_rejected = true`）；
-///   火山错误信封（20403/20405 等设备/协议错误）视为变体失败、继续探测。
+/// - 「服务端明确拒绝」两来源：旧形态数字 `code != 0`，以及火山信封
+///   `20101/040012`（refresh token 已失效）；
+/// - 其余火山错误信封（20403/20405 等设备/协议错误）视为变体失败、继续探测。
 async fn try_refresh_variant(
     plan: &RefreshVariant,
     device_id: Option<&str>,
@@ -1723,20 +1747,15 @@ async fn try_refresh_variant(
         RefreshExchangeError::transport(format!("解析响应失败 (HTTP {status}): {e}"))
     })?;
 
-    // 火山信封错误：协议级失败（可能是 DeviceProof/设备问题），继续探测下一变体。
+    // 火山信封错误：`envelope` 负责三态分类（设备/协议错误继续探测下一变体，
+    // `20101/040012` = refresh token 已失效则直接终止 —— 换变体也无济于事）。
     if let Some(code) = dig_string(&body, &["ResponseMetadata", "Error", "Code"]) {
         if code != "0" {
             let message = dig_string(&body, &["ResponseMetadata", "Error", "Message"])
                 .unwrap_or_else(|| "未知错误".into());
             let standard = dig_string(&body, &["ResponseMetadata", "Error", "StandardCode"])
                 .unwrap_or_default();
-            // ★ `10101/040004` = 「参数无效」⇒ 请求**形状**问题，不是凭据问题。
-            //   必须与网络抖动分开：它重试一万次也不会成功（2026-10-22 缺陷）。
-            return Err(RefreshExchangeError {
-                message: format!("code={code}/{standard}: {message}"),
-                server_rejected: false,
-                invalid_param: RefreshExchangeError::params_invalid(&code, &standard),
-            });
+            return Err(RefreshExchangeError::envelope(&code, &standard, &message));
         }
     }
     // 旧形态数字 code：**唯一可信的**「服务端明确拒绝」信号。
@@ -3522,6 +3541,51 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
         // 20403/20405 是设备相关错误码，**不**归到「参数无效」。
         assert!(!RefreshExchangeError::params_invalid("20403", ""));
         assert!(!RefreshExchangeError::params_invalid("0", "0"));
+
+        // ★ 火山 refresh token 失效码（真机实测 `20101/040012`）必须认作服务端拒绝，
+        //   否则文案会说「稍后重试」，而重试永远不会成功。
+        assert!(RefreshExchangeError::refresh_token_invalid(
+            "20101", "040012"
+        ));
+        assert!(RefreshExchangeError::refresh_token_invalid("20101", ""));
+        assert!(RefreshExchangeError::refresh_token_invalid("", "040012"));
+        assert!(!RefreshExchangeError::refresh_token_invalid("20403", ""));
+        assert!(!RefreshExchangeError::refresh_token_invalid(
+            "10101", "040004"
+        ));
+    }
+
+    /// ★ 火山信封 `20101/040012`（refresh token 已失效）必须映射成
+    /// 「凭据已失效，请重新登录」，而不是「稍后重试」。
+    ///
+    /// 可证伪性：把 [`RefreshExchangeError::envelope`] 里的 `server_rejected`
+    /// 改回 `false`，第一条断言变红 —— 2026-12-03 的 QYJ 报障正是这种形态：
+    /// token 已被上游轮换，界面却让用户「稍后重试」。
+    #[test]
+    fn envelope_maps_invalid_refresh_token_to_relogin_hint() {
+        let error = RefreshExchangeError::envelope(
+            "20101",
+            "040012",
+            "Token 无效：refresh token is invalid.",
+        );
+        assert!(
+            error.server_rejected,
+            "refresh token 失效必须归入服务端拒绝"
+        );
+        assert!(!error.invalid_param);
+        let message = refresh_error_message(&error);
+        assert!(message.contains("凭据已失效"), "{message}");
+        assert!(message.contains("重新登录"), "{message}");
+        assert!(!message.contains("稍后重试"), "{message}");
+
+        // 参数无效与设备错误两种信道不得被这条规则误伤。
+        let invalid = RefreshExchangeError::envelope("10101", "040004", "无效参数");
+        assert!(!invalid.server_rejected);
+        assert!(invalid.invalid_param);
+
+        let device = RefreshExchangeError::envelope("20403", "", "Device not match");
+        assert!(!device.server_rejected);
+        assert!(!device.invalid_param);
     }
 
     /// ★ 三种失败 → 三种用户动作；尤其是「参数无效」**不得**说成「稍后重试」。
