@@ -88,7 +88,7 @@ import {
 import { copyText } from "@/lib/clipboard";
 import { displayText } from "@/lib/display-text";
 import { isExpiryUrgent, summarizeExpiry, type ExpiringBatch } from "@/lib/credit-expiry";
-import { formatDate } from "@/lib/format";
+import { formatDate, formatExpiry } from "@/lib/format";
 import { regionDescriptor } from "@/lib/region";
 import { scopeOf } from "@/lib/scope";
 import { useRefreshAction } from "@/lib/use-refresh-action";
@@ -169,7 +169,7 @@ function isWorkbuddyCurrent(account: AccountMeta, current: AppStatus["current"] 
  * 指标块与「凭据」页签共用这一处，口径不漂移（2026-10-26 用户要求：
  * 「可正常使用」不携带信息，换成到期时间）。
  *
- * ⚠️ `expiresAt` 只认**正数毫秒**：`0` 过 `formatDate` 会变成「—」，
+ * ⚠️ `expiresAt` 只认**正数毫秒**：`0` 过 `formatExpiry` 会变成「—」，
  * 拼出来是「有效至 —」，比不写更糟。
  */
 function credentialHintOf(
@@ -181,7 +181,7 @@ function credentialHintOf(
     return t("shared.stat.credentialBadSub");
   }
   return typeof account.expiresAt === "number" && account.expiresAt > 0
-    ? t("shared.stat.credentialValidUntil", { date: formatDate(account.expiresAt) })
+    ? t("shared.stat.credentialValidUntil", { date: formatExpiry(account.expiresAt) })
     : t("wbAccounts.card.forever");
 }
 
@@ -2846,7 +2846,7 @@ function RegionPanel({ region }: { region: Region }) {
                 typeof detail.expiresAt === "number"
                   ? detail.expiresAt < Date.now()
                     ? t("wbAccounts.detail.expired")
-                    : formatDate(detail.expiresAt)
+                    : formatExpiry(detail.expiresAt)
                   : t("wbAccounts.card.forever"),
             },
             {
@@ -3003,7 +3003,7 @@ function RegionPanel({ region }: { region: Region }) {
               label: t("wbAccounts.detail.refreshTokenExpiry"),
               value:
                 typeof detail.refreshExpiresAt === "number"
-                  ? formatDate(detail.refreshExpiresAt)
+                  ? formatExpiry(detail.refreshExpiresAt)
                   : "—",
               mono: true,
             },
