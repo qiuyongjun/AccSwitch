@@ -16,7 +16,7 @@ use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard, WORKBUDDY_API_PREFIX,
 };
 use crate::modules::refresh_gate::with_refresh_lock;
-use crate::modules::region::{region_spec, Region};
+use crate::modules::region::{domain_matches, region_spec, Region};
 use crate::modules::{at_rest, auth_file};
 
 // 保活运行标志按 region 独立：CN / Global 都会真正执行保活，若共用一个全局标志，
@@ -141,14 +141,34 @@ impl AuthFileSession {
     ///
     /// **uid 与 domain 必须同时匹配**：同一 uid 在 codebuddy.cn / workbuddy.cn 下是
     /// 两份不同的凭据，只按 uid 认会把另一域名的令牌写进账号，反而毁掉登录态。
-    fn matches_account(&self, account: &Value) -> bool {
+    fn matches_account(&self, region: Region, account: &Value) -> bool {
         let Some(uid) = get_str(account, "uid") else {
             return false;
         };
         if uid != self.uid || self.domain.is_empty() {
             return false;
         }
-        get_str(account, "domain").is_some_and(|domain| domain.eq_ignore_ascii_case(&self.domain))
+        // ★ 2026-12-04：**按 region 判，不按域名字符串判**。
+        //
+        //   账号库里的 `account.domain` 是 **API 域**（CN 实测 `www.codebuddy.cn`，
+        //   取自 `region_spec(..).billing_base`），而认证文件里的 `auth.domain` 是
+        //   **凭据域**（CN 实测 `www.workbuddy.cn`）。两者本来就不是同一个字符串 ——
+        //   按 `eq_ignore_ascii_case` 比，所有真实 CN 账号都判成「不是同一个账号」，
+        //   于是 `adopt_newer_auth_file_session` 与 `sync_refreshed_account_to_auth_file`
+        //   **双双静默 return**：v2026.12.21124 的「双向同步」在真实数据上从未生效，
+        //   客户端与本工具照样各持一代 RT（2026-12-04 20:35 会话被撤销的直接原因）。
+        //
+        //   真正要守的安全属性是「别把 Global 的凭据写进 CN」（安全红线 F），
+        //   那一条 `domain_matches` 就够；uid + region 才是身份，域名只是它的写法之一。
+        if !domain_matches(region, &self.domain) {
+            return false;
+        }
+        // 账号记录那边只要求「不是另一个 region 的域」：缺省 / 空域按「没写」放过
+        // （历史数据里确实存在没有 `domain` 的老账号），有值就必须落在同一个 region。
+        match get_str(account, "domain") {
+            Some(domain) if !domain.is_empty() => domain_matches(region, &domain),
+            _ => true,
+        }
     }
 }
 
@@ -231,7 +251,7 @@ fn adopt_newer_auth_file_session(region: Region, account: &mut Value) -> i64 {
         return 0;
     };
     let observed = session.last_refresh;
-    if !session.matches_account(account) {
+    if !session.matches_account(region, account) {
         return observed;
     }
     let local = norm_ts(account.get("refreshedAt")).unwrap_or(0);
@@ -272,7 +292,7 @@ fn sync_refreshed_account_to_auth_file(region: Region, account: &Value, baseline
     let Some(session) = auth_file_session(&doc) else {
         return;
     };
-    if !session.matches_account(account) || session.last_refresh > baseline {
+    if !session.matches_account(region, account) || session.last_refresh > baseline {
         return;
     }
     if let Err(error) = auth_file::write_account_to_auth_file_for(region, account) {
@@ -1062,21 +1082,49 @@ mod tests {
         assert!(session.refresh_token.is_none());
     }
 
-    /// 同一 uid 在不同域名下是两份凭据：只按 uid 认会把 workbuddy.cn 的令牌
-    /// 写进 codebuddy.cn 的账号，必须拒绝。
+    /// 会话归属**按 region + uid 判**，不按域名字符串判。
+    ///
+    /// 2026-12-04 的现场数据就是这条用例的第 1 段：账号库里 CN 账号的 `domain` 是
+    /// `www.codebuddy.cn`（API 域），认证文件的 `auth.domain` 是 `www.workbuddy.cn`
+    /// （凭据域）。旧实现按字符串相等比 ⇒ 恒不相等 ⇒ 双向同步对真实账号**从未生效**。
+    ///
+    /// 可证伪：把 `domain_matches(region, ..)` 换回 `eq_ignore_ascii_case` 比
+    /// `account.domain` ⇒ 第 1 段立刻红。
     #[test]
-    fn session_matching_requires_same_uid_and_domain() {
+    fn session_matching_is_region_scoped_not_domain_literal() {
         let doc = official_doc("u1", "www.workbuddy.cn", 2_000, "AT", "RT");
         let session = auth_file_session(&doc).expect("应能解析");
-        assert!(session.matches_account(&json!({
-            "uid": "u1", "domain": "www.workbuddy.cn"
-        })));
-        assert!(!session.matches_account(&json!({
-            "uid": "u1", "domain": "www.codebuddy.cn"
-        })));
-        assert!(!session.matches_account(&json!({
-            "uid": "u2", "domain": "www.workbuddy.cn"
-        })));
+
+        assert!(
+            session.matches_account(
+                Region::Cn,
+                &json!({"uid": "u1", "domain": "www.codebuddy.cn"})
+            ),
+            "★ 同一 region 的两个域（API 域 / 凭据域）必须认作同一账号"
+        );
+        assert!(session.matches_account(
+            Region::Cn,
+            &json!({"uid": "u1", "domain": "www.workbuddy.cn"})
+        ));
+        // 跨 region 必须拒绝：把 Global 的凭据写进 CN 账号是安全红线 F。
+        assert!(!session.matches_account(
+            Region::Global,
+            &json!({"uid": "u1", "domain": "www.codebuddy.cn"})
+        ));
+        assert!(!session.matches_account(
+            Region::Cn,
+            &json!({"uid": "u2", "domain": "www.codebuddy.cn"})
+        ));
+        // 文件里没有凭据域 ⇒ 认不出是哪个 region，一律拒绝。
+        let no_domain = auth_file_session(&json!({
+            "account": {"uid": "u1"},
+            "auth": {"accessToken": "AT", "refreshToken": "RT"}
+        }))
+        .expect("应能解析");
+        assert!(!no_domain.matches_account(
+            Region::Cn,
+            &json!({"uid": "u1", "domain": "www.codebuddy.cn"})
+        ));
     }
 
     /// 刷新前采用文件里更新的一代；域不一致或文件更旧时不得改账号。
@@ -1102,13 +1150,23 @@ mod tests {
         assert_eq!(account["refresh_token"], json!("RT-file"));
         assert_eq!(account["refreshedAt"], json!(T0 + 5_000));
 
-        // 同 uid、不同域名：不得采用。
-        let mut other_domain = json!({
-            "id": "a2", "uid": "u1", "domain": "www.codebuddy.cn",
+        // 同 uid、**跨 region** 的域：不得采用（安全红线 F）。
+        let mut cross_region = json!({
+            "id": "a2", "uid": "u1", "domain": "www.workbuddy.ai",
             "access_token": "AT-local", "refresh_token": "RT-local", "refreshedAt": T0 + 1_000
         });
-        let _ = adopt_newer_auth_file_session(Region::Cn, &mut other_domain);
-        assert_eq!(other_domain["refresh_token"], json!("RT-local"));
+        let _ = adopt_newer_auth_file_session(Region::Cn, &mut cross_region);
+        assert_eq!(cross_region["refresh_token"], json!("RT-local"));
+
+        // 同 uid、**同 region 的另一个域**（真实 CN 账号存的是 API 域 www.codebuddy.cn）：
+        // 必须采用 —— 这一条就是 2026-12-04 那次「双向同步静默失效」的根因。
+        let mut same_region = json!({
+            "id": "a3", "uid": "u1", "domain": "www.codebuddy.cn",
+            "access_token": "AT-local", "refresh_token": "RT-local", "refreshedAt": T0 + 1_000
+        });
+        let _ = adopt_newer_auth_file_session(Region::Cn, &mut same_region);
+        assert_eq!(same_region["refresh_token"], json!("RT-file"));
+        assert_eq!(same_region["refreshedAt"], json!(T0 + 5_000));
 
         // 文件更旧：不得回退本地更新的一代。
         let mut newer = json!({

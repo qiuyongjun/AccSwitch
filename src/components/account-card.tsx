@@ -18,7 +18,7 @@ import { demoModeEnabled } from "@/lib/demo-mode";
 import { displayText } from "@/lib/display-text";
 import { EXPIRY_TIP_LIMIT, expiryDay, isExpiryUrgent, summarizeExpiry, type ExpirySummary } from "@/lib/credit-expiry";
 import { formatAbsoluteTime } from "@/lib/catalog-source";
-import { formatDate } from "@/lib/format";
+import { formatExpiry } from "@/lib/format";
 import { useT, type Translate } from "@/lib/i18n";
 import { CheckinIcon, GrowthTaskIcon } from "@/lib/semantic-icons";
 import type { DrawerTab } from "@/lib/drawer-tab-preference";
@@ -656,8 +656,8 @@ export function AccountStatusBadge({
  * 「凭据到期 · 刷新令牌到期」——**三平台卡片与表格共用的唯一实现**（2026-10-26）。
  *
  * 卡片放在指标行下方单起一行；表格的「凭据」列用 `layout="column"` 渲染同一份内容。
- * 抽出来的理由与状态徽章一致：两处各写一遍必然漂移 —— 日期格式（`formatDate` 的
- * `MM-DD HH:mm`）、「刷新令牌到期」缺值时的三分支（有值 / 需重登 / 未知）都是易分叉处。
+ * 抽出来的理由与状态徽章一致：两处各写一遍必然漂移 —— 日期格式（`formatExpiry`：同年
+ * `MM-DD HH:mm`、跨年补 `YYYY-`）、「刷新令牌到期」缺值时的三分支（有值 / 需重登 / 未知）都是易分叉处。
  *
  * ## 入参为什么是**结构类型**而不是 `Pick<AccountMeta, …>`
  *
@@ -715,7 +715,7 @@ export function CredentialExpiryMeta({
       <Tooltip>
         <TooltipTrigger asChild>
           <span className="whitespace-nowrap">
-            {t("wbAccounts.card.credentialExpiry")} {formatDate(account.expiresAt ?? 0)}
+            {t("wbAccounts.card.credentialExpiry")} {formatExpiry(account.expiresAt ?? 0)}
           </span>
         </TooltipTrigger>
         <TooltipContent side="top">{t("wbAccounts.card.credentialExpiryTip")}</TooltipContent>
@@ -732,7 +732,7 @@ export function CredentialExpiryMeta({
               <span className="whitespace-nowrap">
                 {t("wbAccounts.card.refreshTokenExpiry")}{" "}
                 {account.refreshExpiresAt
-                  ? formatDate(account.refreshExpiresAt)
+                  ? formatExpiry(account.refreshExpiresAt)
                   : account.needsRelogin
                     ? t("shared.stat.credentialRelogin")
                     : "—"}

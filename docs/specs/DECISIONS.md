@@ -1,4 +1,4 @@
-# 决策清单（D1–D56）—— **✅ 全部已确认**
+# 决策清单（D1–D57）—— **✅ 全部已确认**
 
 > ⚠️ **另有一组决策只在 `UNIFIED-GATEWAY-ARCH.md` §10（P16 统一入口，8 条，AI 定稿）**，
 > 尚未并入本文件编号；索引见本文 **K 段**。
@@ -1075,6 +1075,37 @@ loading toast —— 之前整个过程只有一枚忙态，慢的时候（上�
   `TraeAccountsPage`（进度 toast）、`qoderPages.*` / `traePages.*` 词条。
 - **选反方案的代价**：维持「请先退出客户端」⇒ Qoder 的换号永远是三步骤，且用户不知道自己
   该在什么时候退、退完要不要再开；只加文案不加关闭能力，等于把成本留在用户身上。
+
+### D57 「同一个账号」按 **uid + region** 判，不按域名字符串判 —— ✅ **已落地（2026-12-04）**
+
+**结论**：`refresh.rs` 的 `AuthFileSession::matches_account` 改为「`uid` 相同 +
+认证文件里的凭据域属于目标 region + 账号记录里的域不属于**另一个** region」，
+不再要求 `account.domain` 与 `auth.domain` 字符串相等。
+
+**理由**：账号库里的 `domain` 是 **API 域**（CN 实测 `www.codebuddy.cn`，取自
+`region_spec(..).billing_base`），而认证文件的 `auth.domain` 是 **凭据域**
+（CN 实测 `www.workbuddy.cn`）。两者本来就不是同一个字符串 ⇒ 旧判定对**所有真实 CN 账号**
+恒为假 ⇒ `adopt_newer_auth_file_session` 与 `sync_refreshed_account_to_auth_file`
+**双双静默 return**，「双向同步」是一段看起来在工作、实际从未执行的死代码：
+
+| 时刻 | 事件 |
+|:--|:--|
+| 12-02 | v2026.12.21124 上线「与官方 auth 文件双向同步令牌」 |
+| 12-04 20:02:57 | 本工具刷新成功；`sync_refreshed_account_to_auth_file` 被域判定拦下，**没回写** |
+| 12-04 20:03:11 | 客户端启动，读到的是**上一代**凭据 |
+| 12-04 20:35:48 | 客户端拿旧 RT 去刷 ⇒ `invalid_grant: refresh token revoked`（HTTP 401）⇒「登录已失效」 |
+
+现场证据：客户端 `logout-origin.json` 记 `reason=session_expired` /
+`trigger=renderer.auth_expired`；本工具账号库同一时刻落的是
+`刷新失败(code=12153): … refresh token revoked (http 401)`；两边 JWT 的 `sid` 同为
+`f6d22a0c-…` —— 同一条会话，客户端一 `auth:logout`，本工具手里的「新」令牌陪葬。
+
+- **定了会动什么**：`matches_account` 增加 `region` 参数（两处调用点：adopt / 回写）；
+  用例 `session_matching_is_region_scoped_not_domain_literal` 按 region 断言，并把
+  「同 uid + API 域 vs 凭据域**必须**匹配」写成第一条 —— 它就是本次事故的根因。
+- **选反方案（继续按字符串比）的代价**：回写与收养继续是**死代码**，而它看起来是活的。
+  这比没有这段代码更坏：排障时会先假设「回写已经做了」，于是往上游、往风控那边查。
+- **安全边界不变**：跨 region 仍然拒绝（Global 凭据不得写进 CN），复用既有 `domain_matches`。
 
 ---
 
