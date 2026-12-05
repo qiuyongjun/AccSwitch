@@ -207,6 +207,25 @@ export function BackupSection() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const fileTextRef = useRef("");
+  /**
+   * ★ 预览请求序号（2026-12-05 安全审计 P2）。
+   *
+   * 切冲突策略会**重新预览**（计数口径随策略变化），但旧请求不会取消：慢的那一份
+   * 回来后会把新预览覆盖掉 ⇒ 界面显示的计数属于**另一个策略**，用户据此点「开始导入」
+   * 看到的就是错的「会改什么」。序号只让**最后一次**请求落地。
+   */
+  const previewSeq = useRef(0);
+
+  /* 弹框关闭后组件被卸载，但 `preview` 存在 store 里 ⇒ 重开时「有预览、没有源文本」：
+     按钮可点却静默无效（`fileTextRef` 已随组件销毁）。重开时把这种**半截状态**清掉，
+     让用户重新选文件（而不是对着一个点不动的按钮）。 */
+  useEffect(() => {
+    if (!fileTextRef.current && useBackupStore.getState().preview) {
+      setPreview(null);
+    }
+    // 只在挂载时检查一次：之后的预览都来自本组件自己的选择动作。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /* ---- 各作用域条目数（驱动勾选旁的数字与预估；§3.10 第 1 条：不写死）---- */
   useEffect(() => {
@@ -317,16 +336,25 @@ export function BackupSection() {
   }
 
   function runPreview(text: string, policy = conflict) {
+    const sequence = ++previewSeq.current;
     setReading(true);
     setPreviewError("");
     api
       .previewImportBackup(text, policy)
-      .then((res) => setPreview(res))
+      .then((res) => {
+        // 已被更新的预览请求取代（切了策略 / 又选了文件）⇒ 丢弃这份。
+        if (sequence !== previewSeq.current) return;
+        setPreview(res);
+      })
       .catch((e) => {
+        if (sequence !== previewSeq.current) return;
         setPreview(null);
         setPreviewError(api.asError(e));
       })
-      .finally(() => setReading(false));
+      .finally(() => {
+        // 旧请求不得把新请求的「读取中」关掉。
+        if (sequence === previewSeq.current) setReading(false);
+      });
   }
 
   function onFileChange(event: React.ChangeEvent<HTMLInputElement>) {
@@ -348,6 +376,9 @@ export function BackupSection() {
   }
 
   function cancelPreview() {
+    // 取消后，飞行中的那次预览回来也不得再把卡片挂上来。
+    previewSeq.current += 1;
+    setReading(false);
     setPreview(null);
     setPreviewError("");
     setImportError("");
@@ -364,7 +395,8 @@ export function BackupSection() {
 
   async function runImport() {
     const text = fileTextRef.current;
-    if (!text || pending) return;
+    // ★ `reading`：预览仍在重算（刚切了策略）⇒ 屏幕上的计数属于旧策略，不能开始写入。
+    if (!text || pending || reading) return;
     setPending(true);
     setImportError("");
     try {
@@ -649,6 +681,8 @@ export function BackupSection() {
               onCancel={cancelPreview}
               onRun={() => void runImport()}
               pending={pending}
+              /* 预览重算中：卡片上的计数属于**上一个**策略 ⇒ 暂时不许开始导入。 */
+              recalculating={reading}
             />
           ) : (
             <>

@@ -66,6 +66,13 @@ interface Props {
   onRun: () => void;
   /** 导入进行中（按钮内 `<Loader2>`，**不是**区块加载态）。 */
   pending: boolean;
+  /**
+   * 预览正在重算（切了冲突策略，新计数尚未返回）。
+   *
+   * 此时卡片上的计数属于**上一个**策略 —— 让「开始导入」可点等于让用户按错的
+   * 「会改什么」做不可逆决定（2026-12-05 安全审计 P2）。故此期间禁用「开始导入」。
+   */
+  recalculating?: boolean;
 }
 
 /** 导入预览卡。 */
@@ -76,6 +83,7 @@ export function BackupImportPreview({
   onCancel,
   onRun,
   pending,
+  recalculating = false,
 }: Props) {
   const t = useT();
   const rows = Array.isArray(preview.scopes) ? preview.scopes : [];
@@ -193,14 +201,21 @@ export function BackupImportPreview({
         </div>
       </div>
 
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" onClick={onCancel} disabled={pending}>
           {t("backup.import.cancel")}
         </Button>
-        <Button size="sm" onClick={onRun} disabled={pending}>
+        <Button size="sm" onClick={onRun} disabled={pending || recalculating}>
           {pending ? <Loader2 className="animate-spin" /> : null}
           {t("backup.import.run")}
         </Button>
+        {/* 计数与当前策略不同步时必须**说出来**，否则用户只会觉得按钮「点不动」。 */}
+        {recalculating && (
+          <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <Loader2 className="size-3 animate-spin" />
+            {t("backup.import.reading")}
+          </span>
+        )}
       </div>
     </div>
   );

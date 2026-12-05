@@ -41,6 +41,8 @@ import type { Region, Session, SyncSessionReplicaItem, SyncSessionReplicaRespons
 import { selectRegionSlice, useAccountsStore } from "@/stores/accounts";
 
 interface SessionsState {
+  /** 当前 groups / source 归属的 region（`null` = 尚未加载）。 */
+  region: Region | null;
   /** 已 join 的可渲染副本组（空数组 = 无副本 / 尚未加载完成）。 */
   groups: SessionGroupView[];
   /**
@@ -79,18 +81,39 @@ function accountsFor(region: Region) {
   return selectRegionSlice(useAccountsStore.getState(), region).accounts;
 }
 
+/**
+ * ★ 加载序号：**判定「这份响应是否仍然属于当前页面」的唯一依据**。
+ *
+ * ## 为什么必须有（2026-12-05 安全审计 P2）
+ *
+ * 切区域会触发一次新的 `load`，但旧区域的请求**不会取消**（三次 IO 全是 await）。
+ * 较慢的那一份回来后无条件 `set({ groups })` ⇒ 页面显示的是旧区域的副本组，而顶部
+ * 区域选择器已经是新区域：**看到的和操作的不是同一个区域**（用户会对着 A 的会话做
+ * B 的同步）。
+ *
+ * 每次 `load` 领一个递增序号；响应回来时序号已变 ⇒ 丢弃（连 `loading` 也不动，
+ * 那是新请求的状态）。模块级而不是 state：它不该触发渲染，也不需要持久化。
+ */
+let loadSequence = 0;
+
 export const useSessionsStore = create<SessionsState>((set) => ({
+  region: null,
   groups: [],
   source: null,
   loading: false,
   error: null,
 
   async load(region) {
+    const sequence = ++loadSequence;
+    /** 本次加载是否已被更新的 `load` 取代（取代后一律不再 set 任何状态）。 */
+    const superseded = () => sequence !== loadSequence;
+
     set({ loading: true, error: null });
     try {
       const response = await api.listSessionReplicas(region);
+      if (superseded()) return;
       if (response.groups.length === 0) {
-        set({ groups: [], source: response.source, loading: false });
+        set({ region, groups: [], source: response.source, loading: false });
         return;
       }
 
@@ -99,6 +122,7 @@ export const useSessionsStore = create<SessionsState>((set) => ({
       let accounts = accountsFor(region);
       if (accounts.length === 0) {
         await useAccountsStore.getState().fetchAllRegions();
+        if (superseded()) return;
         accounts = accountsFor(region);
       }
       const accountLabels = buildAccountLabels(accounts);
@@ -108,12 +132,14 @@ export const useSessionsStore = create<SessionsState>((set) => ({
       let sessionsByAccount = new Map<string, Map<string, Session>>();
       try {
         const sessionResponse = await api.listSessions(region);
+        if (superseded()) return;
         sessionsByAccount = buildSessionsByAccount(
           sessionResponse.current,
           sessionResponse.sessions ?? [],
         );
       } catch {
         // 会话行不可用：保留空 map ⇒ 标题走 `titleFallback`。
+        if (superseded()) return;
       }
 
       // ★ 内容状态（组状态派生的数据源）**随 `list_session_replicas` 一起回来** ——
@@ -125,9 +151,10 @@ export const useSessionsStore = create<SessionsState>((set) => ({
         sessionsByAccount,
         accountLabels,
       );
-      set({ groups, source: response.source, loading: false });
+      set({ region, groups, source: response.source, loading: false });
     } catch (e) {
-      set({ groups: [], error: api.asError(e), loading: false });
+      if (superseded()) return;
+      set({ region, groups: [], error: api.asError(e), loading: false });
     }
   },
 
