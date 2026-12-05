@@ -345,8 +345,10 @@ function extractCallCommands(apiTs) {
 
 /** 提取 api.ts 中 DEMO_READ_COMMANDS 集合包含的只读命令名。 */
 function extractDemoReadCommands(apiTs) {
-  const anchor = apiTs.indexOf("DEMO_READ_COMMANDS");
-  if (anchor < 0) throw new Error("api.ts 中找不到 DEMO_READ_COMMANDS");
+  // 锚点用 `const DEMO_READ_COMMANDS` 而不是裸名字：拆成多文件后，barrel 的文档注释里
+  // 也会出现这个名字，裸名会锚到注释上、从**下一个** `[` 开始切片 ⇒ 解析出 0 条（假失败）。
+  const anchor = apiTs.indexOf("const DEMO_READ_COMMANDS");
+  if (anchor < 0) throw new Error("api.ts 中找不到 `const DEMO_READ_COMMANDS`");
   const openIndex = apiTs.indexOf("[", anchor);
   if (openIndex < 0) throw new Error("DEMO_READ_COMMANDS 不是数组字面量");
   const block = sliceBalanced(apiTs, openIndex);
