@@ -77,6 +77,24 @@ pub struct BackupSectionSpec {
     ) -> SectionCounts,
     /// 把合并后的分区数据**回写**本地存储。
     pub write: fn(scope: Scope, merged: &Value) -> Result<(), String>,
+    /// ★ 事务化的「读 → 合并 → 写」（**账号分区专有**）。
+    ///
+    /// ## 为什么 `read` / `merge` / `write` 三个指针不够（2026-12-05 安全审计 P1）
+    ///
+    /// 三个指针是**三次独立调用**，中间没有互斥。后台令牌刷新也在同一份账号库上做
+    /// 「读整库 → 换一条 → 写整库」：导入线程读完之后、写之前，刷新线程刚落盘的新 token
+    /// 会被导入线程的旧快照整份覆盖 —— 两边都返回成功，用户看到的是「导入成功但账号掉线」。
+    ///
+    /// 所以账号分区把这三步收进**同一个账号事务**（`with_accounts_txn`），配置 / 网关
+    /// 是各自独立的小文件、没有「读整库改一条」语义 ⇒ `None`（走上面三步）。
+    pub merge_commit:
+        Option<fn(scope: Scope, incoming: &Value, policy: ConflictPolicy) -> Result<SectionCounts, String>>,
+    /// ★ 事务化的「整份替换」（**恢复语义**）：把来件直接写成该分区的现状。
+    ///
+    /// 恢复不是合并：`Overwrite` 合并只会覆盖**同名键**，备份里没有的本地记录会留下 ——
+    /// 于是「导入 B → 恢复导入前快照」得到的仍是 A+B，撤销从未真正发生。
+    /// `None` ⇒ 该分区用 `write` 直写（配置 / 网关）。
+    pub replace_commit: Option<fn(scope: Scope, incoming: &Value) -> Result<SectionCounts, String>>,
 }
 
 /// ★ 分区表本体（**唯一**）：导出面板与导入合并都从它读。
@@ -89,18 +107,24 @@ pub fn backup_sections() -> &'static [BackupSectionSpec] {
             read: read_accounts,
             merge: merge_accounts,
             write: write_accounts,
+            merge_commit: Some(merge_accounts_committed),
+            replace_commit: Some(replace_accounts_committed),
         },
         BackupSectionSpec {
             id: "config",
             read: read_config,
             merge: merge_object_section,
             write: write_config,
+            merge_commit: None,
+            replace_commit: None,
         },
         BackupSectionSpec {
             id: "gateway",
             read: read_gateway,
             merge: merge_object_section,
             write: write_gateway,
+            merge_commit: None,
+            replace_commit: None,
         },
     ]
 }
@@ -224,6 +248,69 @@ fn merge_accounts(
         Product::Workbuddy | Product::Qoder => {
             merge_generic_accounts(local, &incoming_items, policy)
         }
+    }
+}
+
+/// ★ 事务化合并（导入落盘用）：读 → 合并 → 写在**同一个账号事务**里。
+///
+/// 可证伪：把 `import_backup` 改回「三次独立调用 read/merge/write」⇒ 与后台刷新的
+/// 读改写交错时，刷新刚落盘的 token 会被导入线程的旧快照整份覆盖（丢更新）。
+fn merge_accounts_committed(
+    scope: Scope,
+    incoming: &Value,
+    policy: ConflictPolicy,
+) -> Result<SectionCounts, String> {
+    in_accounts_txn(scope, || {
+        let mut local = read_accounts_for_write(scope)?;
+        let counts = merge_accounts(scope, &mut local, incoming, policy);
+        write_accounts(scope, &local)?;
+        Ok(counts)
+    })
+}
+
+/// 写路径的账号读：WorkBuddy 走**严格读**（库损坏 ⇒ 报错，不拿空库覆盖）。
+///
+/// Trae / Qoder 的读函数本身就是各自写事务的入口（`*_checked_for` + `ensure_unchanged`），
+/// 这里沿用 `read_accounts`（导出用的那份）即可 —— 由它们自己的事务负责一致性。
+fn read_accounts_for_write(scope: Scope) -> Result<Value, String> {
+    match scope.product() {
+        Product::Workbuddy => {
+            let region = require_wb_region(scope)?;
+            Ok(Value::Array(account::load_accounts_checked_for(region)?))
+        }
+        _ => read_accounts(scope),
+    }
+}
+
+/// ★ 事务化替换（**恢复**语义）：把来件整体写成该分区的现状，不保留本地多余记录。
+///
+/// 为什么不能复用 `Overwrite` 合并：合并只覆盖**同名键**，备份里没有的本地记录会留下，
+/// 于是「导入 B → 恢复导入前快照」得到的仍是 A+B —— 撤销没有真正发生（P1）。
+///
+/// 失败即关闭：来件不是数组 ⇒ 报错（**绝不**用空表把账号库抹掉）。
+fn replace_accounts_committed(scope: Scope, incoming: &Value) -> Result<SectionCounts, String> {
+    let Some(items) = incoming.as_array() else {
+        return Err("账号分区应为数组，已拒绝整份替换".to_string());
+    };
+    in_accounts_txn(scope, || {
+        write_accounts(scope, incoming)?;
+        Ok(SectionCounts {
+            // 恢复是「整份替换」：写入的每一条都算覆盖，不存在「新增 / 跳过」。
+            overwritten: items.len(),
+            ..Default::default()
+        })
+    })
+}
+
+/// 在该作用域对应账号库的**写事务**内执行 `f`（三条产品线各自的实现）。
+///
+/// 统一在一个入口收口：`backup.rs` 的导入 / 恢复编排只认 scope，不需要知道
+/// 「WB 的事务在 account 模块、Trae/Qoder 在各自 account 模块」。
+fn in_accounts_txn<T>(scope: Scope, f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    match scope.product() {
+        Product::Workbuddy => account::with_accounts_txn(require_wb_region(scope)?, f),
+        Product::Trae => trae::account::accounts_txn_region(require_trae_region(scope)?, f),
+        Product::Qoder => qoder::account::accounts_txn(require_qoder_region(scope)?, f),
     }
 }
 

@@ -174,6 +174,16 @@ pub fn ensure_unchanged(path: &Path) -> Result<(), String> {
     }
 }
 
+/// [`ensure_unchanged`] 的 `io::Result` 版本，供**返回 `io::Result` 的写函数**
+/// （WorkBuddy 账号库的 `save_accounts_to_path`）使用。
+///
+/// 冲突被编码成一条 `io::Error`，其 `to_string()` **逐字等于** [`CONFLICT`] ——
+/// 调用方把它 `map_err(|e| e.to_string())` 之后，[`with_txn`] 仍能识别并重跑，
+/// 不必为了一个哨兵值把整条 `save` 链的签名从 `io::Result` 改成 `Result<_, String>`。
+pub fn ensure_unchanged_io(path: &Path) -> std::io::Result<()> {
+    ensure_unchanged(path).map_err(std::io::Error::other)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

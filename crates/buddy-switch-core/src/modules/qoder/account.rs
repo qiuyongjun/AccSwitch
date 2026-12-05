@@ -211,7 +211,12 @@ pub fn save_accounts_for(region: QoderRegion, file: &AccountsFile) -> Result<(),
 ///
 /// 所有「读整份 → 改一条 → 写整份」的函数都必须从这里进去：直接裸调
 /// `load_accounts_checked_for` + `save_accounts_for` 仍会丢更新（两个调用之间没有互斥）。
-fn accounts_txn<T>(region: QoderRegion, f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+///
+/// `pub(crate)`：全局备份导入也要把「读 → 合并 → 写」包进同一段（`backup_sections`）。
+pub(crate) fn accounts_txn<T>(
+    region: QoderRegion,
+    f: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
     crate::modules::accounts_txn::with_txn(&paths::accounts_file_for(region), f)
 }
 

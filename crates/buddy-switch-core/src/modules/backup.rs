@@ -78,10 +78,17 @@ pub const SUPPORTED_FORMAT_VERSION: u32 = 1;
 /// | `refreshToken` | 客户端认证文件（camelCase） | 保险 |
 /// | `$wbEncrypted` | 账号库 | 加密信封标记（信封本身也是凭据载体） |
 /// | `jwt` | Trae 账号库 | Trae 的凭据是 `Cloud-IDE-JWT`，键名 `jwt` |
+/// | `personal_token` | Qoder 账号库（snake_case） | PAT（`pt-` 前缀长期令牌，可用作兜底） |
+/// | `personalToken` | Qoder 导出文件（camelCase） | 同上，保险：防误抄进来 |
 ///
 /// ⚠️ **`jwt` 是必须的**：全局备份遍历 `SCOPES`，Trae 作用域的账号记录里凭据就是
 /// `jwt`。若只收设计文档列出的 5 个键，Trae 的 JWT 会**原样进文件**（真实泄露）。
 /// 这一条与「更新代理 URL 的 `user:pass@`」同属「设计文档的键集没覆盖到的凭据载体」。
+///
+/// ⚠️ **`personal_token` 同理（2026-12-05 安全审计 P1）**：Qoder 账号库里 PAT 是
+/// **长期有效**的令牌（`docs/specs/QODER-PLATFORM.md`），它既不是 `access_token` 也不是
+/// `refresh_token`。此前键集漏了它 ⇒「不含凭据」导出的文件里 PAT **原样可读**，
+/// 而断言 `contains_credential_key` 也搜不到 ⇒ 一条看起来是绿的假断言。
 pub const CREDENTIAL_KEYS: &[&str] = &[
     "access_token",
     "refresh_token",
@@ -89,6 +96,8 @@ pub const CREDENTIAL_KEYS: &[&str] = &[
     "refreshToken",
     "$wbEncrypted",
     "jwt",
+    "personal_token",
+    "personalToken",
 ];
 
 /// 导出勾选：每个 scope 的每个分区（三态），外加是否含凭据。
@@ -488,6 +497,8 @@ pub fn import_backup(
         };
 
         // 逐 scope 事务：读 → 合并 → 写。任一步失败 ⇒ 该 scope 计入失败，不影响其余 scope。
+        //
+        // ★ 账号分区走 `merge_commit`（同一段账号事务），配置 / 网关走三步（各自独立文件）。
         let merged: Result<SectionCounts, String> = (|| {
             let mut counts = SectionCounts::default();
             for spec in backup_sections() {
@@ -497,9 +508,17 @@ pub fn import_backup(
                 if !wanted_section(selection, &scope_key, spec.id) {
                     continue;
                 }
-                let mut local = (spec.read)(scope)?;
-                let section = (spec.merge)(scope, &mut local, incoming, policy);
-                (spec.write)(scope, &local)?;
+                let section = match spec.merge_commit {
+                    // ★ 读 → 合并 → 写在**同一个账号事务**里：否则并发的令牌刷新
+                    //   会被本次整库写回覆盖（2026-12-05 安全审计 P1）。
+                    Some(commit) => commit(scope, incoming, policy)?,
+                    None => {
+                        let mut local = (spec.read)(scope)?;
+                        let section = (spec.merge)(scope, &mut local, incoming, policy);
+                        (spec.write)(scope, &local)?;
+                        section
+                    }
+                };
                 counts.added += section.added;
                 counts.overwritten += section.overwritten;
                 counts.skipped += section.skipped;
@@ -552,11 +571,38 @@ pub fn import_backup(
 /// 「导出给他人」（剥离凭据）不同。写入后按 [`config::AUTO_BACKUP_KEEP`] 清理最旧备份。
 pub fn snapshot_before_import() -> Result<String, String> {
     let envelope = build_envelope(&full_selection(), true)?;
-    let name = config::pre_import_snapshot_file_name(&now_compact_stamp());
-    let path = config::backup_dir().join(&name);
+    let path = unique_pre_import_snapshot_path();
     write_envelope_file(&path, &envelope)?;
     config::prune_managed_backups(config::AUTO_BACKUP_KEEP);
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// ★ 取一个**当前不存在**的导入前快照路径（`pre-import-<stamp>[-n].json`）。
+///
+/// ## 为什么不能只用秒级时间戳（2026-12-05 安全审计 P2）
+///
+/// 同一秒内连做两次导入（或「导入 → 立刻恢复」）时，两次快照会**同名**：第二次把第一次
+/// 写的文件覆盖掉 ⇒ 最初那个恢复点（唯一能撤销第一次导入的依据）**永久消失**。
+/// 文件名冲突不该是「数据丢失」的理由，所以：
+///
+/// 1. 时间戳精确到毫秒（先让同名概率接近 0）；
+/// 2. 仍然 `exists()` 探测 + 追加序号（极端情况 / 时钟回拨也保证唯一）。
+///
+/// 两种形态都匹配 [`config::is_managed_backup_name`]（前缀 + `.json`）⇒ 仍在保留集内、
+/// 仍可从备份列表恢复。
+fn unique_pre_import_snapshot_path() -> std::path::PathBuf {
+    let dir = config::backup_dir();
+    let stamp = now_compact_stamp();
+    let mut candidate = dir.join(config::pre_import_snapshot_file_name(&stamp));
+    let mut index = 1;
+    while candidate.exists() {
+        candidate = dir.join(format!(
+            "{}{stamp}-{index}.json",
+            config::PRE_IMPORT_SNAPSHOT_PREFIX
+        ));
+        index += 1;
+    }
+    candidate
 }
 
 /// 定时自动备份（D17）：每日一份、保留最近 7 份、写 `backup_dir()`。
@@ -586,16 +632,132 @@ pub fn list_auto_backups() -> Result<Value, String> {
     Ok(json!({ "backups": items }))
 }
 
-/// 从自动备份 / 导入前快照**恢复**（冲突策略 = 覆盖）。
+/// 从自动备份 / 导入前快照**恢复**（**整份替换**，不是合并）。
 ///
-/// 恢复本身也**先快照**（由 [`import_backup`] 保证）⇒ 恢复动作可撤销；且只有**受管**备份
+/// 恢复本身也**先快照**（见 [`restore_backup_text`]）⇒ 恢复动作可撤销；且只有**受管**备份
 /// （自动备份 / 导入前快照，且是裸文件名）可被恢复 —— 恢复入口不得被用来读任意文件。
 pub fn restore_auto_backup(file_name: &str) -> Result<Value, String> {
     let path = resolve_managed_backup_path(file_name)?;
     let text =
         std::fs::read_to_string(&path).map_err(|error| format!("读取备份文件失败：{error}"))?;
-    // 恢复是**整份**恢复（不是重试）⇒ 传空名单 = 全量导入。
-    import_backup(&text, ConflictPolicy::Overwrite, &full_selection(), &[])
+    restore_backup_text(&text)
+}
+
+/// ★ 恢复：**把备份里有的分区整份替换成本地现状**（不是合并）。
+///
+/// ## 为什么不能复用 [`import_backup`]（2026-12-05 安全审计 P1）
+///
+/// 导入是**合并**语义（`Overwrite` 也只覆盖同名键）。用它做「恢复」时：
+///
+/// ```text
+/// 本地 A → 导入 B（合并后 A+B）→ 恢复导入前快照（快照里只有 A）
+/// ⇒ 合并结果仍是 A+B：B 一条都没被撤销
+/// ```
+///
+/// 用户点「恢复」的预期是「回到那个时刻」，不是「把旧记录盖在新记录上」。故恢复走
+/// `replace_commit` / `write` **直写**：备份里没有的本地记录**会消失**，这正是「撤销导入」。
+///
+/// ## 仍然先快照
+///
+/// 恢复也是写操作，必须可撤销（D18 不因「它本身是恢复」而豁免）—— 否则恢复到一份更旧的
+/// 备份后，中间那段状态就再也回不去了。
+///
+/// ## 计数口径
+///
+/// 整份替换没有「新增 / 跳过」：写入的条目一律计入 `overwritten`（配置 / 网关按顶层键数）。
+/// 返回体带 `"mode": "replace"`，前端可据此区分「撤销」与「合并导入」。
+pub fn restore_backup_text(text: &str) -> Result<Value, String> {
+    let envelope = parse_envelope(text)?;
+
+    // ★ 恢复前强制快照（与导入同一条铁律）：恢复本身也要可撤销。
+    let snapshot_path = snapshot_before_import()?;
+    restore_update_proxy(&envelope);
+
+    let mut per_scope: Vec<Value> = Vec::new();
+    let mut retryable_scopes: Vec<String> = Vec::new();
+    let mut failed = 0usize;
+
+    for (scope_key, scope_value) in envelope_scopes(&envelope) {
+        // 未知 scope ⇒ 该分区整体拒绝并报错（其余照常，§1.6），与导入同一口径。
+        let scope = match resolve_scope_key(&scope_key) {
+            Ok(scope) => scope,
+            Err(error) => {
+                failed += 1;
+                per_scope.push(json!({
+                    "scope": scope_key,
+                    "added": 0, "overwritten": 0, "skipped": 0, "conflicts": 0,
+                    "error": error,
+                    "retryable": false,
+                }));
+                continue;
+            }
+        };
+
+        let replaced: Result<SectionCounts, String> = (|| {
+            let mut counts = SectionCounts::default();
+            for spec in backup_sections() {
+                let Some(incoming) = scope_value.get(spec.id) else {
+                    continue;
+                };
+                let section = match spec.replace_commit {
+                    // 账号分区：整份替换也要在账号事务内（写整库）。
+                    Some(commit) => commit(scope, incoming)?,
+                    // 配置 / 网关：`write` 只写来件里出现过的子项（`null` 跳过）。
+                    None => {
+                        (spec.write)(scope, incoming)?;
+                        SectionCounts {
+                            overwritten: section_entry_count(incoming),
+                            ..Default::default()
+                        }
+                    }
+                };
+                counts.added += section.added;
+                counts.overwritten += section.overwritten;
+                counts.skipped += section.skipped;
+                counts.conflicts += section.conflicts;
+            }
+            Ok(counts)
+        })();
+
+        match replaced {
+            Ok(counts) => per_scope.push(json!({
+                "scope": scope_key,
+                "added": counts.added,
+                "overwritten": counts.overwritten,
+                "skipped": counts.skipped,
+                "conflicts": counts.conflicts,
+                "retryable": false,
+            })),
+            Err(error) => {
+                failed += 1;
+                retryable_scopes.push(scope_key.clone());
+                per_scope.push(json!({
+                    "scope": scope_key,
+                    "added": 0, "overwritten": 0, "skipped": 0, "conflicts": 0,
+                    "error": error,
+                    "retryable": true,
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "mode": "replace",
+        "perScope": per_scope,
+        "failed": failed,
+        "retryable": retryable_scopes.len(),
+        "retryableScopes": retryable_scopes,
+        "snapshotPath": snapshot_path,
+    }))
+}
+
+/// 分区来件的条目数（数组 = 记录数；对象 = 顶层键数；其它 = 0）。
+fn section_entry_count(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => items.len(),
+        Value::Object(map) => map.len(),
+        _ => 0,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -677,17 +839,20 @@ fn count_needs_relogin(incoming: &Value) -> usize {
         .unwrap_or(0)
 }
 
-/// 该账号记录是否**缺明文凭据**（WorkBuddy `access_token` / `refresh_token`，Trae `jwt`）。
+/// 该账号记录是否**缺明文凭据**（WorkBuddy `access_token` / `refresh_token`，Trae `jwt`，
+/// Qoder `personal_token`）。
 ///
-/// 与 [`CREDENTIAL_KEYS`] 同源（取其中**承载实际令牌**的三个键）：命中任一非空串即视为
+/// 与 [`CREDENTIAL_KEYS`] 同源（取其中**承载实际令牌**的键）：命中任一非空串即视为
 /// 「自带凭据」，否则导入后需重新登录。
 fn record_needs_relogin(item: &Value) -> bool {
-    !["access_token", "refresh_token", "jwt"].iter().any(|key| {
-        item.get(*key)
-            .and_then(Value::as_str)
-            .map(|value| !value.trim().is_empty())
-            .unwrap_or(false)
-    })
+    !["access_token", "refresh_token", "jwt", "personal_token"]
+        .iter()
+        .any(|key| {
+            item.get(*key)
+                .and_then(Value::as_str)
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false)
+        })
 }
 
 /// 组装一条备份文件条目（文件名 / 路径 / 大小 / 修改时间 / 类别）。
@@ -753,9 +918,12 @@ fn write_envelope_file(path: &std::path::Path, envelope: &Value) -> Result<(), S
     config::atomic_write(path, &text).map_err(|error| format!("写入备份文件失败：{error}"))
 }
 
-/// 紧凑时间戳（UTC，秒精度，文件名安全）：`20261004T120000Z`。
+/// 紧凑时间戳（UTC，**毫秒精度**，文件名安全）：`20261004T120000123Z`。
+///
+/// 秒级精度不够：同一秒内的两次导入会争同一个快照文件名（见
+/// [`unique_pre_import_snapshot_path`]）。
 fn now_compact_stamp() -> String {
-    chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
+    chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ").to_string()
 }
 
 /// 当前时间的 RFC 3339（UTC，秒精度）：`2026-10-01T14:00:00Z`。
@@ -878,6 +1046,12 @@ mod tests {
             "accounts": [account_with_credentials()],
             // Trae 账号：凭据键是 `jwt`（`Cloud-IDE-JWT`）—— 必须同样被剥离，否则换机备份泄露。
             "trae": [{ "uid": "t1", "jwt": "PLAIN-JWT", "refresh_token": "T-REFRESH" }],
+            // Qoder 账号：凭据是**长期** PAT（`pt-` 前缀），键名两套都要覆盖。
+            "qoder": [{
+                "uid": "q1",
+                "personal_token": "pt-PLAIN-PAT",
+                "meta": { "personalToken": "pt-NESTED-PAT" },
+            }],
         });
         strip_credentials(&mut value, false);
         let text = serde_json::to_string(&value).unwrap();
@@ -891,6 +1065,7 @@ mod tests {
         assert_eq!(value["accounts"][0]["uid"], json!("u1"));
         assert_eq!(value["accounts"][0]["createdAt"], json!(1));
         assert_eq!(value["trae"][0]["uid"], json!("t1"));
+        assert_eq!(value["qoder"][0]["uid"], json!("q1"));
         // 信封整体剥离 ⇒ nickname 为 null，密文不再出现。
         assert_eq!(value["accounts"][0]["nickname"], Value::Null);
         assert!(
@@ -899,6 +1074,10 @@ mod tests {
         );
         assert!(!text.contains("PLAIN-ACCESS"), "明文 access_token 不得残留");
         assert!(!text.contains("PLAIN-JWT"), "Trae jwt 不得残留：{text}");
+        assert!(
+            !text.contains("PLAIN-PAT") && !text.contains("NESTED-PAT"),
+            "Qoder PAT（长期令牌）不得残留：{text}"
+        );
     }
 
     /// ★ 对照：**只搜 camelCase** 会漏掉 snake_case 明文 —— 证明「用错键集 = 假阴性」。
@@ -1435,6 +1614,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// ★ 连续两次导入的快照**不得同名覆盖**（2026-12-05 安全审计 P2）。
+    ///
+    /// 可证伪：把时间戳改回秒级、且不做 `exists()` 探测 ⇒ 同一秒内两次快照路径相同，
+    /// 第二个文件覆盖第一个 ⇒ 最初的恢复点消失（`assert_ne!` 变红）。
+    #[test]
+    fn consecutive_snapshots_never_overwrite_each_other() {
+        let home = isolated_home("snapshot-unique");
+        let _guard = crate::modules::config::HomeOverrideGuard::set(&home);
+
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..5 {
+            let path = snapshot_before_import().expect("snapshot");
+            assert!(!seen.contains(&path), "快照路径重复（会覆盖旧恢复点）：{path}");
+            assert!(std::path::Path::new(&path).is_file(), "快照必须落盘：{path}");
+            seen.push(path);
+        }
+        assert_eq!(seen.len(), 5);
+
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// `TokenPolicy::Allow`：**无凭据**账号（`includesCredentials=false`）也能导入。
     ///
     /// 可证伪：若全局导入误用 `Require`（账号级语义）⇒ 无 token 记录被跳过 ⇒ added=0 ⇒ 变红。
@@ -1572,6 +1773,121 @@ mod tests {
             assert!(
                 restore_auto_backup(bad).is_err(),
                 "非法恢复文件名必须拒绝：{bad:?}"
+            );
+        }
+
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★★ 恢复必须是**整份替换**，不是合并（2026-12-05 安全审计 P1）。
+    ///
+    /// 现场形态：本地有 A → 导入 B（A+B）→ 点「恢复导入前快照」（快照里只有 A）
+    /// ⇒ 改造前走 `import_backup(Overwrite)`，合并结果仍是 A+B，B **一条都没被撤销**。
+    ///
+    /// 可证伪：把 `restore_auto_backup` 改回 `import_backup(.., Overwrite, ..)` ⇒
+    /// 最后一条断言（只剩 A）变红。
+    #[test]
+    fn restore_reverts_an_import_instead_of_merging_it() {
+        let home = isolated_home("restore-revert");
+        let _guard = crate::modules::config::HomeOverrideGuard::set(&home);
+
+        let region = crate::modules::region::Region::Cn;
+        crate::modules::account::save_accounts_for(
+            region,
+            &[json!({ "id": "a", "uid": "u-a", "nickname": "本地 A" })],
+        )
+        .expect("seed A");
+
+        // 导入 B（不同 uid，KeepLocal 下必然新增）。
+        let text = backup_text_with_account("u-b", "导入 B", Some("tok-b"));
+        let summary = import_backup(
+            &text,
+            ConflictPolicy::KeepLocal,
+            &BackupSelection::default(),
+            &[],
+        )
+        .expect("import");
+        assert_eq!(
+            crate::modules::account::load_accounts_for(region).len(),
+            2,
+            "导入后应为 A+B"
+        );
+
+        // 恢复导入前快照 ⇒ 必须回到「只有 A」。
+        let snapshot = summary["snapshotPath"].as_str().expect("必须有快照路径");
+        let file_name = std::path::Path::new(snapshot)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("快照文件名");
+        let restored = restore_auto_backup(file_name).expect("restore");
+        assert_eq!(restored["mode"], json!("replace"), "恢复语义必须是替换");
+
+        let accounts = crate::modules::account::load_accounts_for(region);
+        assert_eq!(accounts.len(), 1, "恢复后 B 必须消失：{accounts:?}");
+        assert_eq!(accounts[0]["uid"], json!("u-a"), "留下的必须是 A");
+
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★★ 并发「导入」与「令牌刷新」不得互相覆盖（2026-12-05 安全审计 P1）。
+    ///
+    /// 可证伪：把账号分区的导入改回三次独立调用（`read` / `merge` / `write` 无事务）⇒
+    /// 导入线程用旧快照整库写回，刷新线程刚落盘的新 token 被回滚、或导入的 B 被抹掉。
+    #[test]
+    fn concurrent_import_and_token_refresh_keep_every_write() {
+        use crate::modules::region::Region;
+
+        let home = isolated_home("import-race");
+        let _guard = crate::modules::config::HomeOverrideGuard::set(&home);
+        let region = Region::Cn;
+
+        for round in 0..12 {
+            crate::modules::account::save_accounts_for(
+                region,
+                &[json!({
+                    "id": "a", "uid": "u-a", "nickname": "A",
+                    "access_token": "old-token",
+                })],
+            )
+            .expect("seed");
+
+            let text = backup_text_with_account("u-b", "B", Some("tok-b"));
+            let importer = std::thread::spawn(move || {
+                import_backup(
+                    &text,
+                    ConflictPolicy::KeepLocal,
+                    &BackupSelection::default(),
+                    &[],
+                )
+            });
+
+            // 与导入的「读 → 写」交错：刷新把新 token 写进同一条记录。
+            crate::modules::account::upsert_account_for(
+                region,
+                &json!({
+                    "id": "a", "uid": "u-a", "nickname": "A",
+                    "access_token": format!("refreshed-{round}"),
+                }),
+            )
+            .expect("refresh upsert");
+
+            importer.join().expect("importer").expect("import ok");
+
+            let accounts = crate::modules::account::load_accounts_for(region);
+            let a = accounts
+                .iter()
+                .find(|item| item["uid"] == json!("u-a"))
+                .expect("A 不得消失");
+            assert_eq!(
+                a["access_token"],
+                json!(format!("refreshed-{round}")),
+                "刷新的 token 被导入的旧快照覆盖了（第 {round} 轮）"
+            );
+            assert!(
+                accounts.iter().any(|item| item["uid"] == json!("u-b")),
+                "导入的 B 被刷新的整库写回抹掉了（第 {round} 轮）：{accounts:?}"
             );
         }
 

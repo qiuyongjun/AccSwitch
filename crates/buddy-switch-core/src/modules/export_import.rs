@@ -251,10 +251,16 @@ pub fn import_accounts_for(
     text: &str,
     indexes: &[usize],
 ) -> Result<ImportResult, String> {
-    let mut accounts = account::load_accounts_for(region);
-    let result = merge_import_records(&mut accounts, text, indexes)?;
-    account::save_accounts_for(region, &accounts).map_err(|e| format!("保存账号库失败：{e}"))?;
-    Ok(result)
+    // ★ 整段「读 → 合并 → 写」在同一个账号事务里：否则并发的令牌刷新会被本次整库写回覆盖
+    //   （2026-12-05 安全审计 P1，与全局备份导入同一缺陷）。
+    account::with_accounts_txn(region, || {
+        // ★ 写路径用**严格读**：库损坏时报错，而不是读成空库后整份覆盖（`ACCOUNTS-TXN.md` §1）。
+        let mut accounts = account::load_accounts_checked_for(region)?;
+        let result = merge_import_records(&mut accounts, text, indexes)?;
+        account::save_accounts_for(region, &accounts)
+            .map_err(|e| format!("保存账号库失败：{e}"))?;
+        Ok(result)
+    })
 }
 
 /// 纯函数：从账号列表中挑出 id 命中的完整记录（含 token）。

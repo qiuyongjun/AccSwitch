@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::modules::accounts_txn;
 use crate::modules::config::{atomic_write, now_ms};
 use crate::modules::product::{scope_of_wb_region, Scope};
 use crate::modules::region::{
@@ -15,6 +16,9 @@ use crate::modules::region::{
 
 fn load_accounts_from_path(path: &Path) -> Vec<Value> {
     if let Ok(text) = std::fs::read_to_string(path) {
+        // ★ 事务内读 ⇒ 登记原文，`save_accounts_to_path` 写前用它比对「读完之后有没有
+        //   别的进程改过」（`accounts_txn`）。事务外是 no-op，不影响只读路径。
+        accounts_txn::record_read(path, &text);
         if let Ok(Value::Array(accounts)) = serde_json::from_str::<Value>(&text) {
             return accounts;
         }
@@ -23,11 +27,59 @@ fn load_accounts_from_path(path: &Path) -> Vec<Value> {
 }
 
 fn save_accounts_to_path(path: &Path, accounts: &[Value]) -> std::io::Result<()> {
+    // ★ 写前乐观校验（事务外 no-op）：与 Trae / Qoder 同一套语义，见 `accounts_txn`。
+    accounts_txn::ensure_unchanged_io(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let content = serde_json::to_string_pretty(accounts).unwrap_or_default();
     atomic_write(path, &content)
+}
+
+/// 读账号库（**写路径专用**）：损坏 / 读不出 ⇒ `Err`。
+///
+/// 与 [`load_accounts_from_path`] 的差别只有一处，但正是关键的一处：容错读把「解析失败」
+/// 当成空库，写路径再整份写回 ⇒ 账号全没。写路径宁可让用户看到一条「账号库损坏」，
+/// 也不能替他把库清空。
+fn load_accounts_checked_from_path(path: &Path) -> Result<Vec<Value>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            accounts_txn::record_read(path, &text);
+            let value: Value = serde_json::from_str(&text)
+                .map_err(|error| format!("账号库损坏，已拒绝写入（{}）：{error}", path.display()))?;
+            match value {
+                Value::Array(accounts) => Ok(accounts),
+                _ => Err(format!(
+                    "账号库格式异常（应为数组），已拒绝写入（{}）",
+                    path.display()
+                )),
+            }
+        }
+        // 首次使用：文件不存在 = 空库（正常路径）。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("读取账号库失败（{}）：{error}", path.display())),
+    }
+}
+
+/// 在 WB 账号库的写事务内执行 `f`（互斥 + 跨进程乐观重试，见 [`accounts_txn`]）。
+///
+/// ## 为什么 WB 侧此前完全没有事务（2026-12-05 安全审计 P1）
+///
+/// 每个写函数都是「整库 load → 改一条 → 整库 save」。没有互斥时，两条并发写各自读到
+/// 同一份旧快照，后写者把先写者刚落盘的**新令牌**整份覆盖回去 —— 两条调用都返回成功，
+/// 用户看到的是「续期成功但过一阵子又掉线」。备份导入（读→合并→写）与后台刷新
+/// （`upsert_account_for`）交错时，这个形态**必现**。
+///
+/// Trae / Qoder 早已接入 [`accounts_txn`]，只有 WB 漏了 —— WB 恰好是备份导入与
+/// 令牌刷新共用同一个文件的那条产品线。
+///
+/// `pub(crate)`：`export_import` / `backup_sections` 也需要把「读 → 合并 → 写」
+/// 包进**同一个**事务（它们不能只靠 `save` 处的锁 —— 那保护不了两次调用之间的窗口）。
+pub(crate) fn with_accounts_txn<T>(
+    region: Region,
+    f: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    accounts_txn::with_txn(&accounts_file_for(region), f)
 }
 
 /// ★ 账号匹配的**唯一谓词出口**：`id` **或** `uid` 命中即算命中（P5 §2.5 第 (3) 条）。
@@ -67,8 +119,18 @@ pub fn load_accounts() -> Vec<Value> {
 }
 
 /// 按 region 读取账号库；文件缺失或损坏返回空列表。
+///
+/// ⚠️ **只给展示 / 导出用**。写路径必须用 [`load_accounts_checked_for`]：容错读会把
+/// 「库损坏」读成「空库」，随后整份写回就把**剩下账号全抹掉**（`ACCOUNTS-TXN.md` §1 事故 3）。
 pub fn load_accounts_for(region: Region) -> Vec<Value> {
     load_accounts_from_path(&accounts_file_for(region))
+}
+
+/// 按 region 读取账号库（**写路径专用**）：损坏 / 读不出 ⇒ `Err`，绝不回落空库。
+///
+/// 顺带登记原文，供写事务做「读完之后有没有别的进程改过」的比对。
+pub fn load_accounts_checked_for(region: Region) -> Result<Vec<Value>, String> {
+    load_accounts_checked_from_path(&accounts_file_for(region))
 }
 
 /// 写回 CN 账号库（原子写），保持原 JSON 数组结构。
@@ -530,11 +592,16 @@ pub fn save_collected_account(collected: Value) -> std::io::Result<Value> {
 }
 
 /// 按 region 使用统一身份规则保存采集到的账号。
+///
+/// ★ 整段「读 → 合并 → 写」在一个账号事务里：否则并发的令牌刷新会被这里的整库写回覆盖。
 pub fn save_collected_account_for(region: Region, collected: Value) -> std::io::Result<Value> {
-    let mut accounts = load_accounts_for(region);
-    let saved = upsert_collected_account(&mut accounts, collected);
-    save_accounts_for(region, &accounts)?;
-    Ok(saved)
+    with_accounts_txn(region, || {
+        let mut accounts = load_accounts_checked_for(region)?;
+        let saved = upsert_collected_account(&mut accounts, collected.clone());
+        save_accounts_for(region, &accounts).map_err(|error| error.to_string())?;
+        Ok(saved)
+    })
+    .map_err(std::io::Error::other)
 }
 
 /// 按 id 覆盖写入 CN 账号库（不存在则追加）。对照 server.py `_upsert_account`。
@@ -543,21 +610,28 @@ pub fn upsert_account(updated: &Value) -> std::io::Result<()> {
 }
 
 /// 按 region 覆盖写入账号库（不存在则追加）。
+///
+/// ★ 这是**后台令牌刷新**的落盘入口（`refresh.rs` 的每条返回路径都调它）。整个
+/// 「读整库 → 替换一条 → 写整库」必须在账号事务内 —— 否则与备份导入 / 备注编辑交错时，
+/// 后写者会用旧快照把刚刷新的 token 整份回滚（2026-12-05 安全审计 P1）。
 pub fn upsert_account_for(region: Region, updated: &Value) -> std::io::Result<()> {
-    let mut accounts = load_accounts_for(region);
-    let id = updated.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    let mut replaced = false;
-    for a in accounts.iter_mut() {
-        if a.get("id").and_then(|v| v.as_str()) == Some(id) {
-            *a = updated.clone();
-            replaced = true;
-            break;
+    with_accounts_txn(region, || {
+        let mut accounts = load_accounts_checked_for(region)?;
+        let id = updated.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let mut replaced = false;
+        for a in accounts.iter_mut() {
+            if a.get("id").and_then(|v| v.as_str()) == Some(id) {
+                *a = updated.clone();
+                replaced = true;
+                break;
+            }
         }
-    }
-    if !replaced {
-        accounts.push(updated.clone());
-    }
-    save_accounts_for(region, &accounts)
+        if !replaced {
+            accounts.push(updated.clone());
+        }
+        save_accounts_for(region, &accounts).map_err(|error| error.to_string())
+    })
+    .map_err(std::io::Error::other)
 }
 
 /// 该账号是否**只有加密信封凭据**（`access_token` 是信封对象）。
@@ -1022,6 +1096,39 @@ mod tests {
             "access_token": format!("token-{id}"),
             "createdAt": 1,
         })
+    }
+
+    /// ★ 写路径不得把**损坏的库**读成空库后整份覆盖（`ACCOUNTS-TXN.md` §1 事故 3）。
+    ///
+    /// 可证伪：把 `upsert_account_for` 里的 `load_accounts_checked_for` 改回容错读
+    /// `load_accounts_for` ⇒ 空库 + 新记录被写回，`{ broken json` 变成一条账号
+    /// ⇒ 后两条断言变红（原有账号全部消失）。
+    #[test]
+    fn write_path_refuses_to_overwrite_a_corrupt_account_library() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-account-corrupt-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建隔离目录");
+        let guard = crate::modules::config::HomeOverrideGuard::set(&dir);
+
+        let region = crate::modules::region::Region::Cn;
+        let path = crate::modules::region::accounts_file_for(region);
+        std::fs::create_dir_all(path.parent().expect("账号库目录")).expect("建目录");
+        std::fs::write(&path, "{ broken json").expect("写入损坏库");
+
+        let outcome = upsert_account_for(region, &account("a1", Some("u1"), "甲", None));
+        assert!(outcome.is_err(), "损坏的库必须拒绝写入，而不是读成空库");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("读回原文"),
+            "{ broken json",
+            "被拒绝的写入不得改动原文件"
+        );
+        // 阴性对照：只读路径仍容错（界面要能打开，不能因为库坏了就整页报错）。
+        assert!(load_accounts_for(region).is_empty());
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// WorkBuddy 账号库（JSON 数组）的旧记录必须仍可读。
@@ -2116,28 +2223,32 @@ pub fn sweep_trash_entries(entries: &mut Vec<TrashEntry>, now: i64) -> usize {
 pub fn trash_account_for(region: Region, key: &str) -> Result<(), String> {
     let live_path = accounts_file_for(region);
     let trash_path = accounts_trash_file_for(region);
-    let mut accounts = load_accounts_from_path(&live_path);
-    let Some(index) = accounts
-        .iter()
-        .position(|account| resolve_account_key(account, key))
-    else {
-        return Err("账号不存在".to_string());
-    };
-    let account = accounts.remove(index);
+    // ★ 事务内：live 库的「读 → 删一条 → 写」不能与后台刷新交错（否则刚刷新的 token
+    //   会随旧快照整份写回，被删除的账号又「复活」）。
+    with_accounts_txn(region, || {
+        let mut accounts = load_accounts_checked_from_path(&live_path)?;
+        let Some(index) = accounts
+            .iter()
+            .position(|account| resolve_account_key(account, key))
+        else {
+            return Err("账号不存在".to_string());
+        };
+        let account = accounts.remove(index);
 
-    let now = now_ms();
-    let mut trash = load_trash_from_path(&trash_path);
-    trash.push(TrashEntry {
-        account,
-        deleted_at: now,
-        expires_at: now + TRASH_RETENTION_MS,
-        origin_scope: scope_of_wb_region(region),
-    });
-    sweep_trash_entries(&mut trash, now);
+        let now = now_ms();
+        let mut trash = load_trash_from_path(&trash_path);
+        trash.push(TrashEntry {
+            account,
+            deleted_at: now,
+            expires_at: now + TRASH_RETENTION_MS,
+            origin_scope: scope_of_wb_region(region),
+        });
+        sweep_trash_entries(&mut trash, now);
 
-    save_accounts_to_path(&live_path, &accounts).map_err(|error| error.to_string())?;
-    save_trash_to_path(&trash_path, &trash).map_err(|error| error.to_string())?;
-    Ok(())
+        save_accounts_to_path(&live_path, &accounts).map_err(|error| error.to_string())?;
+        save_trash_to_path(&trash_path, &trash).map_err(|error| error.to_string())?;
+        Ok(())
+    })
 }
 
 /// 恢复：把账号从回收站**移回** live（谓词 `id` **或** `uid`）。
@@ -2146,25 +2257,27 @@ pub fn trash_account_for(region: Region, key: &str) -> Result<(), String> {
 pub fn restore_account_for(region: Region, key: &str) -> Result<(), String> {
     let live_path = accounts_file_for(region);
     let trash_path = accounts_trash_file_for(region);
-    let mut trash = load_trash_from_path(&trash_path);
-    let Some(index) = trash
-        .iter()
-        .position(|entry| resolve_account_key(&entry.account, key))
-    else {
-        return Err("回收站中没有该账号".to_string());
-    };
-    let mut accounts = load_accounts_from_path(&live_path);
-    if accounts
-        .iter()
-        .any(|account| resolve_account_key(account, key))
-    {
-        return Err("账号库中已存在该账号，无法恢复".to_string());
-    }
-    let entry = trash.remove(index);
-    accounts.push(entry.account);
-    save_accounts_to_path(&live_path, &accounts).map_err(|error| error.to_string())?;
-    save_trash_to_path(&trash_path, &trash).map_err(|error| error.to_string())?;
-    Ok(())
+    with_accounts_txn(region, || {
+        let mut trash = load_trash_from_path(&trash_path);
+        let Some(index) = trash
+            .iter()
+            .position(|entry| resolve_account_key(&entry.account, key))
+        else {
+            return Err("回收站中没有该账号".to_string());
+        };
+        let mut accounts = load_accounts_checked_from_path(&live_path)?;
+        if accounts
+            .iter()
+            .any(|account| resolve_account_key(account, key))
+        {
+            return Err("账号库中已存在该账号，无法恢复".to_string());
+        }
+        let entry = trash.remove(index);
+        accounts.push(entry.account);
+        save_accounts_to_path(&live_path, &accounts).map_err(|error| error.to_string())?;
+        save_trash_to_path(&trash_path, &trash).map_err(|error| error.to_string())?;
+        Ok(())
+    })
 }
 
 /// 永久删除（**唯一不可逆步**）：从回收站真删。
@@ -2173,14 +2286,16 @@ pub fn restore_account_for(region: Region, key: &str) -> Result<(), String> {
 /// 无需额外处理（区别于 Trae 侧需另删登录态快照目录）。前端必须走 danger 二次确认。
 pub fn purge_account_for(region: Region, key: &str) -> Result<(), String> {
     let trash_path = accounts_trash_file_for(region);
-    let mut trash = load_trash_from_path(&trash_path);
-    let before = trash.len();
-    trash.retain(|entry| !resolve_account_key(&entry.account, key));
-    if trash.len() == before {
-        return Err("回收站中没有该账号".to_string());
-    }
-    save_trash_to_path(&trash_path, &trash).map_err(|error| error.to_string())?;
-    Ok(())
+    accounts_txn::with_txn(&trash_path, || {
+        let mut trash = load_trash_from_path(&trash_path);
+        let before = trash.len();
+        trash.retain(|entry| !resolve_account_key(&entry.account, key));
+        if trash.len() == before {
+            return Err("回收站中没有该账号".to_string());
+        }
+        save_trash_to_path(&trash_path, &trash).map_err(|error| error.to_string())?;
+        Ok(())
+    })
 }
 
 /// 读取某 region 的回收站（文件缺失 / 损坏 ⇒ 空表）。
@@ -2273,30 +2388,33 @@ fn set_remark_in_path(
     account_id: &str,
     remark: Option<&str>,
 ) -> Result<Value, String> {
-    let mut accounts = load_accounts_from_path(path);
-    // 走**统一谓词**（`id` 或 `uid`）—— 与删除 / 查找同源，避免三处各写一份条件而漂移。
-    let Some(index) = accounts
-        .iter()
-        .position(|account| resolve_account_key(account, account_id))
-    else {
-        return Err("账号不存在".to_string());
-    };
+    // ★ 事务内读改写：备注是最容易被「后台刷新整库写回」覆盖的字段。
+    accounts_txn::with_txn(path, || {
+        let mut accounts = load_accounts_checked_from_path(path)?;
+        // 走**统一谓词**（`id` 或 `uid`）—— 与删除 / 查找同源，避免三处各写一份条件而漂移。
+        let Some(index) = accounts
+            .iter()
+            .position(|account| resolve_account_key(account, account_id))
+        else {
+            return Err("账号不存在".to_string());
+        };
 
-    let record = accounts[index]
-        .as_object_mut()
-        .ok_or_else(|| "账号记录格式异常".to_string())?;
-    match remark.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(text) => {
-            record.insert("remark".to_string(), json!(text));
+        let record = accounts[index]
+            .as_object_mut()
+            .ok_or_else(|| "账号记录格式异常".to_string())?;
+        match remark.map(str::trim).filter(|text| !text.is_empty()) {
+            Some(text) => {
+                record.insert("remark".to_string(), json!(text));
+            }
+            None => {
+                record.remove("remark");
+            }
         }
-        None => {
-            record.remove("remark");
-        }
-    }
 
-    let updated = accounts[index].clone();
-    save_accounts_to_path(path, &accounts).map_err(|error| error.to_string())?;
-    Ok(account_meta_for(region, &updated))
+        let updated = accounts[index].clone();
+        save_accounts_to_path(path, &accounts).map_err(|error| error.to_string())?;
+        Ok(account_meta_for(region, &updated))
+    })
 }
 
 /// 按 region 设置账号备注（按 id 或 uid 定位）。
@@ -2324,30 +2442,33 @@ fn set_group_in_path(
     account_id: &str,
     group: Option<&str>,
 ) -> Result<Value, String> {
-    let mut accounts = load_accounts_from_path(path);
-    // 走**统一谓词**（`id` 或 `uid`）—— 与删除 / 查找 / 备注同源。
-    let Some(index) = accounts
-        .iter()
-        .position(|account| resolve_account_key(account, account_id))
-    else {
-        return Err("账号不存在".to_string());
-    };
+    // ★ 事务内读改写（同备注：整库写回会把它覆盖掉）。
+    accounts_txn::with_txn(path, || {
+        let mut accounts = load_accounts_checked_from_path(path)?;
+        // 走**统一谓词**（`id` 或 `uid`）—— 与删除 / 查找 / 备注同源。
+        let Some(index) = accounts
+            .iter()
+            .position(|account| resolve_account_key(account, account_id))
+        else {
+            return Err("账号不存在".to_string());
+        };
 
-    let record = accounts[index]
-        .as_object_mut()
-        .ok_or_else(|| "账号记录格式异常".to_string())?;
-    match group.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(text) => {
-            record.insert("groupName".to_string(), json!(text));
+        let record = accounts[index]
+            .as_object_mut()
+            .ok_or_else(|| "账号记录格式异常".to_string())?;
+        match group.map(str::trim).filter(|text| !text.is_empty()) {
+            Some(text) => {
+                record.insert("groupName".to_string(), json!(text));
+            }
+            None => {
+                record.remove("groupName");
+            }
         }
-        None => {
-            record.remove("groupName");
-        }
-    }
 
-    let updated = accounts[index].clone();
-    save_accounts_to_path(path, &accounts).map_err(|error| error.to_string())?;
-    Ok(account_meta_for(region, &updated))
+        let updated = accounts[index].clone();
+        save_accounts_to_path(path, &accounts).map_err(|error| error.to_string())?;
+        Ok(account_meta_for(region, &updated))
+    })
 }
 
 /// 按 region 设置账号自定义分组（按 id 或 uid 定位；空值 = 移出分组）。
@@ -2379,22 +2500,24 @@ pub fn set_account_group(account_id: &str, group: Option<&str>) -> Result<Value,
 /// `refresh.rs` 的 `account["refreshedAt"] = json!(now_ms())`。**刻意不是 ISO-8601 字符串**：
 /// 前端 `types.ts` 把这一族声明为 `number | null`，字符串化会破坏比较与格式化。
 fn touch_last_used_in_path(region: Region, path: &Path, account_id: &str) -> Result<Value, String> {
-    let mut accounts = load_accounts_from_path(path);
-    let Some(index) = accounts
-        .iter()
-        .position(|account| resolve_account_key(account, account_id))
-    else {
-        return Err("账号不存在".to_string());
-    };
+    accounts_txn::with_txn(path, || {
+        let mut accounts = load_accounts_checked_from_path(path)?;
+        let Some(index) = accounts
+            .iter()
+            .position(|account| resolve_account_key(account, account_id))
+        else {
+            return Err("账号不存在".to_string());
+        };
 
-    let record = accounts[index]
-        .as_object_mut()
-        .ok_or_else(|| "账号记录格式异常".to_string())?;
-    record.insert("lastUsedAt".to_string(), json!(now_ms()));
+        let record = accounts[index]
+            .as_object_mut()
+            .ok_or_else(|| "账号记录格式异常".to_string())?;
+        record.insert("lastUsedAt".to_string(), json!(now_ms()));
 
-    let updated = accounts[index].clone();
-    save_accounts_to_path(path, &accounts).map_err(|error| error.to_string())?;
-    Ok(account_meta_for(region, &updated))
+        let updated = accounts[index].clone();
+        save_accounts_to_path(path, &accounts).map_err(|error| error.to_string())?;
+        Ok(account_meta_for(region, &updated))
+    })
 }
 
 /// 按 region 记录账号「最近一次使用」（切换 / 启动）的时刻。
