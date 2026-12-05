@@ -168,6 +168,10 @@ pub async fn biz_for_region(
             key_id: key.as_ref().map(|actor| actor.key_id.clone()),
             // ★ 判定与出口记账必须同一份账本（统一网关的 Key 记在统一账本）。
             key_usage: key.as_ref().map(|actor| actor.usage.clone()),
+            // ★ 上面（①）已经做过**原子准入**（判配额 + 记一笔请求数）——
+            //   必须告诉 relay 别再记一次，否则同一次请求扣两次：
+            //   上限 1 时第一个合法请求就会被 relay 判成超限。
+            quota_admitted: true,
         },
     )
     .await;

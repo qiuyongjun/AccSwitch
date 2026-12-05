@@ -133,6 +133,23 @@ pub struct RelayRequest {
     ///
     /// `None` ⇒ 回落 `state.key_usage`（产品线自己的 Key：两者本来就是同一份）。
     pub key_usage: Option<std::sync::Arc<crate::key_usage::KeyUsageStore>>,
+    /// ★ 调用方**已经在入口**做过原子准入（`KeyActor::check_quota_and_count`）。
+    ///
+    /// ## 为什么必须有这个开关（2026-12-05 安全审计 P2，新回归）
+    ///
+    /// 业务转发（`POST /biz/*`）在进入 `relay` **之前**已经判过配额并记了一笔请求数
+    /// —— 它需要在那一步就给出 429（不能先去选号）。而 `relay` 看到 `key_policy`
+    /// 又会判一次、记一次。同一次请求于是**扣两次**：
+    ///
+    /// ```text
+    /// 配额上限 1：入口准入 → 记 1（通过）
+    ///             relay 准入 → 读到已用 1 ≥ 1 ⇒ 429
+    /// ⇒ 第一个合法请求就被拒，配额永远是「实际可用数 - 1」
+    /// ```
+    ///
+    /// `true` ⇒ `relay` **跳过**准入与计数，但仍用 `key_policy` 展开账号白名单
+    /// （那是另一件事，不能一起跳过）。
+    pub quota_admitted: bool,
 }
 
 impl RelayRequest {
@@ -307,53 +324,57 @@ async fn relay_inner(
     //   放在这里（账号同步后、粘性前）是因为：判定要用 `state.key_usage`，
     //   而记账口径（period）要跟账号库无关地按 Key 自己的策略走。
     if let Some(policy) = request.key_policy.as_ref() {
-        let now = timeutil::now_ms();
-        let key_id = request.key_id_for_policy();
-        // ★★ 账本必须与「出口记账」是**同一份**（2026-12-05 安全审计 P1）：
-        //   统一网关的 Key 记在统一账本（`KeyActor::record_tokens`），判定若读产品线账本
-        //   就永远看不到已用 token ⇒ 上限形同虚设。见 `RelayRequest::key_usage`。
-        let key_usage = request
-            .key_usage
-            .clone()
-            .unwrap_or_else(|| state.key_usage.clone());
-        // ★★ 安全审计 P2-17：**判定与记账必须是同一个原子操作**，且**超限不记账**。
-        //
-        // 改造前是「`used_for` 判 → `record_request` 记 → 再判」—— 两个问题：
-        // ① **被拒的请求仍然计入分母**（用户会看到 101/100 这种越界数字，且分母被
-        //    持续抬高，越拒越难通过）；② 读-判-写不在同一把锁里，并发会同时通过判定
-        //    并丢计数（`KeyUsageStore::check_and_record` 的文档已就此论证过）。
-        //
-        // `check_and_record` 本来就实现了正确口径（同一把锁、超限不记），
-        // `KeyActor::check_quota_and_count` 也一直用它 —— 只有这条主路径是手写的两步版。
-        //
-        // ★ 返回 `Result`：账本读/写失败 ⇒ `Err` ⇒ **本次请求失败**（fail-closed）。
-        //   改造前保存失败只 `eprintln!` 就放行，写盘一直失败时配额**永久失效**。
-        match key_usage.check_and_record(&key_id, policy, now) {
-            Ok(None) => {}
-            Ok(Some((used, limit, unit, period))) => {
-                return Err(RelayFailure {
-                    error: GatewayError::KeyQuotaExceeded {
-                        used,
-                        limit,
-                        unit,
-                        period,
-                    },
-                    // 配额拒绝发生在**选号之前** ⇒ 没有账号可报（与模型闸门短路同一形状）。
-                    account: String::new(),
-                    uid: String::new(),
-                    upstream_message: String::new(),
-                    sanitized: false,
-                });
-            }
-            Err(error) => {
-                return Err(RelayFailure {
-                    // 502：无法判定配额 ⇒ 不许可（不是「没超限」）。
-                    error: GatewayError::Internal(error),
-                    account: String::new(),
-                    uid: String::new(),
-                    upstream_message: String::new(),
-                    sanitized: false,
-                });
+        /* ★ 调用方已准入（业务转发在入口判过并记过）⇒ 这里**一次都不再记**，
+        否则同一次请求扣两次配额：上限 1 时第一个合法请求就会被判成超限。 */
+        if !request.quota_admitted {
+            let now = timeutil::now_ms();
+            let key_id = request.key_id_for_policy();
+            // ★★ 账本必须与「出口记账」是**同一份**（2026-12-05 安全审计 P1）：
+            //   统一网关的 Key 记在统一账本（`KeyActor::record_tokens`），判定若读产品线账本
+            //   就永远看不到已用 token ⇒ 上限形同虚设。见 `RelayRequest::key_usage`。
+            let key_usage = request
+                .key_usage
+                .clone()
+                .unwrap_or_else(|| state.key_usage.clone());
+            // ★★ 安全审计 P2-17：**判定与记账必须是同一个原子操作**，且**超限不记账**。
+            //
+            // 改造前是「`used_for` 判 → `record_request` 记 → 再判」—— 两个问题：
+            // ① **被拒的请求仍然计入分母**（用户会看到 101/100 这种越界数字，且分母被
+            //    持续抬高，越拒越难通过）；② 读-判-写不在同一把锁里，并发会同时通过判定
+            //    并丢计数（`KeyUsageStore::check_and_record` 的文档已就此论证过）。
+            //
+            // `check_and_record` 本来就实现了正确口径（同一把锁、超限不记），
+            // `KeyActor::check_quota_and_count` 也一直用它 —— 只有这条主路径是手写的两步版。
+            //
+            // ★ 返回 `Result`：账本读/写失败 ⇒ `Err` ⇒ **本次请求失败**（fail-closed）。
+            //   改造前保存失败只 `eprintln!` 就放行，写盘一直失败时配额**永久失效**。
+            match key_usage.check_and_record(&key_id, policy, now) {
+                Ok(None) => {}
+                Ok(Some((used, limit, unit, period))) => {
+                    return Err(RelayFailure {
+                        error: GatewayError::KeyQuotaExceeded {
+                            used,
+                            limit,
+                            unit,
+                            period,
+                        },
+                        // 配额拒绝发生在**选号之前** ⇒ 没有账号可报（与模型闸门短路同一形状）。
+                        account: String::new(),
+                        uid: String::new(),
+                        upstream_message: String::new(),
+                        sanitized: false,
+                    });
+                }
+                Err(error) => {
+                    return Err(RelayFailure {
+                        // 502：无法判定配额 ⇒ 不许可（不是「没超限」）。
+                        error: GatewayError::Internal(error),
+                        account: String::new(),
+                        uid: String::new(),
+                        upstream_message: String::new(),
+                        sanitized: false,
+                    });
+                }
             }
         }
     }
@@ -1482,7 +1503,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-
     /// ★★ 配额判定必须读**请求带来的账本**，而不是 `state.key_usage`（2026-12-05 安全审计 P1）。
     ///
     /// 现场：统一网关的 Key 记在 `gateway_unified_key_usage.json`（`KeyActor::record_tokens`
@@ -1492,21 +1512,24 @@ mod tests {
     /// ①号断言红，失败形态恰是修复前的缺陷（`NoCredential` 而不是 429）。
     #[tokio::test]
     async fn quota_verdict_reads_the_ledger_the_request_brings() {
-        use crate::GatewayConfig;
         use crate::apikey::{KeyPolicy, QuotaMode, QuotaPeriod, QuotaUnit, ScopeMode};
         use crate::key_usage::KeyUsageStore;
+        use crate::GatewayConfig;
 
-        let home = std::env::temp_dir().join(format!(
-            "buddy-switch-relay-quota-{}",
-            std::process::id()
-        ));
+        let home =
+            std::env::temp_dir().join(format!("buddy-switch-relay-quota-{}", std::process::id()));
         std::fs::create_dir_all(&home).expect("建隔离目录");
-        std::env::set_var(buddy_switch_core::modules::config::BUDDY_SWITCH_HOME_ENV, &home);
+        std::env::set_var(
+            buddy_switch_core::modules::config::BUDDY_SWITCH_HOME_ENV,
+            &home,
+        );
 
         let state = GatewayState::new(GatewayConfig::default());
         // 统一网关的账本：这把 Key 本周期已用 5000 token（上限 1000）。
         // state 自带的 WB 账本恒空 —— 若判定读了它，就不会看到这 5000。
-        let unified = Arc::new(KeyUsageStore::new(home.join("gateway_unified_key_usage.json")));
+        let unified = Arc::new(KeyUsageStore::new(
+            home.join("gateway_unified_key_usage.json"),
+        ));
         unified.record_tokens("uni-1", 5000, QuotaPeriod::None, timeutil::now_ms());
 
         let policy = KeyPolicy {
@@ -1530,6 +1553,7 @@ mod tests {
             key_policy: Some(policy),
             key_id: Some("uni-1".to_string()),
             key_usage: None,
+            quota_admitted: false,
         };
 
         // ① 带**统一账本** ⇒ 判定必须读到 5000/1000 ⇒ 429。
@@ -1559,7 +1583,10 @@ mod tests {
         // ② 阴性对照：**不带**账本（回落 state 的 WB 账本，恒空）⇒ 不得判超限
         //    （会继续走到选号，因账号库为空而以 no_credential 档失败）。
         //    若这条红，说明判定读了统一账本之外的另一份 —— 口径仍然错位。
-        let without_ledger = RelayRequest { key_usage: None, ..base };
+        let without_ledger = RelayRequest {
+            key_usage: None,
+            ..base
+        };
         let failure = match relay(&state, without_ledger).await {
             Err(failure) => failure,
             Ok(_) => panic!("空池必然失败"),
@@ -1567,6 +1594,122 @@ mod tests {
         assert!(
             !matches!(failure.error, GatewayError::KeyQuotaExceeded { .. }),
             "WB 账本为空 ⇒ 不得判配额超限；实际：{:?}",
+            failure.error
+        );
+    }
+
+    /// ★★ 入口**已准入**的请求，relay 不得再判再记（2026-12-05 安全审计 P2，新回归）。
+    ///
+    /// ## 现场形态
+    ///
+    /// 业务转发（`POST /biz/*`）必须在**选号之前**给出 429，所以在入口先做了一次
+    /// `check_quota_and_count`（判 + 记一笔）。它随后把请求交给 `relay`，而 `relay`
+    /// 看到 `key_policy` 又判一次、记一次 —— 同一次请求**扣两次**：
+    ///
+    /// ```text
+    /// 上限 1：入口准入 → 记 1（通过）
+    ///         relay 准入 → 读到已用 1 ≥ 1 ⇒ 429
+    /// ⇒ 第一个合法请求就被拒
+    /// ```
+    ///
+    /// ## 判据
+    ///
+    /// 账本里已有 1 笔（模拟入口那一笔）且上限为 1：
+    /// - `quota_admitted: true` ⇒ **不得**返回 `KeyQuotaExceeded`，且账本**仍是 1**；
+    /// - `quota_admitted: false`（阴性对照）⇒ 必须判超限（证明判据确实在读账本）。
+    #[tokio::test]
+    async fn pre_admitted_request_is_not_counted_twice() {
+        use crate::apikey::{KeyPolicy, QuotaMode, QuotaPeriod, QuotaUnit, ScopeMode};
+        use crate::key_usage::KeyUsageStore;
+        use crate::GatewayConfig;
+
+        let home = std::env::temp_dir().join(format!(
+            "buddy-switch-relay-pre-admitted-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&home).expect("建隔离目录");
+        std::env::set_var(
+            buddy_switch_core::modules::config::BUDDY_SWITCH_HOME_ENV,
+            &home,
+        );
+
+        let state = GatewayState::new(GatewayConfig::default());
+        let usage = Arc::new(KeyUsageStore::new(home.join("key_usage.json")));
+        let policy = KeyPolicy {
+            quota_mode: QuotaMode::Limited,
+            quota_limit: 1,
+            quota_unit: QuotaUnit::Request,
+            quota_period: QuotaPeriod::None,
+            scope_mode: ScopeMode::All,
+            scope_accounts: Vec::new(),
+            scope_groups: Vec::new(),
+        };
+        let now = timeutil::now_ms();
+        // 入口那一笔（业务转发的 ①）。
+        assert!(usage
+            .check_and_record("biz-key", &policy, now)
+            .expect("账本可写")
+            .is_none());
+        assert_eq!(
+            usage.used_for("biz-key", QuotaUnit::Request, QuotaPeriod::None, now),
+            1
+        );
+
+        let base = RelayRequest {
+            region: Region::Cn,
+            kind: RelayKind::Biz {
+                path: "/activity/signin".to_string(),
+                method: BizMethod::Post,
+            },
+            model: String::new(),
+            prepared_body: String::new(),
+            sanitized: false,
+            conversation_request_id: "turn-1".to_string(),
+            conversation_id: None,
+            trace_id: None,
+            key_policy: Some(policy),
+            key_id: Some("biz-key".to_string()),
+            key_usage: Some(usage.clone()),
+            quota_admitted: true,
+        };
+
+        // ① 已准入 ⇒ relay 不得判超限（空账号池 ⇒ 必然以 no_credential 失败，但那是**另一档**）。
+        let failure = match relay(&state, base.clone()).await {
+            Err(failure) => failure,
+            Ok(_) => panic!("空账号池必然失败"),
+        };
+        assert!(
+            !matches!(failure.error, GatewayError::KeyQuotaExceeded { .. }),
+            "入口已准入的请求不得被 relay 再判超限；实际：{:?}",
+            failure.error
+        );
+        assert_eq!(
+            usage.used_for(
+                "biz-key",
+                QuotaUnit::Request,
+                QuotaPeriod::None,
+                timeutil::now_ms()
+            ),
+            1,
+            "relay 不得再记一笔（同一次请求只能扣一次配额）"
+        );
+
+        // ② 阴性对照：同样的账本、同样的上限，只要**没**标记已准入，就必须判超限。
+        let failure = match relay(
+            &state,
+            RelayRequest {
+                quota_admitted: false,
+                ..base
+            },
+        )
+        .await
+        {
+            Err(failure) => failure,
+            Ok(_) => panic!("上限 1 且已用 1 ⇒ 必须拒绝"),
+        };
+        assert!(
+            matches!(failure.error, GatewayError::KeyQuotaExceeded { .. }),
+            "未准入的请求必须由 relay 判超限；实际：{:?}",
             failure.error
         );
     }
@@ -1845,6 +1988,7 @@ mod tests {
             key_policy: None,
             key_id: None,
             key_usage: None,
+            quota_admitted: false,
         }
     }
 

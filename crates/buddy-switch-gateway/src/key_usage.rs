@@ -185,6 +185,13 @@ impl KeyUsageStore {
     }
 
     /// [`Self::record`] 的**不持锁**版本（调用方必须已持 [`Self::guard`]）。
+    ///
+    /// ## ★ 账本损坏时**不写**（2026-12-05 安全审计收尾）
+    ///
+    /// 这里必须用 [`Self::load_checked`] 而不是 [`Self::load`]：容错读把「解析失败」
+    /// 当成空表，紧接着的 `save` 会把整份历史**覆盖成只有这一笔** ——
+    /// 一次写失败就从「文件损坏、可手工修复」变成「历史用量永久丢失」，且配额分母
+    /// 归零、上限被静默放宽。记账是统计性质的，宁可少记一笔也不能毁掉账本。
     fn record_locked(
         &self,
         key_id: &str,
@@ -193,7 +200,13 @@ impl KeyUsageStore {
         period: QuotaPeriod,
         now_ms: i64,
     ) {
-        let mut usage = self.load();
+        let mut usage = match self.load_checked() {
+            Ok(usage) => usage,
+            Err(error) => {
+                eprintln!("[gateway] 用量账本不可读，跳过本次记账（不覆盖损坏文件）: {error}");
+                return;
+            }
+        };
         let counters = usage
             .entry(key_id.to_string())
             .or_default()
@@ -433,6 +446,41 @@ mod tests {
 
         // 3) 正常账本不受影响（阴性对照）。
         assert!(temp_store().check_and_record("k1", &policy, NOON).is_ok());
+    }
+
+    /// ★★ 记账路径**不得**覆盖损坏的账本（2026-12-05 安全审计收尾）。
+    ///
+    /// 现场形态：`record` 用容错读（损坏 ⇒ 空表），随后 `save` 把整份历史写成
+    /// 「只有这一笔」—— 一次写失败从「文件损坏、可手工修复」变成「历史用量永久丢失」，
+    /// 且配额分母归零、上限被静默放宽。
+    ///
+    /// 可证伪：把 `record_locked` 的 `load_checked()` 改回 `load()` ⇒ 第二条断言红
+    /// （文件被重写成合法 JSON，原文消失）。
+    #[test]
+    fn recording_skips_a_corrupt_ledger_instead_of_wiping_it() {
+        let store = temp_store();
+        let broken = "{ this is not json";
+        std::fs::write(&store.path, broken).expect("写坏账本");
+
+        store.record_tokens("k1", 100, QuotaPeriod::None, NOON);
+        store.record_request("k1", QuotaPeriod::Daily, NOON);
+
+        assert_eq!(
+            std::fs::read_to_string(&store.path).expect("读回"),
+            broken,
+            "记账必须跳过（而不是用空表覆盖）损坏的账本"
+        );
+        // 阴性对照：账本不可读 ⇒ 判定路径仍然 fail-closed（不因记账跳过而放行）。
+        let policy = crate::apikey::KeyPolicy {
+            quota_mode: crate::apikey::QuotaMode::Limited,
+            quota_limit: 10,
+            quota_unit: QuotaUnit::Request,
+            quota_period: QuotaPeriod::Daily,
+            scope_mode: crate::apikey::ScopeMode::All,
+            scope_accounts: Vec::new(),
+            scope_groups: Vec::new(),
+        };
+        assert!(store.check_and_record("k1", &policy, NOON).is_err());
     }
 
     #[test]

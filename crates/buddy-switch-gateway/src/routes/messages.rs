@@ -369,6 +369,8 @@ async fn run(
             key_id: key.as_deref().map(|actor| actor.key_id.clone()),
             // ★ 判定与出口记账必须同一份账本（统一网关的 Key 记在统一账本）。
             key_usage: key.as_ref().map(|actor| actor.usage.clone()),
+            // LLM 路由不在入口预准入：由 `relay` 在选号前判并记（唯一入口）。
+            quota_admitted: false,
         },
     )
     .await
