@@ -2609,7 +2609,18 @@ check("★ Qoder 逐包 / 聚合两条通道：逐包成功后聚合不缺席（
   if (!/const creditForDisplay = useCallback\(/.test(page)) {
     throw new Error("展示兜底 `creditForDisplay` 不见了 —— 聚合失败时又只剩「—」");
   }
-  const stats = page.slice(page.indexOf("const detailStats"), page.indexOf("const detailPacks"));
+  /* ★ 2026-12-05：抽屉的指标块 / 资源包装配已搬到 `useQoderDetailModel`（纯派生层），
+     断言跟着**实现所在**走；「卡片 / 表格 / 排序」那几条仍钉页面（它们还在页面里）。 */
+  const detailModel = readCode("src/lib/use-qoder-detail-model.ts");
+  if (!detailModel.includes("const detailStats") || !detailModel.includes("const detailPacks")) {
+    throw new Error(
+      "抽屉装配 hook 里找不到 detailStats / detailPacks —— 本条断言已失效，请按新结构重写",
+    );
+  }
+  const stats = detailModel.slice(
+    detailModel.indexOf("const detailStats"),
+    detailModel.indexOf("const detailPacks"),
+  );
   if (!stats.includes("creditForDisplay(detailLive.uid)")) {
     throw new Error("抽屉指标没走展示兜底");
   }
@@ -8354,7 +8365,11 @@ check("★ B1b 三平台卡片同构：工具计数已去重、凭据到期单�
   if (!/checkinCreditsOf/.test(traePage)) {
     throw new Error("Trae 抽屉的签到三格没走 `checkinCreditsOf` —— 「签到天数 / 累计积分」会恒为「—」");
   }
-  if (!/totalCredits:/.test(qoderPage)) {
+  /* ★ 2026-12-05：`detailCheckin` 随抽屉装配搬到 `useQoderDetailModel`（纯派生层）。 */
+  const qoderDetailModel = stripComments(
+    fs.readFileSync(path.join(ROOT, "src/lib/use-qoder-detail-model.ts"), "utf8"),
+  );
+  if (!/totalCredits:/.test(qoderDetailModel)) {
     throw new Error("Qoder 抽屉的签到块没传 `totalCredits` —— 「累计积分」那格会恒为「—」");
   }
   if (!/nextExpiryLabel\(expiryForDetail/.test(traePage)) {
@@ -9291,10 +9306,13 @@ check("★ Qoder 签到展示态：不可签到独立成态，区域级未开放
   if (!/if \(checkin === "unavailable"\)/.test(card) || !/chip\.checkinUnavailable/.test(card)) {
     throw new Error("卡片 / 表格徽章没有渲染「不可签到」分支");
   }
-  if (!/unavailable: display === "unavailable"/.test(page)) {
+  /* ★ 2026-12-05：抽屉签到区（`detailCheckin`）已搬到 `useQoderDetailModel`，
+     这两条断言跟着实现走；判据本身不变。 */
+  const detailModel = readCode("src/lib/use-qoder-detail-model.ts");
+  if (!/unavailable: display === "unavailable"/.test(detailModel)) {
     throw new Error("抽屉签到区没有把 `unavailable` 传给共享抽屉（按钮不会禁用）");
   }
-  if (!/return \{ todayCheckedIn: false, unavailable: true \}/.test(page)) {
+  if (!/return \{ todayCheckedIn: false, unavailable: true \}/.test(detailModel)) {
     throw new Error("区域级未开放没有给抽屉一个「不可签到」的最小对象（会落回「签到状态未知」）");
   }
 
@@ -9341,7 +9359,7 @@ check("★ Qoder 签到展示态：不可签到独立成态，区域级未开放
   }
   if (
     !/display === "unavailable" && \(!row \|\| !row\.ok \|\| row\.todayCheckedIn === undefined\)/.test(
-      page,
+      detailModel,
     )
   ) {
     throw new Error("抽屉的不可签到兜底漏了「todayCheckedIn 缺席」—— 会落回状态未知");
