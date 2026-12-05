@@ -45,8 +45,9 @@ fn load_accounts_checked_from_path(path: &Path) -> Result<Vec<Value>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
             accounts_txn::record_read(path, &text);
-            let value: Value = serde_json::from_str(&text)
-                .map_err(|error| format!("账号库损坏，已拒绝写入（{}）：{error}", path.display()))?;
+            let value: Value = serde_json::from_str(&text).map_err(|error| {
+                format!("账号库损坏，已拒绝写入（{}）：{error}", path.display())
+            })?;
             match value {
                 Value::Array(accounts) => Ok(accounts),
                 _ => Err(format!(
