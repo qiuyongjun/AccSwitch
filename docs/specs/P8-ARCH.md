@@ -187,7 +187,14 @@ buddy-switch-copy-ledger.json      // 位于「目标 region」的会话数据�
 | `src/components/sessions/session-replica-view.tsx` | 副本只读视图（账号 + 标题 + `updatedAt` + `hasHistory`；`partial` 诚实标注） |
 | `src/components/sessions/restart-confirm-dialog.tsx` | **统一重启确认流程**（§3.15.3，跨程序位复用） |
 | `src/lib/session-replicas.ts` | 前端归一：ledger 边 → 副本组；uid → 账号显示名 join；标题过 `displayText` |
-| `src/stores/sessions.ts` | 会话工作台状态（replicaGroups / loading / error） |
+| `src/stores/sessions.ts` | 会话工作台状态（region / replicaGroups / loading / error） |
+
+> **★ 跨区域响应覆盖（2026-12-05 安全审计 P2，已修）**：`load(region)` 是三步 await
+> （副本组 → 账号 → 会话行），切区域时**旧请求不会取消**。改造前较慢的那一份回来后无条件
+> `set({ groups })` ⇒ 页面显示旧区域的副本组，而区域选择器已是新区域（看到的与操作的
+> 不是同一个区域）。修复：模块级序号 `loadSequence`，每次 `load` 领号，任一 await 之后
+> 序号已变即整段丢弃（连 `loading` 也不动 —— 那是新请求的状态）；state 记 `region`
+> 以便界面自查归属。
 | `src/locales/domains/sessions.zh.ts` / `sessions.en.ts` | 会话工作台 + 重启确认**功能**词条（zh + en 同步） |
 
 ### 修改

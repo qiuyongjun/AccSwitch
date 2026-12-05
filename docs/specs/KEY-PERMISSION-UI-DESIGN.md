@@ -261,6 +261,17 @@ pub scope_groups: Vec<String>,    // 允许访问的**分组** id（与 scope_ac
 > UI 上按「命名空间 → 账号范围 → 配额」的顺序排（命名空间决定「能访问哪些平台」，
 > 是最外层）。
 
+#### 6.1.1 密钥台账的写操作必须串行（2026-12-05 安全审计 P1）
+
+`ApiKeyStore` / `UnifiedApiKeyStore` 的每个写方法都是「整库 `load()` → 改 → 整库 `save()`」。
+没有互斥时，请求线程的 `touch`（回写 `last_used_at`）与用户点「吊销」的 `revoke` 会各自读到
+同一份旧快照，后写者整份覆盖 ⇒ **已吊销的 Key 复活**，且两边都返回成功。
+
+修复：两个存储各持一把 `Mutex<()>`，**所有写路径**（`create` / `touch` / `revoke` /
+`restore` / `update_policy` / `delete`）先取锁再读改写；读路径（`list` / `verify`）不取。
+回归用例 `concurrent_touch_cannot_resurrect_a_revoked_key`（40 轮 touch × revoke 交错，
+断言 `verify` 恒为 `None`、落盘 `revoked_at` 仍在）。
+
 ### 6.2 用量计数
 
 - 计数按**这把密钥**累计，落 `~/.buddy-switch/gateway_key_usage.json`：
@@ -268,6 +279,25 @@ pub scope_groups: Vec<String>,    // 允许访问的**分组** id（与 scope_ac
 - 记账点与用量页同源：`UsageTap`（流结束）——**不能**在请求前记（请求可能失败）；但**请求数**在请求进入时计（业务代理没有 usage 回包）。
 - 周期重置按**本地时区**判定（`periodKey` 不等于当前周期 ⇒ 视为 0）。
 - 配额判定点：请求**进入网关后、选号前**。超限 ⇒ 429，且**不消耗选号额度**（不占在途、不触发换号）。
+
+#### 6.2.1 判定与记账必须**同一份账本**；账本异常 ⇒ fail-closed（2026-12-05 安全审计）
+
+**① 账本口径错位（P1）**：同一把 Key 的「判定」与「记账」此前落在两份文件上。
+
+| 环节 | 位置 | 账本 |
+|:--|:--|:--|
+| 判定 + 请求数计数 | `relay_inner` 的 `state.key_usage` | **被转发到的产品线**（WB）的账本 |
+| token 记账 | `KeyActor::record_tokens` / `KeyUsageSink` | **Key 自己所在**的账本（统一网关） |
+
+统一网关把请求转发给 WB 中继时，这两者不是同一份文件 ⇒ token 上限读到的永远是 0，
+超额请求持续放行。修复：`RelayRequest` 新增 `key_usage`（缺省回落 `state.key_usage`），
+四条产品线的构造点都传 `actor.usage` —— **记账落在哪，判定就读哪**。
+
+**② 账本损坏 / 保存失败不得放行（P2）**：`KeyUsageStore::check_and_record` 改为返回
+`Result<…>`，三种状态严格分开：文件不存在 = 空账本（正常）；读不出 / 解析失败 = `Err`
+（**不能当成「已用 0」**，否则配额永久失效）；保存失败 = `Err`（分母不增长同样等于失效）。
+调用方（`relay_inner` + `KeyActor::check_quota_and_count` 的四个调用点）把 `Err` 映射成
+**502 `internal`**（fail-closed，与「没超限」严格区分）。展示路径 `used_for` 仍容错为 0。
 
 ### 6.3 选号与白名单
 

@@ -62,6 +62,23 @@ load 整份  →  改一条  →  save 整份
   `apply_refreshed_tokens_for`、`import_accounts_for`
 - 续期串行：Qoder `refresh_for`（原有，键 `region:uid`）、Trae `refresh_jwt_for`（2026-10-28 新增，
   键 `variant:uid`）
+- **WorkBuddy（2026-12-05 补齐，安全审计 P1）**：`upsert_account_for`（= 后台令牌刷新的落盘
+  入口）、`save_collected_account_for`、`set_remark_in_path`、`set_group_in_path`、
+  `touch_last_used_in_path`、`trash_account_for`、`restore_account_for`、`purge_account_for`。
+  WB 此前**完全没有**接入本模块，恰好它是「备份导入」与「令牌刷新」共用同一份库的产品线
+  ⇒ 两者交错时必现「刷新成功但 token 被回滚 / 导入的账号被抹掉」。
+
+**写事务的调用方（不只是写函数本身）**：任何「读整份 → 合并 → 写整份」都必须整段进事务，
+不能只指望 `save` 处的锁 —— 那保护不了两次调用之间的窗口。当前这类调用方：
+
+- 账号级导入 `export_import::import_accounts_for`
+- 全局备份导入 `backup::import_backup`（经分区表的 `merge_commit`）
+- 从备份恢复 `backup::restore_backup_text`（经 `replace_commit`）
+
+WB 侧的写路径读统一用 `account::load_accounts_checked_for`（损坏 ⇒ `Err`，不回落空库）；
+`save_accounts_to_path` 写前调 `accounts_txn::ensure_unchanged_io` —— 它把冲突哨兵编码成
+`io::Error`，调用方 `map_err(|e| e.to_string())` 之后 `with_txn` 仍能识别并重跑，
+不必把整条 `io::Result` 链改成 `Result<_, String>`。
 
 **刻意未覆盖**（已知残留，改动前先读这一段）：
 
