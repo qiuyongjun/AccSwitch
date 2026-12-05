@@ -182,6 +182,25 @@ pub fn load_accounts_checked_for(region: QoderRegion) -> Result<AccountsFile, St
     serde_json::from_str(&text).map_err(|error| format!("解析 {} 失败：{error}", path.display()))
 }
 
+/// 读账号库的**容器**（写回路径专用，**不登记读基准**）。
+///
+/// ## 为什么不能复用 [`load_accounts_checked_for`]
+///
+/// 那个函数会 `record_read` 登记原文，而 `ensure_unchanged` 的判据是「当前文件 ==
+/// **最后一次**登记的原文」。在「事务内已读过一次 → 合并 → 写回」的路径上再登记一次，
+/// 基准就被刷新成「此刻」：读改写窗口里**别的进程**刚落盘的令牌再也发现不了 ——
+/// 冲突检测形同虚设（症状：导入成功但账号掉线）。
+///
+/// 严格读（损坏 ⇒ `Err`，不回落空容器）不变：一次「解析失败 ⇒ 空库」的读，
+/// 紧接着一次整份 `save`，就是把用户剩下的账号干净地抹掉。
+pub fn load_accounts_container_for(region: QoderRegion) -> Result<AccountsFile, String> {
+    let path = paths::accounts_file_for(region);
+    let Some(text) = store::read_text_checked(&path)? else {
+        return Ok(AccountsFile::default());
+    };
+    serde_json::from_str(&text).map_err(|error| format!("解析 {} 失败：{error}", path.display()))
+}
+
 /// 读账号库并附带归属校验结果。
 pub fn snapshot_for(region: QoderRegion) -> AccountsSnapshot {
     let file = load_accounts_for(region);

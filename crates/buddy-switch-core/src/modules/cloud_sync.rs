@@ -27,7 +27,7 @@ use serde_json::{json, Map, Value};
 use sha2::Sha256;
 
 use crate::modules::backup;
-use crate::modules::backup_sections::section_by_id;
+use crate::modules::backup_sections::{accounts_of, section_by_id};
 use crate::modules::export_import::ConflictPolicy;
 use crate::modules::product::{Product, Scope};
 use crate::modules::{config, net, trae};
@@ -312,7 +312,12 @@ fn build_payload() -> Result<(Value, usize, usize), String> {
     let mut skipped = 0usize;
 
     for scope in Scope::all() {
-        let mut value = (spec.read)(scope)?;
+        /* ★ 只搬**账号数组**：Trae 的账号分区是容器（账号 + 本机设备绑定），
+        绑定是**这台机器**的 deviceId —— 传上云再落回另一台机器，续期会用错私钥
+        （20403/20405），且等于把本机设备身份交给了别人。云同步的契约本来就是
+        「只同步账号」（见模块头），故这里显式降成裸数组。 */
+        let payload = (spec.read)(scope)?;
+        let mut value = Value::Array(accounts_of(&payload).to_vec());
         skipped += normalize_incoming(scope, &mut value);
         if let Some(items) = value.as_array() {
             total += items.len();
@@ -598,8 +603,11 @@ mod tests {
         );
 
         assert_eq!(counts.overwritten, 1);
-        assert_eq!(local.as_array().map(|items| items.len()), Some(1));
-        assert_eq!(local[0]["jwt"], json!("new"));
+        // 合并结果是 Trae 的**容器**形态（`{ accounts, deviceBindings }`）——
+        // 账号数组在 `["accounts"]` 下（见 `backup_sections::trae_payload`）。
+        let accounts = local["accounts"].as_array().expect("容器里的账号数组");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0]["jwt"], json!("new"));
     }
 
     #[test]

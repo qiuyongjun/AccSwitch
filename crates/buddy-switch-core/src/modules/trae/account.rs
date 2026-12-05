@@ -292,6 +292,28 @@ pub fn load_accounts_checked_for_region(
     load_accounts_checked_at(&paths::accounts_file_for_region(region))
 }
 
+/// 读取某区域账号库的**容器**（写回路径专用，**不登记读基准**）。
+///
+/// ## 为什么不直接复用 [`load_accounts_checked_for_region`]
+///
+/// 那个函数会 `record_read` 登记原文，而 `ensure_unchanged` 的判据是「当前文件 ==
+/// **最后一次**登记的原文」。在「事务内已读过一次 → 合并 → 写回」的路径上再登记一次，
+/// 基准就被刷新成「此刻」：读改写窗口里**别的进程**刚落盘的令牌再也发现不了 ——
+/// 冲突检测形同虚设，而症状是「导入成功但账号掉线」。
+///
+/// 所以写回只需要**容器其余字段**（`device_bindings` / 未来新增的容器键）时用本函数：
+/// 严格读（损坏 ⇒ `Err`，不回落空容器）+ 不碰基准。中间若有他人写入，随后的
+/// `save_accounts_for_region` 会比对到**第一次**那份原文并返回冲突，由事务重跑。
+pub fn load_accounts_container_for_region(
+    region: super::region::TraeRegion,
+) -> Result<AccountsFile, String> {
+    let path = paths::accounts_file_for_region(region);
+    let Some(text) = store::read_text_checked(&path)? else {
+        return Ok(AccountsFile::default());
+    };
+    serde_json::from_str(&text).map_err(|error| format!("解析 {} 失败：{error}", path.display()))
+}
+
 /// 写入某**区域**的账号库。
 ///
 /// ⚠️ 必须**整体回存** `AccountsFile`，不得字面重建容器 —— 否则 `device_bindings`

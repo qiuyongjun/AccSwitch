@@ -32,6 +32,10 @@
 //! }
 //! ```
 //!
+//! ⚠️ Trae 作用域的 `accounts` 是**容器**（`{ "accounts": […], "deviceBindings": {…} }`）：
+//! 绑定与账号同库同事务，恢复必须一起还原（见 `backup_sections::trae_payload`）。
+//! 导出时 `deviceBindings` 被 [`strip_local_state`] 剥掉 —— 本机设备身份不出门。
+//!
 //! ## ★ 凭据红线（P7 最硬的安全要求，§1.3）
 //!
 //! `includesCredentials=false` 的备份文件里**不得出现任何凭据**。判据必须**可证伪**：
@@ -261,8 +265,35 @@ pub fn export_backup(selection: &BackupSelection) -> Result<Value, String> {
     // ★ 凭据红线：递归剥离凭据键（含信封）。`includesCredentials=true` 时保留明文凭据，
     //   但**信封照旧剥离**（换机解不开，无搬运价值，§1.3）。
     strip_credentials(&mut envelope, selection.includes_credentials);
+    // ★ 本机状态红线：设备绑定（`device_bindings`）**永不**进导出文件 —— 它是
+    //   「这台机器的 iCube deviceId」，跟着账号走会让接收方拿本机的设备身份续期。
+    //   本地快照（`snapshot_before_import` / `auto_backup`）不经过本函数，故快照仍保真。
+    strip_local_state(&mut envelope);
 
     Ok(envelope)
+}
+
+/// 剥掉**只对本机有意义**的状态（当前只有 Trae 账号分区上的 `deviceBindings`）。
+///
+/// ## 为什么与 `strip_credentials` 分开
+///
+/// 两者的判据不同：凭据是「用户可选是否带走」（`includesCredentials`），而设备绑定
+/// 是**本机身份**，没有「带走」的语义 —— 换一台机器它必然无效，带过去只会让对方的
+/// 续期用错私钥（20403/20405）。所以它无条件剥离，不受开关影响。
+///
+/// 分区载荷可能是裸数组（WB / Qoder / 旧备份）⇒ 无 `deviceBindings` 可剥，直接跳过。
+fn strip_local_state(envelope: &mut Value) {
+    let Some(scopes) = envelope.get_mut("scopes").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for scope_value in scopes.values_mut() {
+        if let Some(accounts) = scope_value
+            .get_mut("accounts")
+            .and_then(Value::as_object_mut)
+        {
+            accounts.remove("deviceBindings");
+        }
+    }
 }
 
 /// 组装 envelope（**不剥离**凭据）：导出与本地快照共用同一组装逻辑。
@@ -571,13 +602,17 @@ pub fn import_backup(
 /// 「导出给他人」（剥离凭据）不同。写入后按 [`config::AUTO_BACKUP_KEEP`] 清理最旧备份。
 pub fn snapshot_before_import() -> Result<String, String> {
     let envelope = build_envelope(&full_selection(), true)?;
-    let path = unique_pre_import_snapshot_path();
+    // ★ 先**占名**再写内容：`exists()` 探测与写入之间还有一个窗口，两个进程
+    //   （桌面端 + WebUI）同时导入时都会探到「这个名字空着」，后写者覆盖先写者 ——
+    //   最初那个恢复点（唯一能撤销第一次导入的依据）永久消失。
+    //   `create_new` 是**原子**的「占名」：谁创建成功谁拥有这个名字。
+    let path = claim_pre_import_snapshot_path()?;
     write_envelope_file(&path, &envelope)?;
     config::prune_managed_backups(config::AUTO_BACKUP_KEEP);
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// ★ 取一个**当前不存在**的导入前快照路径（`pre-import-<stamp>[-n].json`）。
+/// ★ 取一个**由本次调用独占**的导入前快照路径（`pre-import-<stamp>[-n].json`）。
 ///
 /// ## 为什么不能只用秒级时间戳（2026-12-05 安全审计 P2）
 ///
@@ -586,23 +621,53 @@ pub fn snapshot_before_import() -> Result<String, String> {
 /// 文件名冲突不该是「数据丢失」的理由，所以：
 ///
 /// 1. 时间戳精确到毫秒（先让同名概率接近 0）；
-/// 2. 仍然 `exists()` 探测 + 追加序号（极端情况 / 时钟回拨也保证唯一）。
+/// 2. 仍然探测 + 追加序号（极端情况 / 时钟回拨也保证唯一）。
 ///
-/// 两种形态都匹配 [`config::is_managed_backup_name`]（前缀 + `.json`）⇒ 仍在保留集内、
-/// 仍可从备份列表恢复。
-fn unique_pre_import_snapshot_path() -> std::path::PathBuf {
+/// ## 为什么是 `create_new` 而不是 `exists()`（同一条审计的收尾）
+///
+/// 「探测到不存在 → 稍后写入」是**两段**动作：两个进程可以同时探测到同一个空名，
+/// 然后先后写同一个文件 —— 第二份把第一份覆盖，恢复点照样消失（只是窗口从「一秒」
+/// 缩到「几毫秒」）。`OpenOptions::create_new` 把「探测 + 占名」合成一次**原子**系统
+/// 调用：失败者拿到 `AlreadyExists`，换下一个序号重试，永远不会撞车。
+///
+/// 占名后留下一个**空文件**，随即被 [`write_envelope_file`] 的原子写覆盖。即使进程
+/// 恰在两步之间崩溃，残留的也只是一个空 `.json`（恢复时会明确报「解析失败」），
+/// 不会伪装成一份「可用但内容错误」的备份。
+fn claim_pre_import_snapshot_path() -> Result<std::path::PathBuf, String> {
     let dir = config::backup_dir();
-    let stamp = now_compact_stamp();
-    let mut candidate = dir.join(config::pre_import_snapshot_file_name(&stamp));
-    let mut index = 1;
-    while candidate.exists() {
-        candidate = dir.join(format!(
-            "{}{stamp}-{index}.json",
-            config::PRE_IMPORT_SNAPSHOT_PREFIX
-        ));
-        index += 1;
+    config::ensure_private_dir(&dir).map_err(|error| format!("创建备份目录失败：{error}"))?;
+    claim_snapshot_path(&dir, &now_compact_stamp())
+}
+
+/// [`claim_pre_import_snapshot_path`] 的**可注入时间戳**版本（测试用固定 stamp 打并发）。
+///
+/// `create_new` 是**原子**的「占名」：并发调用必然有一个拿到 `AlreadyExists` 并换下一个
+/// 序号，因此「两个进程拿到同一个名字」在结构上不可能。
+fn claim_snapshot_path(dir: &std::path::Path, stamp: &str) -> Result<std::path::PathBuf, String> {
+    // 上界只是防御「目录里有几万个同名文件」的病态情形；正常路径第一次就成功。
+    for index in 0..64 {
+        let name = if index == 0 {
+            config::pre_import_snapshot_file_name(stamp)
+        } else {
+            format!("{}{stamp}-{index}.json", config::PRE_IMPORT_SNAPSHOT_PREFIX)
+        };
+        let candidate = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "创建导入前快照失败（{}）：{error}",
+                    candidate.display()
+                ))
+            }
+        }
     }
-    candidate
+    Err("创建导入前快照失败：同名文件过多，请清理备份目录后重试".to_string())
 }
 
 /// 定时自动备份（D17）：每日一份、保留最近 7 份、写 `backup_dir()`。
@@ -828,15 +893,18 @@ fn overwritten_config_keys(local: &Value, incoming: &Value, policy: ConflictPoli
 
 /// 统计来件里「无明文凭据、导入后需重新登录」的账号数。
 fn count_needs_relogin(incoming: &Value) -> usize {
-    incoming
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter(|item| record_needs_relogin(item))
-                .count()
-        })
-        .unwrap_or(0)
+    account_records(incoming)
+        .iter()
+        .filter(|item| record_needs_relogin(item))
+        .count()
+}
+
+/// 分区载荷里的账号记录数组（**两种形状都认**：裸数组 / Trae 容器）。
+///
+/// 只认数组会让 Trae 的「需重新登录」统计恒为 0 —— 预览里那条提示消失，用户以为
+/// 导入后不用重登，实际全部 401。
+fn account_records(value: &Value) -> &[Value] {
+    crate::modules::backup_sections::accounts_of(value)
 }
 
 /// 该账号记录是否**缺明文凭据**（WorkBuddy `access_token` / `refresh_token`，Trae `jwt`，
@@ -921,7 +989,7 @@ fn write_envelope_file(path: &std::path::Path, envelope: &Value) -> Result<(), S
 /// 紧凑时间戳（UTC，**毫秒精度**，文件名安全）：`20261004T120000123Z`。
 ///
 /// 秒级精度不够：同一秒内的两次导入会争同一个快照文件名（见
-/// [`unique_pre_import_snapshot_path`]）。
+/// [`claim_pre_import_snapshot_path`]）。
 fn now_compact_stamp() -> String {
     chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ").to_string()
 }
@@ -1626,14 +1694,69 @@ mod tests {
         let mut seen: Vec<String> = Vec::new();
         for _ in 0..5 {
             let path = snapshot_before_import().expect("snapshot");
-            assert!(!seen.contains(&path), "快照路径重复（会覆盖旧恢复点）：{path}");
-            assert!(std::path::Path::new(&path).is_file(), "快照必须落盘：{path}");
+            assert!(
+                !seen.contains(&path),
+                "快照路径重复（会覆盖旧恢复点）：{path}"
+            );
+            assert!(
+                std::path::Path::new(&path).is_file(),
+                "快照必须落盘：{path}"
+            );
             seen.push(path);
         }
         assert_eq!(seen.len(), 5);
 
         drop(_guard);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★★ **真正并发**时快照名也必须唯一（2026-12-05 安全审计收尾）。
+    ///
+    /// 上一条用例是**串行**连做 5 次，测不到「两个进程/线程同时探到同一个空名」。
+    /// 这里把时间戳**固定**（否则每次调用天然不同名，等于没测），让 N 个线程同时抢：
+    ///
+    /// - 现行实现用 `create_new` 原子占名 ⇒ 必然拿到 N 个不同名字；
+    /// - 退回「`exists()` 探测 + 之后写」⇒ 所有线程都探到「空着」⇒ 拿到**同一个**名字，
+    ///   后写者覆盖先写者（最初那个恢复点永久消失）。
+    #[test]
+    fn concurrent_claims_on_the_same_stamp_never_collide() {
+        let dir = tempfile::Builder::new()
+            .prefix("buddy-switch-snapshot-claim-")
+            .tempdir()
+            .expect("建临时目录");
+        let stamp = "20260101T000000000Z";
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = dir.path().to_path_buf();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    claim_snapshot_path(&dir, stamp).expect("占名应成功")
+                })
+            })
+            .collect();
+
+        let mut paths: Vec<String> = handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .expect("线程不应 panic")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), 8, "并发占名必须得到 8 个互不相同的路径");
+        for path in &paths {
+            assert!(
+                std::path::Path::new(path).is_file(),
+                "占名必须真的落一个文件（否则下一个调用者会重复占它）：{path}"
+            );
+        }
     }
 
     /// `TokenPolicy::Allow`：**无凭据**账号（`includesCredentials=false`）也能导入。

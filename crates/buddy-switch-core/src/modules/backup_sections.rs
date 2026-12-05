@@ -19,6 +19,7 @@
 use serde_json::{json, Value};
 
 use crate::modules::account;
+use crate::modules::accounts_txn;
 use crate::modules::config;
 use crate::modules::export_import::{
     merge_import_record, ConflictPolicy, MergeOutcome, TokenPolicy,
@@ -87,8 +88,9 @@ pub struct BackupSectionSpec {
     ///
     /// 所以账号分区把这三步收进**同一个账号事务**（`with_accounts_txn`），配置 / 网关
     /// 是各自独立的小文件、没有「读整库改一条」语义 ⇒ `None`（走上面三步）。
-    pub merge_commit:
-        Option<fn(scope: Scope, incoming: &Value, policy: ConflictPolicy) -> Result<SectionCounts, String>>,
+    pub merge_commit: Option<
+        fn(scope: Scope, incoming: &Value, policy: ConflictPolicy) -> Result<SectionCounts, String>,
+    >,
     /// ★ 事务化的「整份替换」（**恢复语义**）：把来件直接写成该分区的现状。
     ///
     /// 恢复不是合并：`Overwrite` 合并只会覆盖**同名键**，备份里没有的本地记录会留下 ——
@@ -123,7 +125,10 @@ pub fn backup_sections() -> &'static [BackupSectionSpec] {
             read: read_gateway,
             merge: merge_object_section,
             write: write_gateway,
-            merge_commit: None,
+            // ★ 逐子文件「锁内读 → 合并 → 写」：`*_keys.json` 与各网关的 `ApiKeyStore`
+            //   共用同一把路径闸门，整段读改写才真正互斥（否则已吊销的 Key 会被
+            //   导入的旧快照复活）。
+            merge_commit: Some(merge_gateway_committed),
             replace_commit: None,
         },
     ]
@@ -140,8 +145,10 @@ pub fn section_by_id(id: &str) -> Option<&'static BackupSectionSpec> {
 
 /// 读账号记录（持久化形态，snake_case）。
 ///
-/// - WorkBuddy：`accounts[.global].json` 的记录数组（`access_token` / `refresh_token`…）；
-/// - Trae：`checkin_accounts.json` 的记录数组（`UserID` / `jwt` / `refresh_token`…）。
+/// - WorkBuddy / Qoder：`accounts[.global].json` 的记录数组（`access_token` /
+///   `refresh_token`…）；
+/// - Trae：**容器** `{ "accounts": […], "deviceBindings": { uid: deviceId } }` ——
+///   见 [`trae_payload`]。
 ///
 /// 记录字段**必须**是持久化形态（不是线上 camelCase），否则导入端按 uid 去重会取不到键。
 fn read_accounts(scope: Scope) -> Result<Value, String> {
@@ -153,8 +160,8 @@ fn read_accounts(scope: Scope) -> Result<Value, String> {
         }
         Product::Trae => {
             let region = require_trae_region(scope)?;
-            let accounts = trae::account::load_accounts_for_region(region).accounts;
-            Ok(serde_json::to_value(accounts).unwrap_or_else(|_| Value::Array(vec![])))
+            let file = trae::account::load_accounts_for_region(region);
+            Ok(trae_payload(&file))
         }
         Product::Qoder => {
             let region = require_qoder_region(scope)?;
@@ -162,6 +169,80 @@ fn read_accounts(scope: Scope) -> Result<Value, String> {
             Ok(serde_json::to_value(accounts).unwrap_or_else(|_| Value::Array(vec![])))
         }
     }
+}
+
+/// ★ Trae 账号分区的持久化形态：**容器**，不是裸数组。
+///
+/// ## 为什么把 `device_bindings` 放进分区载荷（2026-12-05 安全审计 P1）
+///
+/// 绑定与账号同库同事务（`trae::account::AccountsFile` 的不变式 I-1），它是**续期**的
+/// 前提：签名必须用「这个账号当初登录/导入时那台设备」的私钥，用错会被服务端拒绝
+/// （20403/20405）。
+///
+/// 只带账号、不带绑定的快照**恢复不回去**：
+///
+/// ```text
+/// 快照 A：a1 → dev-1
+/// 导入 B：a1 的记录被覆盖（或账号级导入换了绑定）⇒ 现状 a1 → dev-2
+/// 恢复 A：账号记录回来了，绑定仍是 dev-2 ⇒ 续期用错设备，账号「在但用不了」
+/// ```
+///
+/// 因此快照必须**同时**保存 `accounts` 与 `device_bindings`。形状选容器（而不是把
+/// 绑定塞进每条记录）沿用 G-b 的理由：绑定是**本机**状态，不该跟着账号记录走 ——
+/// 塞进记录会被「给另一台机器导入」的文件带出去（`export_backup` 会在导出时剥掉，
+/// 见 `backup::strip_local_state`）。
+///
+/// 兼容旧形态：纯数组仍然能读（旧备份 / 账号级导出），此时绑定视为「未携带」，
+/// 写回时保持本地不变（绝不用「没带」抹掉本机绑定）。
+fn trae_payload(file: &trae::account::AccountsFile) -> Value {
+    json!({
+        "accounts": file.accounts,
+        // 空表给 `null`（读侧视同「未携带」，见 `trae_parts`）：键始终在，形状稳定；
+        // 值不带任何设备标识，等于没有绑定。导出路径还会整体剥掉这个键。
+        "deviceBindings": if file.device_bindings.is_empty() {
+            Value::Null
+        } else {
+            serde_json::to_value(&file.device_bindings).unwrap_or(Value::Null)
+        },
+    })
+}
+
+/// 分区载荷里的**账号记录数组**（容器形态取 `accounts`，裸数组原样返回）。
+///
+/// 供「只关心账号、不关心本机绑定」的调用方使用：
+///
+/// - 云同步（[`crate::modules::cloud_sync`]）：只搬账号 —— 绑定是本机设备身份，
+///   上传到云端等于把 deviceId 交给另一台机器；
+/// - 导入预览的「需重新登录」统计（`backup::count_needs_relogin`）。
+///
+/// ⚠️ **不要**用它写回：写路径必须保留容器（否则 `device_bindings` 被清空）。
+pub fn accounts_of(value: &Value) -> &[Value] {
+    if let Some(items) = value.as_array() {
+        return items;
+    }
+    value
+        .get("accounts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// 拆开 Trae 账号分区载荷：`(账号数组, 绑定表)`。
+///
+/// - 纯数组 ⇒ `(数组, None)`（旧形态：**未携带**绑定，调用方不得据此清空本地绑定）；
+/// - 容器 ⇒ `(accounts, deviceBindings)`（绑定为 `Null` / 缺失同样是 `None`）；
+/// - 其它形状 ⇒ `None`（调用方报错，绝不拿空表覆盖）。
+fn trae_parts(value: &Value) -> Option<(Vec<Value>, Option<Value>)> {
+    if let Some(items) = value.as_array() {
+        return Some((items.clone(), None));
+    }
+    let object = value.as_object()?;
+    let items = object.get("accounts")?.as_array()?.clone();
+    let bindings = object
+        .get("deviceBindings")
+        .filter(|value| value.is_object())
+        .cloned();
+    Some((items, bindings))
 }
 
 /// 读配置。
@@ -228,6 +309,47 @@ fn read_json_file(path: &std::path::Path) -> Value {
     }
 }
 
+/// 网关分区各子项 → 落盘文件（`None` = 该产品线没有这一项）。
+///
+/// ## 为什么需要这张小表（2026-12-05 安全审计 P1 收尾）
+///
+/// 网关的每个子文件都是**独立的读改写单元**（`gateway_keys.json` 等），并且同时被
+/// 各网关的 `ApiKeyStore` 以「整库读改写」写。备份导入若沿用「整段 read → 合并 →
+/// 整段 write」，两步之间没有互斥：
+///
+/// ```text
+/// 导入读到 k1 revoked_at=None
+/// 用户点「吊销」→ 存储写盘 revoked_at=Now
+/// 导入写回它那份旧快照 ⇒ 已吊销的 Key 复活（两边都返回成功）
+/// ```
+///
+/// 所以合并必须**逐文件**「锁内读 → 合并 → 锁内写」，见 [`merge_gateway_committed`]。
+fn gateway_files(scope: Scope) -> Result<Vec<(&'static str, Option<std::path::PathBuf>)>, String> {
+    Ok(match scope.product() {
+        Product::Workbuddy => {
+            let region = require_wb_region(scope)?;
+            vec![
+                ("config", Some(config::gateway_config_file())),
+                ("keys", Some(config::gateway_keys_file())),
+                ("models", Some(catalog_cache_file(region))),
+            ]
+        }
+        // Trae 网关模型清单随客户端刷新，不入备份。
+        Product::Trae => vec![
+            ("config", Some(trae::paths::api_gateway_file())),
+            ("keys", Some(trae::paths::api_gateway_keys_file())),
+            ("models", None),
+        ],
+        // Qoder 的模型清单三层优先级里，只有**本机客户端目录缓存**在客户端侧
+        // （只读、不入备份），另两层由网关现取 ⇒ 与 Trae 同款。
+        Product::Qoder => vec![
+            ("config", Some(qoder::paths::gateway_config_file())),
+            ("keys", Some(qoder::paths::gateway_keys_file())),
+            ("models", None),
+        ],
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 合并：账号 / 通用对象分区
 // ---------------------------------------------------------------------------
@@ -242,10 +364,10 @@ fn merge_accounts(
     incoming: &Value,
     policy: ConflictPolicy,
 ) -> SectionCounts {
-    let incoming_items = incoming.as_array().cloned().unwrap_or_default();
     match scope.product() {
-        Product::Trae => merge_trae_accounts(local, &incoming_items, policy),
+        Product::Trae => merge_trae_accounts(local, incoming, policy),
         Product::Workbuddy | Product::Qoder => {
+            let incoming_items = incoming.as_array().cloned().unwrap_or_default();
             merge_generic_accounts(local, &incoming_items, policy)
         }
     }
@@ -268,17 +390,31 @@ fn merge_accounts_committed(
     })
 }
 
-/// 写路径的账号读：WorkBuddy 走**严格读**（库损坏 ⇒ 报错，不拿空库覆盖）。
+/// 写路径的账号读：**一律严格读**（库损坏 ⇒ 报错，不拿空库覆盖）。
 ///
-/// Trae / Qoder 的读函数本身就是各自写事务的入口（`*_checked_for` + `ensure_unchanged`），
-/// 这里沿用 `read_accounts`（导出用的那份）即可 —— 由它们自己的事务负责一致性。
+/// 三条产品线都走各自的 `*_checked_for`：
+///
+/// - 它们是「写路径专用」的读：解析失败返回 `Err`，而不是回落空库；
+/// - 它们顺带把原文登记进账号事务（`accounts_txn::record_read`）—— 这是写前乐观校验
+///   （`ensure_unchanged`）的**唯一基准**。用容错读意味着「没有基准」⇒ 跨进程冲突检测
+///   直接失效，别的进程刚落盘的令牌会被本次整库写回静默覆盖（2026-12-05 安全审计 P1）。
 fn read_accounts_for_write(scope: Scope) -> Result<Value, String> {
     match scope.product() {
         Product::Workbuddy => {
             let region = require_wb_region(scope)?;
             Ok(Value::Array(account::load_accounts_checked_for(region)?))
         }
-        _ => read_accounts(scope),
+        Product::Trae => {
+            let region = require_trae_region(scope)?;
+            Ok(trae_payload(
+                &trae::account::load_accounts_checked_for_region(region)?,
+            ))
+        }
+        Product::Qoder => {
+            let region = require_qoder_region(scope)?;
+            let accounts = qoder::account::load_accounts_checked_for(region)?.accounts;
+            Ok(serde_json::to_value(accounts).unwrap_or_else(|_| Value::Array(vec![])))
+        }
     }
 }
 
@@ -287,12 +423,25 @@ fn read_accounts_for_write(scope: Scope) -> Result<Value, String> {
 /// 为什么不能复用 `Overwrite` 合并：合并只覆盖**同名键**，备份里没有的本地记录会留下，
 /// 于是「导入 B → 恢复导入前快照」得到的仍是 A+B —— 撤销没有真正发生（P1）。
 ///
-/// 失败即关闭：来件不是数组 ⇒ 报错（**绝不**用空表把账号库抹掉）。
+/// 失败即关闭：来件既不是数组、也不是 Trae 的容器形态 ⇒ 报错（**绝不**用空表把账号库抹掉）。
 fn replace_accounts_committed(scope: Scope, incoming: &Value) -> Result<SectionCounts, String> {
-    let Some(items) = incoming.as_array() else {
-        return Err("账号分区应为数组，已拒绝整份替换".to_string());
+    // Trae 的来件是容器（`accounts` + `deviceBindings`），WB / Qoder 是裸数组 ——
+    // 两条形状都要认，否则「恢复」会在 Trae 上直接报「应为数组」而整条不可用。
+    let items = match scope.product() {
+        Product::Trae => match trae_parts(incoming) {
+            Some((items, _)) => items,
+            None => return Err("Trae 账号分区应为容器（accounts 数组），已拒绝整份替换".into()),
+        },
+        Product::Workbuddy | Product::Qoder => match incoming.as_array() {
+            Some(items) => items.clone(),
+            None => return Err("账号分区应为数组，已拒绝整份替换".to_string()),
+        },
     };
     in_accounts_txn(scope, || {
+        // ★ 先做一次**严格读**：它同时是写前乐观校验的基准（`ensure_unchanged` 靠它
+        //   发现「读到之后别的进程改过」）。恢复是「整份替换」，最不能接受的就是
+        //   把另一个进程刚落盘的账号 / 令牌无声抹掉。
+        read_accounts_for_write(scope)?;
         write_accounts(scope, incoming)?;
         Ok(SectionCounts {
             // 恢复是「整份替换」：写入的每一条都算覆盖，不存在「新增 / 跳过」。
@@ -324,21 +473,45 @@ fn in_accounts_txn<T>(scope: Scope, f: impl FnMut() -> Result<T, String>) -> Res
 /// 且多出来的那份没有登录态快照（切换必然失败）。
 fn merge_trae_accounts(
     local: &mut Value,
-    incoming: &[Value],
+    incoming: &Value,
     policy: ConflictPolicy,
 ) -> SectionCounts {
-    let items = local.as_array().cloned();
-    let Some(items) = items else {
-        return merge_generic_accounts(local, incoming, policy);
+    let Some((local_items, mut bindings)) = trae_parts(local) else {
+        // 本地库形状异常：退回通用合并（宁可多一行，也不能把本地账号换成空表）。
+        let incoming_items = incoming.as_array().cloned().unwrap_or_default();
+        return merge_generic_accounts(local, &incoming_items, policy);
     };
     let Ok(mut accounts) =
-        serde_json::from_value::<Vec<trae::account::RawAccount>>(Value::Array(items))
+        serde_json::from_value::<Vec<trae::account::RawAccount>>(Value::Array(local_items))
     else {
         // 本地库形状异常：退回通用合并（宁可多一行，也不能把本地账号换成空表）。
-        return merge_generic_accounts(local, incoming, policy);
+        let incoming_items = incoming.as_array().cloned().unwrap_or_default();
+        return merge_generic_accounts(local, &incoming_items, policy);
+    };
+    // 来件可能是容器（本机快照）或裸数组（旧备份 / 账号级导出）。
+    let incoming_items = match trae_parts(incoming) {
+        Some((items, incoming_bindings)) => {
+            /* ★ 来件**携带**绑定（本机快照）且策略是覆盖 ⇒ 绑定也跟着覆盖。
+            绑定与账号是同一份状态的两半：账号换了、绑定还留着旧的，续期就会用错设备
+            （20403）。`KeepLocal` 则一条都不动 —— 用户明确说了「本地优先」。 */
+            if matches!(policy, ConflictPolicy::Overwrite | ConflictPolicy::KeepBoth) {
+                if let Some(incoming_bindings) = incoming_bindings {
+                    bindings = Some(match (bindings, incoming_bindings) {
+                        (Some(Value::Object(mut local)), Value::Object(incoming)) => {
+                            local.extend(incoming);
+                            Value::Object(local)
+                        }
+                        (_, incoming) => incoming,
+                    });
+                }
+            }
+            items
+        }
+        // 形状不认识 ⇒ 不猜：按「没有可导入的账号」处理（计数为 0，本地原样保留）。
+        None => Vec::new(),
     };
     let mut counts = SectionCounts::default();
-    for item in incoming {
+    for item in &incoming_items {
         match trae::export_import::merge_import_record(
             &mut accounts,
             item,
@@ -357,7 +530,10 @@ fn merge_trae_accounts(
     if matches!(policy, ConflictPolicy::Overwrite) {
         trae::account::drop_duplicate_accounts(&mut accounts);
     }
-    *local = serde_json::to_value(&accounts).unwrap_or_else(|_| Value::Array(vec![]));
+    *local = json!({
+        "accounts": accounts,
+        "deviceBindings": bindings.unwrap_or(Value::Null),
+    });
     counts
 }
 
@@ -428,28 +604,43 @@ fn merge_object_section(
 ///
 /// - WorkBuddy：`accounts[.global].json` 整体回存；
 /// - Trae：**必须整体回存 `AccountsFile`**（不得字面重建容器，否则 `device_bindings`
-///   被清空 —— 见 `trae::account::AccountsFile` 的不变式 I-1）。故先读回容器、只替换
-///   `accounts` 字段。
+///   被清空 —— 见 `trae::account::AccountsFile` 的不变式 I-1）。故先**严格读**回容器、
+///   只替换 `accounts`（来件携带绑定时一并替换 —— 恢复语义，见 [`trae_payload`]）。
+/// - Qoder：同 Trae 的「先读容器、只换 `accounts`」，但容器上没有绑定。
 fn write_accounts(scope: Scope, merged: &Value) -> Result<(), String> {
-    let items = merged.as_array().cloned().unwrap_or_default();
     match scope.product() {
         Product::Workbuddy => {
             let region = require_wb_region(scope)?;
+            let items = merged.as_array().cloned().unwrap_or_default();
             account::save_accounts_for(region, &items)
-                .map_err(|error| format!("保存账号库失败：{error}"))
+                .map_err(|error| accounts_txn::io_error_message(error, "保存账号库失败"))
         }
         Product::Trae => {
             let region = require_trae_region(scope)?;
-            let mut file = trae::account::load_accounts_for_region(region);
+            let Some((items, bindings)) = trae_parts(merged) else {
+                return Err("Trae 账号分区应为容器（accounts 数组），已拒绝写入".to_string());
+            };
+            // ★ 严格读**但不登记读基准**：库里损坏 ⇒ 报错（否则紧随的 save 会把
+            //   用户剩下的账号与全部设备绑定一起抹掉）；同时不覆盖事务里第一次读到的
+            //   原文 —— 否则写前乐观校验（`ensure_unchanged`）再也发现不了「读到之后
+            //   别的进程改过」，跨进程冲突重试直接失效（2026-12-05 安全审计 P1）。
+            let mut file = trae::account::load_accounts_container_for_region(region)?;
             file.accounts = serde_json::from_value(Value::Array(items))
                 .map_err(|error| format!("导入的账号记录形状不合法：{error}"))?;
+            // 来件**未携带**绑定（旧备份 / 导出给他人）⇒ 保持本机绑定不变。
+            if let Some(bindings) = bindings {
+                file.device_bindings = serde_json::from_value(bindings)
+                    .map_err(|error| format!("设备绑定形状不合法：{error}"))?;
+            }
             trae::account::save_accounts_for_region(region, &file)
         }
         Product::Qoder => {
             let region = require_qoder_region(scope)?;
+            let items = merged.as_array().cloned().unwrap_or_default();
             // ⚠️ 与 Trae 同款：**先读回容器、只替换 `accounts` 字段**，不字面重建
-            // （将来容器上加字段时不会被清空）。
-            let mut file = qoder::account::load_accounts_checked_for(region)?;
+            // （将来容器上加字段时不会被清空）。且用**不登记读基准**的那一版 ——
+            // 否则事务里第一次读到的原文被刷新，跨进程冲突检测失效。
+            let mut file = qoder::account::load_accounts_container_for(region)?;
             file.accounts = serde_json::from_value(Value::Array(items))
                 .map_err(|error| format!("导入的账号记录形状不合法：{error}"))?;
             qoder::account::save_accounts_for(region, &file)
@@ -523,7 +714,73 @@ fn write_gateway(scope: Scope, merged: &Value) -> Result<(), String> {
     }
 }
 
+/// ★ 网关分区的**事务化合并**：逐子文件「锁内读 → 合并 → 写」。
+///
+/// 为什么不能沿用三步（read / merge / write）：那三步之间没有互斥，而 `*_keys.json`
+/// 同时被各网关的 `ApiKeyStore` 以「整库读改写」写 —— 备份读到「吊销前」的快照，
+/// 落盘时把刚写的 `revoked_at` 抹掉，**已吊销的 Key 复活**（2026-12-05 安全审计 P1）。
+/// 逐文件持闸门做完整段读改写，窗口才真正关掉。
+///
+/// 合并粒度**与分区级完全一致**（每个子文件整体算一项，策略决定覆盖 / 保留），
+/// 否则预览计数与实际导入会对不上。
+fn merge_gateway_committed(
+    scope: Scope,
+    incoming: &Value,
+    policy: ConflictPolicy,
+) -> Result<SectionCounts, String> {
+    let Some(incoming_map) = incoming.as_object() else {
+        // 形状不对 ⇒ 一项都不写（与 `merge_object_section` 的宽容口径一致）。
+        return Ok(SectionCounts::default());
+    };
+    let mut total = SectionCounts::default();
+    for (key, path) in gateway_files(scope)? {
+        let Some(path) = path else { continue };
+        let Some(value) = incoming_map.get(key) else {
+            continue;
+        };
+        if value.is_null() {
+            // 备份里没有这一项 ⇒ 跳过，不用空值抹掉本地。
+            continue;
+        }
+        let counts = merge_json_file(scope, &path, value, policy)?;
+        total.added += counts.added;
+        total.overwritten += counts.overwritten;
+        total.skipped += counts.skipped;
+        total.conflicts += counts.conflicts;
+    }
+    Ok(total)
+}
+
+/// 单个 JSON 文件的「锁内读 → 合并 → 写」。
+///
+/// 把「文件内容」包成一个单键对象再交给 [`merge_object_section`]：这样合并粒度
+/// （整体一项）、计数口径、`null` 跳过规则全部与分区级共用同一份实现 —— 不另写一套。
+/// 文件缺失时 `local` 为 `Null`（键仍在），与分区级 `read_gateway` 给出 `null` 的口径
+/// **逐字一致** ⇒ 预览计数与实际导入不会因为「文件在不在」而分叉。
+fn merge_json_file(
+    scope: Scope,
+    path: &std::path::Path,
+    incoming: &Value,
+    policy: ConflictPolicy,
+) -> Result<SectionCounts, String> {
+    crate::modules::file_gate::with_lock(path, || {
+        // ★ 锁内**重读**：锁外读到的那份可能已经被管理面改过（这正是本函数存在的理由）。
+        let local = read_json_file(path);
+        let mut holder = json!({ "v": local });
+        let incoming_holder = json!({ "v": incoming });
+        let counts = merge_object_section(scope, &mut holder, &incoming_holder, policy);
+        if counts.added + counts.overwritten > 0 {
+            write_json_locked(path, &holder["v"])?;
+        }
+        Ok(counts)
+    })
+}
+
 /// 把一个 JSON 子项原子写入指定文件；`None` / `null` ⇒ 跳过（不用空值抹掉本地）。
+///
+/// ★ 持 [`file_gate`] 的同路径闸门：这些文件（`gateway_keys.json` / `*_api_gateway_keys.json`）
+/// 同时被各网关的 `ApiKeyStore` 以「整份读改写」写。两边各锁各的等于没锁 ——
+/// 备份导入会把「吊销前」的快照写回去，已吊销的 Key 复活（2026-12-05 安全审计 P1）。
 fn write_json_section(value: Option<&Value>, path: &std::path::Path) -> Result<(), String> {
     let Some(value) = value else {
         return Ok(());
@@ -531,16 +788,55 @@ fn write_json_section(value: Option<&Value>, path: &std::path::Path) -> Result<(
     if value.is_null() {
         return Ok(());
     }
+    crate::modules::file_gate::with_lock(path, || write_json_locked(path, value))
+}
+
+/// [`write_json_section`] 的**不取锁**版本（调用方必须已持同路径闸门）。
+fn write_json_locked(path: &std::path::Path, value: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("创建目录失败：{error}"))?;
     }
-    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
     config::atomic_write(path, &text).map_err(|error| format!("写入失败：{error}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    /// 隔离的 home（`BUDDY_SWITCH_HOME`）+ 目录守卫。`TempDir` 由调用方持有到用例结束。
+    fn isolated_home(name: &str) -> (tempfile::TempDir, crate::modules::config::HomeOverrideGuard) {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("buddy-switch-sections-{name}-"))
+            .tempdir()
+            .expect("建临时目录");
+        let guard = crate::modules::config::HomeOverrideGuard::set(dir.path());
+        (dir, guard)
+    }
+
+    /// 往某 Trae 区域的账号库写一份「账号 + 绑定」。
+    fn write_trae_library(
+        region: trae::region::TraeRegion,
+        accounts: Vec<Value>,
+        bindings: &[(&str, &str)],
+    ) {
+        let mut file = trae::account::AccountsFile::default();
+        file.accounts = serde_json::from_value(Value::Array(accounts)).expect("账号形状");
+        for (uid, device) in bindings {
+            file.device_bindings
+                .insert((*uid).to_string(), (*device).to_string());
+        }
+        trae::account::save_accounts_for_region(region, &file).expect("写账号库");
+    }
+
+    fn read_trae_library(region: trae::region::TraeRegion) -> trae::account::AccountsFile {
+        trae::account::load_accounts_for_region(region)
+    }
+
+    fn trae_account(uid: &str, jwt: &str) -> Value {
+        json!({ "UserID": uid, "name": uid, "jwt": jwt })
+    }
 
     #[test]
     fn section_table_covers_the_three_declared_sections_in_order() {
@@ -597,6 +893,9 @@ mod tests {
     /// ★ Trae 记录的身份键是 `UserID`（不是 `uid`）：全局备份「覆盖」必须命中同源账号，
     /// 并顺手清掉历史遗留的同 uid 多份。
     ///
+    /// ⚠️ 合并结果是**容器**（`{ accounts, deviceBindings }`）—— 账号数组在
+    /// `["accounts"]` 下，不再是顶层数组（见 [`trae_payload`]）。
+    ///
     /// 可证伪：让 Trae 走通用合并 ⇒ 两条 QYJ 都留 ⇒ 本用例红（真实报障现场）。
     #[test]
     fn merge_trae_accounts_overwrite_matches_user_id_and_drops_duplicates() {
@@ -612,7 +911,7 @@ mod tests {
             ConflictPolicy::Overwrite,
         );
         assert_eq!(counts.overwritten, 1, "同 UserID 必须按覆盖处理");
-        let accounts = local.as_array().unwrap();
+        let accounts = local["accounts"].as_array().expect("合并结果是容器");
         assert_eq!(accounts.len(), 1, "覆盖后不得残留同 uid 的第二份");
         assert_eq!(accounts[0]["name"], "导入");
         assert_eq!(accounts[0]["jwt"], "jwt-imported");
@@ -648,5 +947,296 @@ mod tests {
         assert_eq!(counts.skipped, 1);
         assert_eq!(counts.added, 1);
         assert_eq!(local["checkin"]["enabled"], json!(true), "保留本地");
+    }
+
+    /// ★★ 恢复必须把**设备绑定**一起还原（2026-12-05 安全审计 P1）。
+    ///
+    /// 现场形态：快照时刻 `a1 → dev-1`；导入之后 `a1 → dev-2` 且多出一个 `b1`。
+    /// 只还原账号的话，`a1` 回来了但绑定还是 `dev-2` —— 续期用错设备私钥，
+    /// 服务端回 20403/20405，账号「在但用不了」。
+    ///
+    /// 可证伪：
+    /// - `read_accounts` 退回裸数组（快照不携带绑定）⇒ 绑定停在 `dev-2` ⇒ 红；
+    /// - `write_accounts` 忽略来件的 `deviceBindings` ⇒ 同上 ⇒ 红。
+    #[test]
+    fn trae_restore_replaces_accounts_and_device_bindings() {
+        let (_dir, _guard) = isolated_home("trae-restore");
+        let region = trae::region::TraeRegion::Cn;
+
+        write_trae_library(
+            region,
+            vec![trae_account("a1", "jwt-1")],
+            &[("a1", "dev-1")],
+        );
+        // 快照：导入前的整份状态（账号 + 绑定）。
+        let snapshot = read_accounts(Scope::TraeCn).expect("读快照");
+
+        // 导入：a1 被覆盖、b1 新增，绑定也随之变化。
+        write_trae_library(
+            region,
+            vec![trae_account("a1", "jwt-2"), trae_account("b1", "jwt-b")],
+            &[("a1", "dev-2"), ("b1", "dev-3")],
+        );
+
+        replace_accounts_committed(Scope::TraeCn, &snapshot).expect("恢复应成功");
+
+        let after = read_trae_library(region);
+        let uids: Vec<String> = after
+            .accounts
+            .iter()
+            .map(trae::account::resolve_user_id)
+            .collect();
+        assert_eq!(uids, vec!["a1".to_string()], "导入新增的 b1 必须被撤销");
+        assert_eq!(
+            after.device_bindings.get("a1").map(String::as_str),
+            Some("dev-1"),
+            "绑定必须回到快照时刻的那台设备（否则续期用错私钥）"
+        );
+        assert!(
+            !after.device_bindings.contains_key("b1"),
+            "被撤销账号的绑定不得残留"
+        );
+    }
+
+    /// ★★ 写回**不得刷新**读基准，否则跨进程冲突检测失效（2026-12-05 安全审计收尾）。
+    ///
+    /// 现场：事务内 `read_accounts_for_write` 登记了原文 → 别的进程在「读」与「写」之间
+    /// 落盘 → 若写回时又用 `load_accounts_checked_for_region`（会**再登记一次**），
+    /// 基准就被刷新成「此刻」⇒ `ensure_unchanged` 永远相等 ⇒ 冲突发现不了，
+    /// 对方的写入被本次整库写回静默覆盖（症状：导入成功但账号掉线）。
+    ///
+    /// 可证伪：把 `write_accounts` 的 Trae 分支改回 `load_accounts_checked_for_region`
+    /// ⇒ 冲突不再触发 ⇒ 本用例拿到 `Ok` 而不是「反复修改」错误。
+    #[test]
+    fn trae_write_detects_a_concurrent_writer() {
+        let (_dir, _guard) = isolated_home("trae-conflict");
+        let region = trae::region::TraeRegion::Cn;
+        write_trae_library(
+            region,
+            vec![trae_account("a1", "jwt-1")],
+            &[("a1", "dev-1")],
+        );
+        let path = trae::paths::accounts_file_for_region(region);
+
+        // 每一轮都写入**不同**的内容：否则事务重跑时「外部写入」与上一轮逐字相同，
+        // 基准恰好等于现状 ⇒ 第二轮不再冲突，测试会被重试机制掩盖。
+        let round = std::sync::atomic::AtomicUsize::new(0);
+        let error = in_accounts_txn(Scope::TraeCn, || {
+            let local = read_accounts_for_write(Scope::TraeCn)?;
+            // 另一个进程在读到之后、写回之前落盘（直接写文件，绕开本进程的闸门）。
+            let nth = round.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let other = trae::account::AccountsFile {
+                accounts: serde_json::from_value(Value::Array(vec![trae_account(
+                    &format!("a-other-{nth}"),
+                    "jwt-other",
+                )]))
+                .expect("账号形状"),
+                device_bindings: HashMap::new(),
+            };
+            std::fs::write(&path, serde_json::to_string(&other).expect("序列化")).expect("写盘");
+            write_accounts(Scope::TraeCn, &local)?;
+            Ok(())
+        })
+        .expect_err("写前乐观校验必须发现冲突");
+
+        assert!(
+            error.contains("反复修改"),
+            "冲突必须让事务重跑（最终报「反复修改」），实际：{error}"
+        );
+    }
+
+    /// ★ 导入（合并语义）**不得**动本机绑定：来件没带绑定 ⇒ 一条都不变。
+    ///
+    /// 可证伪：让 `write_accounts` 在来件缺 `deviceBindings` 时写空表 ⇒ 红
+    /// （那正是「一次导入把全部设备绑定清空」的现场）。
+    #[test]
+    fn trae_merge_without_bindings_keeps_local_bindings() {
+        let (_dir, _guard) = isolated_home("trae-merge-keep");
+        let region = trae::region::TraeRegion::Cn;
+        write_trae_library(
+            region,
+            vec![trae_account("a1", "jwt-1")],
+            &[("a1", "dev-1")],
+        );
+
+        // 旧形态备份：裸数组（不含绑定）。
+        let incoming = json!([trae_account("b1", "jwt-b")]);
+        let counts = merge_accounts_committed(Scope::TraeCn, &incoming, ConflictPolicy::KeepLocal)
+            .expect("导入应成功");
+        assert_eq!(counts.added, 1);
+
+        let after = read_trae_library(region);
+        assert_eq!(after.accounts.len(), 2);
+        assert_eq!(
+            after.device_bindings.get("a1").map(String::as_str),
+            Some("dev-1"),
+            "来件没带绑定 ⇒ 本机绑定必须原样保留"
+        );
+    }
+
+    /// ★★ 库损坏 ⇒ 导入**报错**，且**一个字节都不写**（2026-12-05 安全审计 P1）。
+    ///
+    /// 现场形态：容错读把损坏当成空库，随后的整库 save 把用户剩下的账号全抹掉 ——
+    /// 「导入一个文件」变成了「清空账号库」。
+    ///
+    /// 可证伪：把 `read_accounts_for_write` 的 Trae 分支改回 `read_accounts`（容错读）
+    /// ⇒ 返回 `Ok` 且文件被覆盖 ⇒ 两条断言都红。
+    #[test]
+    fn trae_import_refuses_to_overwrite_a_corrupt_library() {
+        let (_dir, _guard) = isolated_home("trae-corrupt");
+        let path = trae::paths::accounts_file_for_region(trae::region::TraeRegion::Cn);
+        std::fs::create_dir_all(path.parent().expect("父目录")).expect("建目录");
+        let broken = "{ this is not json";
+        std::fs::write(&path, broken).expect("写坏库");
+
+        let incoming = json!([trae_account("a1", "jwt-1")]);
+        let error = merge_accounts_committed(Scope::TraeCn, &incoming, ConflictPolicy::KeepLocal)
+            .expect_err("损坏的库必须拒绝写入");
+        assert!(
+            error.contains("失败") || error.contains("损坏") || error.contains("解析"),
+            "错误应指明库不可读：{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("读回"),
+            broken,
+            "拒绝写入时不得改动原文件（哪怕是空库）"
+        );
+    }
+
+    /// ★ Trae 账号分区在 envelope 里是**容器**：导出给他人时必须剥掉 `deviceBindings`
+    /// （本机设备身份不出门），但本地快照仍然保真。
+    #[test]
+    fn trae_export_strips_device_bindings_but_snapshot_keeps_them() {
+        let (_dir, _guard) = isolated_home("trae-export");
+        write_trae_library(
+            trae::region::TraeRegion::Cn,
+            vec![trae_account("a1", "jwt-1")],
+            &[("a1", "dev-1")],
+        );
+
+        let exported = crate::modules::backup::export_backup(
+            &crate::modules::backup::BackupSelection::default(),
+        )
+        .expect("导出");
+        let accounts = &exported["scopes"]["trae-cn"]["accounts"];
+        assert!(
+            accounts.get("deviceBindings").is_none(),
+            "导出文件不得携带本机设备绑定：{accounts}"
+        );
+        assert!(
+            accounts["accounts"].is_array(),
+            "账号数组仍在（容器形态不变）：{accounts}"
+        );
+
+        // 本地快照（`build_envelope` 全量、不剥）必须保真。
+        let snapshot = read_accounts(Scope::TraeCn).expect("读快照");
+        assert_eq!(
+            snapshot["deviceBindings"]["a1"],
+            json!("dev-1"),
+            "本地快照必须带上绑定，否则恢复不回去"
+        );
+    }
+
+    /// ★★ 网关分区的合并必须与**管理面共用同一把闸门**（2026-12-05 安全审计 P1）。
+    ///
+    /// 现场：备份导入直接写 `gateway_keys.json`（core 侧），管理面走 `ApiKeyStore`
+    /// 的读改写。两边各持一个 `Mutex` 时它们并行 —— 导入读到「吊销前」的整库快照，
+    /// 落盘把刚写的 `revoked_at` 抹掉，已吊销的 Key 复活。
+    ///
+    /// 判据：闸门被占时合并**必须等待**（共用锁的充要机械保证）。
+    /// 可证伪：把 `merge_json_file` 的 `with_lock` 去掉 ⇒ 第一条断言红。
+    #[test]
+    fn gateway_merge_waits_for_the_shared_file_gate() {
+        let (_dir, _guard) = isolated_home("gateway-gate");
+        let keys_path = config::gateway_keys_file();
+        std::fs::create_dir_all(keys_path.parent().expect("父目录")).expect("建目录");
+        std::fs::write(&keys_path, "[]").expect("写初始账本");
+
+        let incoming = json!({ "keys": [{ "id": "k1", "hash": "h" }] });
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        crate::modules::file_gate::with_lock(&keys_path, || {
+            let incoming = incoming.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let outcome =
+                    merge_gateway_committed(Scope::WbCn, &incoming, ConflictPolicy::Overwrite);
+                let _ = tx.send(outcome.is_ok());
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(150))
+                    .is_err(),
+                "闸门被占时网关合并必须等待 —— 说明它没和管理面共用一把锁"
+            );
+        });
+
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "闸门释放后合并必须成功"
+        );
+        // 合并结果真的落盘了（否则「等待」可能只是因为整段没做事）。
+        let written = read_json_file(&keys_path);
+        assert_eq!(written[0]["id"], json!("k1"));
+    }
+
+    /// ★ 网关分区的**预览计数必须等于导入计数**（预览是安全阀，数不准就是假承诺）。
+    ///
+    /// 可证伪：把 `merge_json_file` 的「单键包装」改成「按文件顶层键逐键合并」⇒
+    /// 导入侧会多算（`gateway_keys.json` 里每个 key 各计一次）⇒ 两条断言分叉。
+    #[test]
+    fn gateway_preview_and_import_agree_on_counts() {
+        let (_dir, _guard) = isolated_home("gateway-counts");
+        let keys_path = config::gateway_keys_file();
+        std::fs::create_dir_all(keys_path.parent().expect("父目录")).expect("建目录");
+        std::fs::write(&keys_path, r#"[{ "id": "old", "hash": "h0" }]"#).expect("写初始账本");
+
+        let text = json!({
+            "kind": "buddy-switch-backup",
+            "formatVersion": 1,
+            "scopes": { "wb-cn": { "gateway": { "keys": [{ "id": "k1", "hash": "h1" }] } } },
+        })
+        .to_string();
+
+        let preview =
+            crate::modules::backup::preview_import_backup(&text, ConflictPolicy::Overwrite)
+                .expect("预览");
+        let row = preview["scopes"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["scope"] == json!("wb-cn")))
+            .expect("wb-cn 行");
+        let (preview_overwritten, preview_skipped) = (
+            row["overwritten"].as_u64().unwrap_or(0),
+            row["skipped"].as_u64().unwrap_or(0),
+        );
+
+        let imported = crate::modules::backup::import_backup(
+            &text,
+            ConflictPolicy::Overwrite,
+            &Default::default(),
+            &[],
+        )
+        .expect("导入");
+        let row = imported["perScope"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["scope"] == json!("wb-cn")))
+            .expect("wb-cn 行");
+        assert_eq!(
+            row["overwritten"].as_u64().unwrap_or(0),
+            preview_overwritten
+        );
+        assert_eq!(row["skipped"].as_u64().unwrap_or(0), preview_skipped);
+        assert_eq!(preview_overwritten, 1, "网关的 keys 子项算一项");
+        assert_eq!(read_json_file(&keys_path)[0]["id"], json!("k1"));
+    }
+
+    /// 绑定表在内存里的形态是 `HashMap`；这里顺手钉住「空表不写键」的兼容形状。
+    #[test]
+    fn trae_payload_omits_bindings_when_empty() {
+        let file = trae::account::AccountsFile {
+            accounts: Vec::new(),
+            device_bindings: HashMap::new(),
+        };
+        assert_eq!(trae_payload(&file)["deviceBindings"], Value::Null);
     }
 }
