@@ -80,6 +80,56 @@ WB 侧的写路径读统一用 `account::load_accounts_checked_for`（损坏 ⇒
 `io::Error`，调用方 `map_err(|e| e.to_string())` 之后 `with_txn` 仍能识别并重跑，
 不必把整条 `io::Result` 链改成 `Result<_, String>`。
 
+### 4.1 闸门是**按路径共用**的（2026-12-05 安全审计 P1 收尾）
+
+进程内互斥表已从本模块搬到 `crates/buddy-switch-core/src/modules/file_gate.rs`
+（`accounts_txn::gate_for` 只是转发）。原因：账号库不是唯一「整份读改写」的文件 ——
+
+```
+备份导入：write_json_section(trae/api_gateway_keys.json)   ← core 直接写文件
+管理面：  TraeApiKeyStore::revoke(id)                     ← gateway 的读改写
+```
+
+两边写同一个文件却各持各的锁（甚至一边没有锁）时，导入读到「吊销前」的快照，落盘把刚写的
+`revoked_at` 整份覆盖 —— **已吊销的 Key 复活**，且两边都返回成功。
+
+现状：
+
+| 写入方 | 用的闸门 |
+|:--|:--|
+| 账号库（三产品线 + 回收站） | `accounts_txn::with_txn` → `file_gate::gate_for(path)` |
+| WB / Trae / Qoder / 统一 四套 `ApiKeyStore` | `file_gate::gate_for(键库路径)` |
+| 备份导入的网关分区 | `backup_sections::merge_gateway_committed`（**逐文件**锁内读 → 合并 → 写） |
+
+⚠️ 备份导入的网关分区必须**逐子文件**做完整段读改写，不能沿用「整段 read → 合并 → 整段
+write」：那三步之间没有互斥，窗口仍在（锁只保护了写，读到的还是旧快照）。
+
+### 4.2 包装错误时**不得吞掉冲突哨兵**
+
+`with_txn` 的重试判据是 `error == CONFLICT`（整串相等）。任何中间层给错误加前缀
+（`format!("保存账号库失败：{error}")`）都会让哨兵变成普通错误 ⇒ 不重试 ⇒
+「跨进程乐观重试」在**备份导入 / 恢复**这条窗口最大的路径上完全失效。
+
+统一走 `accounts_txn::io_error_message(error, context)`：哨兵原样上抛，其余加人话前缀。
+
+### 4.3 写回路径的「容器读」**不得登记读基准**
+
+Trae / Qoder 的账号库是容器（`AccountsFile`），写回时要保留容器上的其余字段
+（Trae 的 `device_bindings`、将来的新键）。但写回**不能**再用
+`load_accounts_checked_for*`：那个函数会 `record_read`，把 `ensure_unchanged` 的比对基准
+刷新成「此刻」——
+
+```
+事务内 read#1（登记 v1）→ 别的进程写 v2 → 写回时再 checked 读（登记 v2）
+→ ensure_unchanged 比 v2 == v2 ⇒ 通过 ⇒ v1 基础上算出的结果覆盖 v2（丢更新）
+```
+
+所以另开两个入口：`trae::account::load_accounts_container_for_region` /
+`qoder::account::load_accounts_container_for`。它们**严格读**（损坏 ⇒ `Err`，不回落空容器）
+但**不碰基准**；中间若有他人写入，随后的 `save_*` 会比对到 read#1 那份原文并返回冲突，
+由事务重跑。回归用例：`backup_sections::tests::trae_write_detects_a_concurrent_writer`
+（变异验证：把写回改回 checked 读 ⇒ 用例变红）。
+
 **刻意未覆盖**（已知残留，改动前先读这一段）：
 
 | 对象 | 现状 | 理由 |

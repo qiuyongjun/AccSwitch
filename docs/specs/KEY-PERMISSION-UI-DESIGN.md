@@ -299,6 +299,43 @@ pub scope_groups: Vec<String>,    // 允许访问的**分组** id（与 scope_ac
 调用方（`relay_inner` + `KeyActor::check_quota_and_count` 的四个调用点）把 `Err` 映射成
 **502 `internal`**（fail-closed，与「没超限」严格区分）。展示路径 `used_for` 仍容错为 0。
 
+**③ 记账路径不得覆盖损坏的账本（同一条审计的收尾）**：`record_locked` 原先用容错读
+（损坏 ⇒ 空表），随后 `save` 把整份历史写成「只有这一笔」—— 一次写失败从「文件损坏、
+可手工修复」变成「历史用量永久丢失」，配额分母归零。现在改用 `load_checked()`：读不出就
+**跳过本次记账**并打日志，绝不写盘。
+
+**④ 一次请求只扣一次（P2，新回归）**：业务转发（`POST /biz/*`）必须在**选号之前**给出
+429，所以在入口先做了一次 `check_quota_and_count`（判 + 记一笔）；它随后交给 `relay`，
+而 `relay` 看到 `key_policy` 又判一次、记一次 —— 同一次请求**扣两次**：
+
+```
+上限 1：入口准入 → 记 1（通过）
+        relay 准入 → 读到已用 1 ≥ 1 ⇒ 429
+⇒ 第一个合法请求就被拒，实际可用数恒为「配置值 - 1」
+```
+
+修复：`RelayRequest` 新增 `quota_admitted`。业务转发入口置 `true` ⇒ `relay` **跳过**准入
+与计数，但仍用 `key_policy` 展开账号白名单（那是另一件事）。LLM 路由不预准入
+（`quota_admitted: false`），由 `relay` 在选号前判并记 —— 仍是唯一入口。
+
+### 6.2.2 四套密钥台账的写闸门（2026-12-05 安全审计 P1）
+
+四套台账（WB / Trae / Qoder / 统一）都是「整库 `load()` → 改 → 整库 `save()`」。没有互斥时
+两条并发写（典型：请求线程的 `touch` 与用户点「吊销」的 `revoke`）各自读旧快照，后写者
+整份覆盖 —— **已吊销的 Key 复活**，且两边都返回成功。
+
+| 台账 | 改造前 | 现在 |
+|:--|:--|:--|
+| WB `ApiKeyStore` | 有 `Mutex<()>`（实例内） | 改用 `file_gate`（**按路径**分键的全局表） |
+| Trae `TraeApiKeyStore` | **无锁** | 同上（`create` / `touch` / `update_policy` / `revoke` / `restore` / `delete`） |
+| Qoder `QoderApiKeyStore` | **无锁** | 同上 |
+| 统一 `UnifiedApiKeyStore` | 有实例内 `Mutex` | 同上 |
+
+为什么必须**按路径**而不是每实例一把：备份导入会直接写同一个 `*_keys.json`
+（`backup_sections::write_json_section`），实例内锁对它完全无效。四条回归用例
+（`revoke_waits_for_the_shared_file_gate` / `gateway_merge_waits_for_the_shared_file_gate`）
+断言「闸门被占时写操作必须等待」—— 共用锁的充要机械保证。
+
 ### 6.3 选号与白名单
 
 - 白名单是**硬约束**：在 `pick_account` 的候选过滤阶段剔除 `scope_accounts ∪ scope_groups` 之外的账号（与既有的 `excluded` 用户显式排除同层，但**来源不同**：一个是用户排除全局，一个是本 key 的允许集合）。

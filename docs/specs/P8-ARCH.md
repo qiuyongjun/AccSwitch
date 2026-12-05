@@ -195,6 +195,16 @@ buddy-switch-copy-ledger.json      // 位于「目标 region」的会话数据�
 > 不是同一个区域）。修复：模块级序号 `loadSequence`，每次 `load` 领号，任一 await 之后
 > 序号已变即整段丢弃（连 `loading` 也不动 —— 那是新请求的状态）；state 记 `region`
 > 以便界面自查归属。
+>
+> **★ 切区期间不得同步旧区域数据（同一条审计的收尾）**：序号只挡住「旧响应覆盖新响应」，
+> 挡不住「列表还是旧区域的、用户已经点了同步」。所以补两道：
+>
+> 1. `load` 发现 `region` 变了就**先清空** `groups` / `source`（同一区域刷新则保留，
+>    避免每次同步完闪一下骨架）—— 切区那几百毫秒显示的是骨架，不是旧区域的副本组；
+> 2. `runSync` / `runUnify` 入口断言 `useSessionsStore.getState().region === region`，
+>    不符就一条都不发并提示 `sessions.region.changed`。这条挡的是**toast 里的
+>    「只重试失败项」**：用户可能在切区之后才点它，而它携带的是上一个区域的 items。
+>    页头「同步全部」按钮同时按 `regionReady` 禁用（首帧 `groups` 尚未清空时也点不动）。
 | `src/locales/domains/sessions.zh.ts` / `sessions.en.ts` | 会话工作台 + 重启确认**功能**词条（zh + en 同步） |
 
 ### 修改

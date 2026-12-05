@@ -226,6 +226,14 @@ pub const TASKS: &[TaskSpec] = &[ /* … */ ];
 > 第二个拿到的是 `mem::take` 留下的**空宿主** —— 各自起监听后分别放回，先放回的监听句柄
 > 被 `Drop` ⇒「回执说启动成功、实际已停」。修复：加一把 `tokio::sync::Mutex<()>` 把整段
 > 串行化（必须跨 await 持有，不能用 `std::sync::Mutex`）。
+>
+> **四个宿主一个都不能漏**：`GatewayRuntime`（WB 57891）、`TraeGatewayRuntime`（57894）、
+> `QoderGatewayRuntime`（57895）、`UnifiedGatewayRuntime`（57892）是**四个平行类型**
+> （各自持一个 `GatewayHost<P>`），修一个不等于修全部。四条回归用例
+> （`apply_waits_while_the_apply_lock_is_held`）共用 `src-tauri/src/test_support.rs` 的
+> 夹具：它把 `BUDDY_SWITCH_HOME` 指到隔离目录（env 是进程级全局状态，四条并行会互相踩）
+> 并断言「闸门被占时 apply 不得完成」—— 这是串行化的充要机械保证，不依赖端口行为
+> （Windows 上两个 listener 可同时绑同一端口且都「成功」，从外部看不出竞态）。
 
 ### 2.5 WB 三程序位表驱动
 
