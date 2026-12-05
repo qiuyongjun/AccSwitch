@@ -33,7 +33,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// 冲突哨兵：写前发现别的进程改过账号库。
 ///
@@ -46,23 +46,13 @@ pub const CONFLICT: &str = "__accounts_txn_conflict__";
 /// 再多说明有进程在死循环写同一个文件，那是别处的 bug，继续重试只会放大。
 const MAX_ATTEMPTS: usize = 5;
 
-fn lock_table() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// 取某账号库的进程内写闸门。
 ///
-/// 条目**永不摘除**：账号库文件的路径是个闭集（每个平台 × 区域各一条），
-/// 数量有上界（个位数），摘除只会引入「两个线程各拿一把新锁」的漏串行风险。
+/// 闸门本体在 [`crate::modules::file_gate`]（按路径分键的全局表）—— 账号库不是唯一
+/// 需要「整份读改写」的文件：密钥库 / 网关配置的写路径也要与备份导入互斥，共用一张表
+/// 才不会出现「同一个文件两把锁」。本函数只是保留账号侧的历史入口名。
 fn gate_for(path: &Path) -> Arc<Mutex<()>> {
-    let mut table = lock_table()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    table
-        .entry(path.to_path_buf())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+    crate::modules::file_gate::gate_for(path)
 }
 
 thread_local! {
@@ -182,6 +172,29 @@ pub fn ensure_unchanged(path: &Path) -> Result<(), String> {
 /// 不必为了一个哨兵值把整条 `save` 链的签名从 `io::Result` 改成 `Result<_, String>`。
 pub fn ensure_unchanged_io(path: &Path) -> std::io::Result<()> {
     ensure_unchanged(path).map_err(std::io::Error::other)
+}
+
+/// 把 `io::Error` 变成**给人看**的文案，但**冲突哨兵逐字保留**。
+///
+/// ## 为什么不能直接 `format!("保存失败：{error}")`（2026-12-05 安全审计）
+///
+/// [`with_txn`] 的重试判据是 `error == CONFLICT`（**整串相等**）。一旦在中间层套上
+/// 「保存账号库失败：」前缀，哨兵就变成了普通错误：
+///
+/// ```text
+/// 读 → 别的进程写进来 → save 报冲突 → 被包装成「保存账号库失败：__accounts_txn_conflict__」
+/// ⇒ with_txn 认不出 ⇒ 不重试 ⇒ 用户看到一条莫名其妙的失败，且导入整段中止
+/// ```
+///
+/// 于是「跨进程乐观重试」这条保护在**备份导入 / 恢复**这条路径上完全失效 —— 而它恰好是
+/// 最需要它的路径（读整库 → 合并 → 写整库，窗口最大）。包装错误时必须问一句：
+/// 「这是哨兵吗？」是就原样往上抛。
+pub fn io_error_message(error: std::io::Error, context: &str) -> String {
+    let text = error.to_string();
+    if text == CONFLICT {
+        return text;
+    }
+    format!("{context}：{text}")
 }
 
 #[cfg(test)]

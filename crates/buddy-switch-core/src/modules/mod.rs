@@ -44,6 +44,9 @@ pub mod cst;
 // 与 `cat`（夜猫子）、`school`（校园季）、`travel`（猫猫旅行）并列且**互不重叠**。
 pub mod error_code;
 pub mod export_import;
+// 按**文件路径**分键的进程内写闸门（备份导入 / 管理面 / 密钥库共用同一把）——
+// 与 `accounts_txn` 的分工见模块头：后者管账号库的「整库读改写 + 跨进程重试」。
+pub mod file_gate;
 pub mod growth_tasks;
 pub mod identity;
 pub mod proxy_kpi_view;

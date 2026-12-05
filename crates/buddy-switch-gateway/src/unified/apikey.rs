@@ -156,7 +156,11 @@ impl UnifiedApiKeyRecord {
 pub struct UnifiedApiKeyStore {
     path: PathBuf,
     /// 写闸门（保护「整库读改写」这一段）。
-    lock: std::sync::Mutex<()>,
+    ///
+    /// ★ 来自 [`buddy_switch_core::modules::file_gate`]（**按路径**分键的全局表）：
+    /// 备份导入会直接写同一个 `gateway_unified_keys.json`，两边必须拿**同一把**锁 ——
+    /// 各持一个 `Mutex` 等于没锁（导入能把「吊销前」的快照写回去，Key 复活）。
+    gate: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl Default for UnifiedApiKeyStore {
@@ -168,15 +172,13 @@ impl Default for UnifiedApiKeyStore {
 impl UnifiedApiKeyStore {
     /// 使用指定文件（便于测试）。
     pub fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            lock: std::sync::Mutex::new(()),
-        }
+        let gate = buddy_switch_core::modules::file_gate::gate_for(&path);
+        Self { path, gate }
     }
 
     /// 取写闸门（中毒视为可用）。
     fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock
+        self.gate
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }

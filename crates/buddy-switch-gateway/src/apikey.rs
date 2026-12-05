@@ -17,7 +17,6 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -433,9 +432,9 @@ impl KeyActor {
     /// ★ 账本读/写失败 ⇒ `Err`（fail-closed）。改造前把它当成 `None`（= 没超限）放行，
     ///   写盘一直失败时配额**永久失效**（2026-12-05 安全审计 P2）。
     pub fn check_quota_and_count(&self, now: i64) -> Result<Option<String>, String> {
-        let Some((used, limit, unit, period)) = self
-            .usage
-            .check_and_record(&self.key_id, &self.policy, now)?
+        let Some((used, limit, unit, period)) =
+            self.usage
+                .check_and_record(&self.key_id, &self.policy, now)?
         else {
             return Ok(None);
         };
@@ -503,24 +502,27 @@ impl KeyPolicy {
 /// ⚠️ 锁是**进程内**的：桌面端与 WebUI 两个进程同时写仍有微秒级窗口（与
 /// `core::accounts_txn` 同样的取舍）—— 该场景没有真实使用路径（Key 管理面只在
 /// 独立监听/管理页操作，且 [`Self::load`] 每次读盘 ⇒ 看到的一定是最新内容）。
+///
+/// ★ 闸门来自 [`buddy_switch_core::modules::file_gate`]（**按路径**分键的全局表）：
+/// 备份导入会直接写同一个 `gateway_keys.json`（`backup_sections::write_json_section`），
+/// 两边必须拿**同一把**锁 —— 各持一个 `Mutex` 等于没锁，导入能把「吊销前」的快照
+/// 写回去，已吊销的 Key 就此复活（2026-12-05 安全审计 P1）。
 pub struct ApiKeyStore {
     path: PathBuf,
     /// 写闸门：保护「整库读改写」这一段（`Mutex` 不可重入，写操作**不得互相调用**）。
-    lock: Mutex<()>,
+    gate: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl ApiKeyStore {
     /// 新建存储（不读取文件；每次操作实时读盘）。
     pub fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            lock: Mutex::new(()),
-        }
+        let gate = buddy_switch_core::modules::file_gate::gate_for(&path);
+        Self { path, gate }
     }
 
     /// 取写闸门（中毒视为可用：锁保护的是「写盘不互相覆盖」，不是共享内存的不变式）。
     fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock
+        self.gate
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }

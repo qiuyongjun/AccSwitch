@@ -202,14 +202,43 @@ fn legacy_suffix(key: &str) -> String {
 ///
 /// **无进程内缓存**：每次操作都读盘，因此两份实例（独立监听 / 宿主路由）创建即可见、
 /// 吊销即时生效。
+///
+/// ## ★ 为什么每个写操作都要持 [`Self::guard`]（2026-12-05 安全审计 P1）
+///
+/// 所有写操作都是「整库 `load()` → 改 → 整库 `save()`」。没有互斥时，两条并发写
+/// （典型：请求线程的 [`Self::touch`] 回写 `last_used_at` 与用户点「吊销」的
+/// [`Self::revoke`]）会各自读到**同一份旧快照**，后写者整份覆盖先写者：
+///
+/// ```text
+/// touch 读到 revoked_at=None → revoke 写盘 revoked_at=Now → touch 写盘（旧快照）
+/// ⇒ 已吊销的 Key「复活」，且写入方全部返回成功
+/// ```
+///
+/// 网关每个请求都可能 `touch`，而吊销是安全操作 —— 复活一把刚被吊销的 Key 是本模块
+/// 最不能接受的结果。故**写路径一律持锁**，读路径（[`Self::list`] / [`Self::verify`]）
+/// 不持锁（它们不产生覆盖写）。
+///
+/// 闸门来自 [`buddy_switch_core::modules::file_gate`]（**按路径**分键的全局表）：
+/// 备份导入会直接写同一个 `trae/api_gateway_keys.json`，两边必须拿**同一把**锁 ——
+/// 各持一个 `Mutex` 等于没锁（导入会把「吊销前」的快照写回去）。
 pub struct TraeApiKeyStore {
     path: PathBuf,
+    /// 写闸门：保护「整库读改写」这一段（`Mutex` 不可重入，写操作**不得互相调用**）。
+    gate: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl TraeApiKeyStore {
     /// 新建存储（不读取文件；每次操作实时读盘）。
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        let gate = buddy_switch_core::modules::file_gate::gate_for(&path);
+        Self { path, gate }
+    }
+
+    /// 取写闸门（中毒视为可用：锁保护的是「写盘不互相覆盖」，不是共享内存的不变式）。
+    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// 存储文件路径（供诊断/展示）。
@@ -280,6 +309,7 @@ impl TraeApiKeyStore {
     /// 写回时先 `load()`（可能含合成的 legacy 记录）再 `save()`，于是 legacy Key
     /// **一并物化落盘**——新建 Key 不会让升级前那把 Key 失效。
     pub fn create(&self, name: String, variant: TraeVariant) -> (TraeApiKeyRecord, String) {
+        let _guard = self.guard();
         let secret = uuid::Uuid::new_v4().simple().to_string(); // 32 hex
         let plaintext = format!("sk-trae-{secret}");
         let prefix = format!("sk-trae-{}", &secret[..4]);
@@ -332,6 +362,7 @@ impl TraeApiKeyStore {
 
     /// 更新最近使用时间（60 秒节流，避免每个请求都写盘）。
     pub fn touch(&self, id: &str) {
+        let _guard = self.guard();
         let mut records = self.load();
         let now = core_config::now_ms();
         let mut changed = false;
@@ -360,6 +391,7 @@ impl TraeApiKeyStore {
     /// 的矛盾收敛）—— 复用同一个归一函数，不各写一份。
     pub fn update_policy(&self, id: &str, policy: KeyPolicy) -> Result<(), String> {
         let policy = policy.normalized()?;
+        let _guard = self.guard();
         let mut records = self.load();
         let mut found = false;
         for record in records.iter_mut() {
@@ -382,6 +414,7 @@ impl TraeApiKeyStore {
     }
 
     pub fn revoke(&self, id: &str) -> Result<(), String> {
+        let _guard = self.guard();
         let mut records = self.load();
         let mut found = false;
         for record in records.iter_mut() {
@@ -407,6 +440,7 @@ impl TraeApiKeyStore {
     /// 顺手把 legacy 物化落盘（`save` 只在通过闸门之后才执行）—— 这是刻意的：
     /// 一次失败的读操作不该改写用户的文件。
     pub fn restore(&self, id: &str) -> Result<(), String> {
+        let _guard = self.guard();
         let mut records = self.load();
         let target_revoked = records
             .iter()
@@ -428,6 +462,7 @@ impl TraeApiKeyStore {
 
     /// 物理删除（仅允许删除**已吊销**的 Key）。
     pub fn delete(&self, id: &str) -> Result<(), String> {
+        let _guard = self.guard();
         let mut records = self.load();
         let target_revoked = records
             .iter()
@@ -1035,5 +1070,50 @@ mod tests {
             .unwrap()
             .last_used_at;
         assert_eq!(second, first, "60 秒内不得重复写盘");
+    }
+
+    /// ★★ 写操作必须与**备份导入**共用同一把闸门（2026-12-05 安全审计 P1）。
+    ///
+    /// ## 现场形态
+    ///
+    /// 备份导入走 `backup_sections::write_json_section`（core 直接写
+    /// `trae/api_gateway_keys.json`），管理面走本存储的 `revoke`。两边各持一个
+    /// `Mutex` 时它们**并行**：导入读到「吊销前」的整库快照，落盘把刚写的
+    /// `revoked_at` 抹掉 —— 已吊销的 Key 复活，且两边都返回成功。
+    ///
+    /// ## 为什么判据是「闸门被占时 revoke 必须等待」
+    ///
+    /// 「并发跑一遍再看结果」无法稳定复现（谁先落盘取决于调度）。而「同路径闸门被
+    /// 占住 ⇒ 写操作不得完成」是共用锁的**充要机械保证**：锁在 ⇒ 两段临界区不可能重叠。
+    ///
+    /// 可证伪：删掉 `revoke` 里的 `let _guard = self.guard();` ⇒ 第一条断言红。
+    #[test]
+    fn revoke_waits_for_the_shared_file_gate() {
+        let (_guard, store) = isolated("gate");
+        let (record, _) = store.create("并发".to_string(), TraeVariant::TraeWork);
+        let store = std::sync::Arc::new(store);
+        let path = store.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        buddy_switch_core::modules::file_gate::with_lock(&path, || {
+            let store = store.clone();
+            let id = record.id.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let outcome = store.revoke(&id);
+                let _ = tx.send(outcome.is_ok());
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(150))
+                    .is_err(),
+                "同路径闸门被占时 revoke 必须等待 —— 说明它没和备份导入共用一把锁"
+            );
+        });
+
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "闸门释放后吊销必须成功"
+        );
     }
 }

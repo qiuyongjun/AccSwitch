@@ -170,12 +170,31 @@ fn random_id() -> String {
 /// 吊销即时生效（与 Trae / WB 侧同一纪律）。
 pub struct QoderApiKeyStore {
     path: PathBuf,
+    /// 写闸门：保护「整库读改写」这一段（`Mutex` 不可重入，写操作**不得互相调用**）。
+    ///
+    /// ## 为什么必须有（2026-12-05 安全审计 P1）
+    ///
+    /// 与 WB / Trae 侧同形：写操作都是「整库 `load()` → 改 → 整库 `save()`」，
+    /// 没有互斥时 `touch`（每请求）与 `revoke`（安全操作）会互相整份覆盖 ——
+    /// 已吊销的 Key 被 `touch` 的旧快照「复活」，且两边都返回成功。
+    ///
+    /// 闸门来自 [`buddy_switch_core::modules::file_gate`]（**按路径**分键的全局表）：
+    /// 备份导入会直接写同一个 `qoder/api_gateway_keys.json`，两边必须拿同一把锁。
+    gate: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl QoderApiKeyStore {
     /// 新建存储（不读取文件；每次操作实时读盘）。
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        let gate = buddy_switch_core::modules::file_gate::gate_for(&path);
+        Self { path, gate }
+    }
+
+    /// 取写闸门（中毒视为可用）。
+    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// 存储文件路径（供诊断/展示）。
@@ -206,6 +225,7 @@ impl QoderApiKeyStore {
         name: String,
         region: QoderRegion,
     ) -> Result<(QoderApiKeyRecord, String), String> {
+        let _guard = self.guard();
         // 明文形态与另三条产品线逐字同族：`sk-qoder-` + 32 位 hex。
         let secret = format!("{KEY_PREFIX}{}", &random_id()[..SECRET_HEX_LEN]);
         let record = QoderApiKeyRecord {
@@ -257,6 +277,7 @@ impl QoderApiKeyStore {
 
     /// 记录一次使用（写盘失败**忽略** —— 使用时间戳是统计信息，不能阻断请求）。
     pub fn touch(&self, id: &str) {
+        let _guard = self.guard();
         let mut records = self.load();
         if let Some(record) = records.iter_mut().find(|record| record.id == id) {
             record.last_used_at = Some(now_ms());
@@ -270,6 +291,7 @@ impl QoderApiKeyStore {
     /// 与 WB / Trae 侧**同一套规则**（复用 `KeyPolicy::normalized`）。
     pub fn update_policy(&self, id: &str, policy: KeyPolicy) -> Result<(), String> {
         let policy = policy.normalized()?;
+        let _guard = self.guard();
         let mut records = self.load();
         let mut found = false;
         for record in records.iter_mut() {
@@ -292,6 +314,7 @@ impl QoderApiKeyStore {
     }
 
     pub fn revoke(&self, id: &str) -> Result<(), String> {
+        let _guard = self.guard();
         let mut records = self.load();
         let record = records
             .iter_mut()
@@ -306,6 +329,7 @@ impl QoderApiKeyStore {
 
     /// 恢复吊销（清 `revoked_at`；未吊销 ⇒ 可读错误）。
     pub fn restore(&self, id: &str) -> Result<(), String> {
+        let _guard = self.guard();
         let mut records = self.load();
         let record = records
             .iter_mut()
@@ -320,6 +344,7 @@ impl QoderApiKeyStore {
 
     /// 删除（**仅已吊销可删** —— 未吊销必须先吊销，防误删在用凭据）。
     pub fn delete(&self, id: &str) -> Result<(), String> {
+        let _guard = self.guard();
         let records = self.load();
         let record = records
             .iter()
@@ -551,6 +576,43 @@ mod tests {
         assert!(store
             .verify("qd-ffffffffffffffffffffffffffffffff")
             .is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ★★ 写操作必须与**备份导入**共用同一把闸门（2026-12-05 安全审计 P1）。
+    ///
+    /// 判据与 Trae 侧同构：备份导入走 `backup_sections::write_json_section` 直写
+    /// 同一个 `qoder/api_gateway_keys.json`。同路径闸门被占时 `revoke` 必须等待 ——
+    /// 否则导入能把「吊销前」的整库快照写回去，已吊销的 Key 复活。
+    ///
+    /// 可证伪：删掉 `revoke` 里的 `let _guard = self.guard();` ⇒ 第一条断言红。
+    #[test]
+    fn revoke_waits_for_the_shared_file_gate() {
+        let (store, path) = temp_store();
+        let (record, _secret) = store.create("并发".into(), QoderRegion::Cn).unwrap();
+        let store = std::sync::Arc::new(store);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        buddy_switch_core::modules::file_gate::with_lock(&path, || {
+            let store = store.clone();
+            let id = record.id.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let outcome = store.revoke(&id);
+                let _ = tx.send(outcome.is_ok());
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(150))
+                    .is_err(),
+                "同路径闸门被占时 revoke 必须等待 —— 说明它没和备份导入共用一把锁"
+            );
+        });
+
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "闸门释放后吊销必须成功"
+        );
         let _ = std::fs::remove_file(&path);
     }
 }
