@@ -627,6 +627,10 @@ pub fn load_checkin_config() -> Value {
 }
 
 /// 保存签到配置（只保留已知字段）。
+///
+/// ⚠️ 起点是 [`default_checkin_config`]，**不读盘** ⇒ 整份覆盖。与备份导入的
+/// 「读 → 合并 → 写」交错时会丢更新（已知债务，修法与验收判据见
+/// `docs/specs/ACCOUNTS-TXN.md` §4.4）。
 pub fn save_checkin_config(cfg: &Value) -> std::io::Result<()> {
     let merged = merge_checkin_config(cfg);
     ensure_private_dir(&store_dir())?;
@@ -813,6 +817,14 @@ pub fn load_travel_config() -> Value {
 }
 
 /// 保存自动旅行配置（只保留已知字段）。
+///
+/// ⚠️ 起点是 [`default_travel_config`]（`{"enabled": true}`），**不读盘** ⇒ 整份覆盖。
+/// 两个后果，改这块之前都要看：
+///
+/// 1. 与备份导入的「读 → 合并 → 写」交错时会丢更新（已知债务，见
+///    `docs/specs/ACCOUNTS-TXN.md` §4.4）；
+/// 2. **将来给旅行配置加字段时**，本函数会把新字段静默写回默认值 —— 加字段必须同步
+///    改这里（或直接改成「以现值为起点」）。
 pub fn save_travel_config(cfg: &Value) -> std::io::Result<()> {
     let mut merged = default_travel_config();
     if let Some(enabled) = cfg.get("enabled").and_then(Value::as_bool) {

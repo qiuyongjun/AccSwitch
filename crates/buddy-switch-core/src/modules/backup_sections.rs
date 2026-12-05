@@ -655,6 +655,22 @@ fn write_accounts(scope: Scope, merged: &Value) -> Result<(), String> {
 ///
 /// 只写**来件里出现过的子项**：备份文件可能只含部分配置，缺的子项保持本地不变
 /// （避免用「没带这个键」抹掉用户当前配置）。
+///
+/// ## ⚠️ 已知债务：本函数**不持闸门**，且不是逐文件的「锁内读 → 合并 → 写」
+///
+/// 与 [`write_gateway`] 不同，配置分区仍是「编排层先 `read_config` → 合并 → 这里整份写」。
+/// 而各写函数都不持 [`crate::modules::file_gate`]：WB 的四个 `save_*` 起点是默认值、
+/// **不读盘**（`config::merge_checkin_config` 从 `default_checkin_config()` 起步）；
+/// Trae `settings::save` 整份覆盖、`patch` 读现有但不持锁。于是：
+///
+/// ```text
+/// 导入侧 read_config（t0 的现值）→ 用户改设置（save_* 整份覆盖，t1）
+/// → 导入侧 write_config（把 t0 基础上算出的整份写回，t2）⇒ t1 的修改消失
+/// ```
+///
+/// **不是「已确认无风险」**：配置不含凭据、不影响鉴权，且导入前有强制快照（D18）可回滚，
+/// 所以爆炸半径明显小于密钥与账号库 —— 但丢更新这件事本身成立。修法（两步：先关窗口、
+/// 再改语义）与验收判据见 `docs/specs/ACCOUNTS-TXN.md` §4.4，**改这里之前先读那一节**。
 fn write_config(scope: Scope, merged: &Value) -> Result<(), String> {
     match scope.product() {
         Product::Workbuddy => {
@@ -1228,6 +1244,40 @@ mod tests {
         assert_eq!(row["skipped"].as_u64().unwrap_or(0), preview_skipped);
         assert_eq!(preview_overwritten, 1, "网关的 keys 子项算一项");
         assert_eq!(read_json_file(&keys_path)[0]["id"], json!("k1"));
+    }
+
+    /// ⚠️ **已知债务的现状固化**（不是「正确行为」的断言）。
+    ///
+    /// `config` 分区还没进 `file_gate`（见 `docs/specs/ACCOUNTS-TXN.md` §4.4）：
+    /// 导入侧「读 → 合并 → 写」与用户的 `save_*` 交错时，用户在 t1 的修改会被
+    /// t2 的整份写回覆盖。这条用例把那个时序**固定下来**，作用是：
+    ///
+    /// 1. 证明债务是**确定性**的，不是「理论上可能」；
+    /// 2. 谁把配置写路径接进闸门，这条会红 —— 红的时候**不要删它**，把最后那条
+    ///    断言翻成 `false` 并删掉本条注释里「现状固化」的说明，同时在 §4.4 把该行
+    ///    从「刻意未覆盖」表里去掉。
+    #[test]
+    fn config_import_still_clobbers_a_concurrent_save_known_debt() {
+        let (_dir, _guard) = isolated_home("config-debt");
+        // A：导入侧读（t0）
+        let mut local = read_config(Scope::WbCn).expect("read");
+        // B：用户在设置页改（t1）
+        crate::modules::config::save_checkin_config(&json!({ "enabled": false })).expect("save");
+        // A：合并 + 写回（t2）
+        let incoming = json!({ "checkin": { "enabled": true } });
+        merge_object_section(
+            Scope::WbCn,
+            &mut local,
+            &incoming,
+            ConflictPolicy::Overwrite,
+        );
+        write_config(Scope::WbCn, &local).expect("write");
+        // 债务确认：B 的 false 被 A 的整份写回覆盖成 true。
+        assert_eq!(
+            crate::modules::config::load_checkin_config()["enabled"],
+            json!(true),
+            "如果这里是 false，说明债务已被修掉 —— 请同步更新 ACCOUNTS-TXN §4.4"
+        );
     }
 
     /// 绑定表在内存里的形态是 `HashMap`；这里顺手钉住「空表不写键」的兼容形状。
