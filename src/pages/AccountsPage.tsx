@@ -1021,14 +1021,16 @@ function RegionPanel({ region }: { region: Region }) {
     setBatchRefreshKind("token");
     const controller = beginBulkProgress(targets.length);
     try {
-      let outcomes: ("renewed" | "relogin" | "failed" | undefined)[] = [];
+      let outcomes: ("renewed" | "relogin" | "client" | "failed" | undefined)[] = [];
       try {
         outcomes = await mapWithConcurrency(
           targets,
           async (account) => {
             try {
               const res = await api.refreshAccountToken(account.id, region);
-              return res.needsRelogin ? "relogin" : "renewed";
+              if (res.needsRelogin) return "relogin";
+              /* 客户端保活的账号单独计一档（D57），不能混进「已续期」里充数。 */
+              return res.refreshSkipped === "client_owned" ? "client" : "renewed";
             } catch {
               return "failed";
             }
@@ -1044,6 +1046,7 @@ function RegionPanel({ region }: { region: Region }) {
         endBulkProgress();
       }
       const renewed = outcomes.filter((outcome) => outcome === "renewed").length;
+      const clientOwned = outcomes.filter((outcome) => outcome === "client").length;
       const needRelogin = outcomes.filter((outcome) => outcome === "relogin").length;
       const failed = outcomes.filter((outcome) => outcome === "failed").length;
       const notAttempted = outcomes.filter((outcome) => outcome === undefined).length;
@@ -1063,11 +1066,14 @@ function RegionPanel({ region }: { region: Region }) {
 
       const parts: string[] = [];
       if (renewed > 0) parts.push(t("wbAccounts.toast.batchTokenRenewed", { n: renewed }));
+      if (clientOwned > 0) parts.push(t("wbAccounts.toast.batchTokenClientOwned", { n: clientOwned }));
       if (needRelogin > 0) parts.push(t("wbAccounts.toast.batchTokenRelogin", { n: needRelogin }));
       if (failed > 0) parts.push(t("wbAccounts.toast.batchTokenFailed", { n: failed }));
       if (notAttempted > 0) parts.push(t("wbAccounts.toast.batchCancelled", { n: notAttempted }));
       const summary = parts.join(t("shared.punct.comma"));
-      if (renewed === 0) {
+      /* 成功判据不是「续期了 n 个」：只勾了当前登录账号时 `renewed` 恒为 0，
+         而这一轮其实**做对了事**（只读不写）—— 报红色失败会把人推去重复点。 */
+      if (renewed === 0 && clientOwned === 0) {
         toast.error(t("wbAccounts.toast.batchTokenFail"), { description: summary });
       } else {
         toast.success(t("wbAccounts.toast.batchTokenDone"), { description: summary });
@@ -2058,6 +2064,17 @@ function RegionPanel({ region }: { region: Region }) {
             ? `${label}${t("shared.punct.colon")}${res.needsReloginReason}`
             : `${label}${t("shared.punct.colon")}${t("wbAccounts.toast.needRelogin")}`,
         });
+      } else if (res.refreshSkipped === "client_owned") {
+        /* 后端**没有联网刷新** —— 这个账号正是客户端当前登录的那个，刷新权归它（D57）。
+           抄到客户端新一代时走「已同步」，否则明说「本次未联网刷新」。 */
+        toast.success(
+          t(
+            res.refreshAdopted
+              ? "wbAccounts.toast.tokenClientOwnedAdopted"
+              : "wbAccounts.toast.tokenClientOwnedNoChange",
+          ),
+          { description: label },
+        );
       } else {
         toast.success(t("wbAccounts.toast.tokenRefreshed"), { description: label });
       }

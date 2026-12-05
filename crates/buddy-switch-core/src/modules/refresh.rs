@@ -17,6 +17,7 @@ use crate::modules::config::{
 };
 use crate::modules::refresh_gate::with_refresh_lock;
 use crate::modules::region::{domain_matches, region_spec, Region};
+use crate::modules::runtime_log;
 use crate::modules::{at_rest, auth_file};
 
 // 保活运行标志按 region 独立：CN / Global 都会真正执行保活，若共用一个全局标志，
@@ -95,6 +96,20 @@ fn refresh_lock_key(region: Region, identity: &str) -> String {
     format!("wb:{}:{identity}", region.as_str())
 }
 
+/// 跳过原因：该账号由客户端自己保活（写在**返回值**上，不落盘）。
+///
+/// ⚠️ 它挂在账号对象上，**任何把刷新结果写回账号库的调用方都必须先去掉它**；
+/// 一旦被 upsert 进库，它就成了永远不会被清掉的陈旧陈述。
+const SKIP_REASON_CLIENT_OWNED: &str = "client_owned";
+
+/// 会话 id 只取前 8 位进日志：够区分两条会话，又不至于把整串标识抄进日志。
+fn short_session(value: Option<&str>) -> String {
+    match value {
+        Some(value) => value.chars().take(8).collect(),
+        None => "-".to_string(),
+    }
+}
+
 fn mark_transient_failure(account: &mut Value, reason: String) {
     account["last_refresh_error"] = json!(reason);
     account["last_refresh_error_at"] = json!(now_ms());
@@ -130,6 +145,9 @@ struct AuthFileSession {
     domain: String,
     /// 文件里的 `lastRefreshTime`（毫秒）：判断「谁更新」，并作为写回前的并发护栏。
     last_refresh: i64,
+    /// 文件里的 `sessionState`（它在认证文件里是**明文**）。只用于日志：排「两边为什么
+    /// 会各持一条会话」时，`sid` 前缀比任何时间戳都直观。
+    session_state: Option<String>,
     access_token: Option<String>,
     refresh_token: Option<String>,
     expires_at: Option<i64>,
@@ -198,6 +216,7 @@ fn auth_file_session(doc: &Value) -> Option<AuthFileSession> {
         last_refresh: norm_ts(auth.get("lastRefreshTime"))
             .or_else(|| norm_ts(auth.get("refreshedAt")))
             .unwrap_or(0),
+        session_state: get_str(auth, "sessionState").filter(|value| !value.is_empty()),
         access_token: session_secret(auth, "accessToken", "access_token"),
         refresh_token: session_secret(auth, "refreshToken", "refresh_token"),
         expires_at: norm_ts(auth.get("expiresAt")),
@@ -239,31 +258,115 @@ fn unlock_auth_file_session(region: Region, doc: &Value, session: &mut AuthFileS
     }
 }
 
+/// 「跟官方认证文件打交道」这一步的结果 —— 唯一目的是让运行日志能归因。
+///
+/// 2026-12-04 那次事故排查只能靠时间戳反推，根因就是这里**全程静默**：
+/// 判定不匹配、文件更旧、信封解不开、写回被并发护栏拦下 —— 四种完全不同的原因，
+/// 表现一模一样（都是「什么都没发生」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthFileStep {
+    /// 读不到认证文件（没装客户端 / 路径不对）。
+    NoFile,
+    /// 文件结构对，但取不出账号会话。
+    NoSession,
+    /// 文件里是**另一个**账号（uid 不同，或跨 region）。
+    NotSameAccount,
+    /// 是同一账号，但文件那份不比本地新。
+    FileNotNewer,
+    /// 是同一账号且更新，但令牌是加密信封、这次没解开。
+    EnvelopeLocked,
+    /// 已采用文件里更新的一代。
+    Adopted,
+    /// 刷新期间文件被官方客户端推进过 ⇒ 放弃写回。
+    StaleWriteBlocked,
+    /// 已写回。
+    Written,
+    /// 写回失败（磁盘 / 域校验）。
+    WriteFailed,
+}
+
+impl AuthFileStep {
+    fn code(self) -> &'static str {
+        match self {
+            Self::NoFile => "no_file",
+            Self::NoSession => "no_session",
+            Self::NotSameAccount => "other_account",
+            Self::FileNotNewer => "file_not_newer",
+            Self::EnvelopeLocked => "envelope_locked",
+            Self::Adopted => "adopted",
+            Self::StaleWriteBlocked => "stale_blocked",
+            Self::Written => "written",
+            Self::WriteFailed => "write_failed",
+        }
+    }
+
+    /// 文件里的账号就是**客户端当前登录的那个**。
+    ///
+    /// `Adopted` / `FileNotNewer` / `EnvelopeLocked` 都属于「匹配上了，只是抄没抄成」——
+    /// 它们的共同含义是「这份文件归客户端管」。「当前账号只读不写」按它分叉。
+    fn is_same_account(self) -> bool {
+        matches!(
+            self,
+            Self::Adopted | Self::FileNotNewer | Self::EnvelopeLocked
+        )
+    }
+}
+
+/// 收养这一步的完整结果：判定 + 并发基线 + 日志用的会话 id。
+#[derive(Debug, Clone)]
+struct AdoptOutcome {
+    step: AuthFileStep,
+    /// 刷新前观察到的文件 `lastRefreshTime`，作为写回的并发护栏。
+    baseline: i64,
+    /// 文件里的会话 id（明文），只用于日志。
+    file_session: Option<String>,
+    /// 确实把文件里的令牌抄进了账号。
+    adopted: bool,
+}
+
 /// 刷新前：若官方 auth 文件里是**同一账号**且**更新**的一代会话，采用它。
 ///
 /// 返回「刷新前观察到的文件 `lastRefreshTime`」，作为刷新后写回的并发护栏：
 /// 写回前若发现文件又被官方客户端推进过，就放弃写回，绝不用旧一代覆盖新会话。
-fn adopt_newer_auth_file_session(region: Region, account: &mut Value) -> i64 {
+fn adopt_newer_auth_file_session(region: Region, account: &mut Value) -> AdoptOutcome {
     let Some(doc) = auth_file::read_auth_file_for(region) else {
-        return 0;
+        return AdoptOutcome {
+            step: AuthFileStep::NoFile,
+            baseline: 0,
+            file_session: None,
+            adopted: false,
+        };
     };
     let Some(mut session) = auth_file_session(&doc) else {
-        return 0;
+        return AdoptOutcome {
+            step: AuthFileStep::NoSession,
+            baseline: 0,
+            file_session: None,
+            adopted: false,
+        };
     };
     let observed = session.last_refresh;
+    let mut outcome = AdoptOutcome {
+        step: AuthFileStep::NotSameAccount,
+        baseline: observed,
+        file_session: session.session_state.clone(),
+        adopted: false,
+    };
     if !session.matches_account(region, account) {
-        return observed;
+        return outcome;
     }
+    outcome.step = AuthFileStep::FileNotNewer;
     let local = norm_ts(account.get("refreshedAt")).unwrap_or(0);
     if observed <= local {
-        return observed;
+        return outcome;
     }
     if session.access_token.is_none() || session.refresh_token.is_none() {
         unlock_auth_file_session(region, &doc, &mut session);
     }
     let (Some(access_token), Some(refresh_token)) = (session.access_token, session.refresh_token)
     else {
-        return observed;
+        outcome.step = AuthFileStep::EnvelopeLocked;
+        return outcome;
     };
     account["access_token"] = json!(access_token);
     account["refresh_token"] = json!(refresh_token);
@@ -274,7 +377,9 @@ fn adopt_newer_auth_file_session(region: Region, account: &mut Value) -> i64 {
         account["refreshExpiresAt"] = json!(value);
     }
     account["refreshedAt"] = json!(observed);
-    observed
+    outcome.step = AuthFileStep::Adopted;
+    outcome.adopted = true;
+    outcome
 }
 
 /// 刷新成功后：把新一代令牌写回官方 auth 文件。
@@ -285,18 +390,29 @@ fn adopt_newer_auth_file_session(region: Region, account: &mut Value) -> i64 {
 ///
 /// 第 2 条是防「我们刷新期间官方客户端也刷新了」的竞态：那时文件里的代次更新，
 /// 写回旧一代会把对方刚写好的登录态打坏。
-fn sync_refreshed_account_to_auth_file(region: Region, account: &Value, baseline: i64) {
+fn sync_refreshed_account_to_auth_file(
+    region: Region,
+    account: &Value,
+    baseline: i64,
+) -> AuthFileStep {
     let Some(doc) = auth_file::read_auth_file_for(region) else {
-        return;
+        return AuthFileStep::NoFile;
     };
     let Some(session) = auth_file_session(&doc) else {
-        return;
+        return AuthFileStep::NoSession;
     };
-    if !session.matches_account(region, account) || session.last_refresh > baseline {
-        return;
+    if !session.matches_account(region, account) {
+        return AuthFileStep::NotSameAccount;
     }
-    if let Err(error) = auth_file::write_account_to_auth_file_for(region, account) {
-        eprintln!("[refresh] 回写官方认证文件失败：{error}");
+    if session.last_refresh > baseline {
+        return AuthFileStep::StaleWriteBlocked;
+    }
+    match auth_file::write_account_to_auth_file_for(region, account) {
+        Ok(()) => AuthFileStep::Written,
+        Err(error) => {
+            runtime_log::error("refresh", format!("回写官方认证文件失败：{error}"));
+            AuthFileStep::WriteFailed
+        }
     }
 }
 
@@ -410,7 +526,40 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
         .map(str::to_string);
     // 刷新前先对齐官方 auth 文件：官方客户端刚刷新过时，用它的新一代令牌，
     // 不要拿本地旧一代去撞服务端的轮换重用检测。
-    let auth_file_baseline = adopt_newer_auth_file_session(region, &mut account);
+    let adopt = adopt_newer_auth_file_session(region, &mut account);
+
+    // ★ 客户端当前登录的账号：**只读不写**（docs/specs/DECISIONS.md D57）。
+    //
+    //   只读 = 把客户端手里更新的一代抄回来；不写 = 不联网刷新、也不回写认证文件。
+    //
+    //   为什么连刷新都不做：refresh token 是一次性轮换凭证，客户端在跑时它也在刷。
+    //   我们刷完之后只有两条路，两条都坏：
+    //     · 不写回 ⇒ 文件里是旧一代，客户端下次刷新被判「已轮换」→ 整条会话撤销
+    //       （2026-12-04 20:35 就是这么掉的）；
+    //     · 写回   ⇒ 客户端被换成**我们这条会话**，等于替用户换了一次登录态。
+    //   所以对这个账号，刷新权只归客户端一处 —— 我们只负责「读」。
+    if adopt.step.is_same_account() {
+        if adopt.adopted {
+            // 抄到了更新的一代就落盘；抄不到（信封解不开 / 文件更旧）就什么都不改，
+            // 也**不**标 needs_relogin：这条链路上的失效不归本工具判。
+            let _ = upsert_account_for(region, &account);
+        }
+        account["refresh_skipped"] = json!(SKIP_REASON_CLIENT_OWNED);
+        // 供 UI 选措辞：抄到了客户端那一代 / 只是没联网刷新。两者都不算失败。
+        account["refresh_adopted"] = json!(adopt.adopted);
+        runtime_log::info(
+            "refresh",
+            format!(
+                "skip=client_owned uid={} adopt={} file_session={} file_at={} now={}",
+                short_session(account.get("uid").and_then(Value::as_str)),
+                adopt.step.code(),
+                short_session(adopt.file_session.as_deref()),
+                adopt.baseline,
+                now_ms(),
+            ),
+        );
+        return account;
+    }
     let rt = account
         .get("refresh_token")
         .and_then(|v| v.as_str())
@@ -449,9 +598,20 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
         );
         match classify_refresh_failure(code) {
             // 网络 / 限流 / 上游 5xx：保留旧凭据状态，下一轮自动重试。
-            RefreshFailureClass::Transient => mark_transient_failure(&mut account, reason),
-            RefreshFailureClass::Auth => mark_auth_failure(&mut account, reason),
+            RefreshFailureClass::Transient => mark_transient_failure(&mut account, reason.clone()),
+            RefreshFailureClass::Auth => mark_auth_failure(&mut account, reason.clone()),
         }
+        // 失败也要留痕：否则下次只能靠 `needs_relogin_reason` 事后反推，
+        // 而瞬时失败连那个字段都不会写。
+        runtime_log::warn(
+            "refresh",
+            format!(
+                "refresh=failed uid={} code={code} adopt={} file_session={} reason={reason}",
+                short_session(account.get("uid").and_then(Value::as_str)),
+                adopt.step.code(),
+                short_session(adopt.file_session.as_deref()),
+            ),
+        );
         let _ = upsert_account_for(region, &account);
         return account;
     }
@@ -520,7 +680,17 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
     // 把新一代令牌写回官方 auth 文件（仅限同一账号、且期间没被官方客户端推进）。
     // 不写回的话，官方客户端仍持有旧一代 refresh token，下次刷新会再次触发
     // reuse 吊销 —— 本次「WorkBuddy 需要重新登录」就是这样来的。
-    sync_refreshed_account_to_auth_file(region, &account, auth_file_baseline);
+    let writeback = sync_refreshed_account_to_auth_file(region, &account, adopt.baseline);
+    runtime_log::info(
+        "refresh",
+        format!(
+            "refresh=ok uid={} adopt={} writeback={} file_session={}",
+            short_session(account.get("uid").and_then(Value::as_str)),
+            adopt.step.code(),
+            writeback.code(),
+            short_session(adopt.file_session.as_deref()),
+        ),
+    );
     account
 }
 
@@ -615,6 +785,16 @@ pub async fn run_keepalive_cycle_for(region: Region) -> Value {
             continue;
         }
         let fresh = refresh_account_token_for(region, acc).await;
+        // 客户端当前登录的账号：本轮**没有联网刷新**（只读不写，见 D57）。
+        // 不能算进 `ok` —— 那会把「什么都没做」报成「保活成功」。
+        if fresh.get("refresh_skipped").and_then(Value::as_str) == Some(SKIP_REASON_CLIENT_OWNED) {
+            results.push(json!({
+                "email": crate::modules::account::account_display_name(&fresh),
+                "status": "skipped_client",
+                "error": null,
+            }));
+            continue;
+        }
         let needs_relogin = fresh.get("needs_relogin").and_then(|v| v.as_bool()) == Some(true);
         // 瞬时失败不改凭据状态，但排程日志仍要如实记下本轮没刷新成功。
         let transient_error = fresh
@@ -1127,6 +1307,66 @@ mod tests {
         ));
     }
 
+    /// 2026-12-05 的规则：**客户端当前登录的账号只读不写** —— 绝不联网刷新。
+    ///
+    /// 可证伪：把 `refresh_account_token_inner` 开头那段 `is_same_account()` 分支删掉 ⇒
+    /// 这条账号的 `refresh_token` 是空串，会立刻走「缺少 refresh token」分支并把
+    /// `needs_relogin` 置真 ⇒ 前两条断言红。**两条路径都不发网络请求**，
+    /// 用例在任何机器上都是确定的。
+    #[tokio::test]
+    async fn client_owned_account_is_never_refreshed_upstream() {
+        // HOME 是进程级全局：与其它覆盖 HOME 的用例串行。
+        let _lock = keepalive_lock();
+        let (dir, guard) = temp_home("client-owned");
+
+        // 客户端登录态：同一个 uid，一代更新的令牌（`last_refresh` 更晚）
+        write_official_doc(
+            Region::Cn,
+            &official_doc("u1", "www.workbuddy.cn", T0 + 5_000, "AT-file", "RT-file"),
+        );
+        crate::modules::account::save_accounts_for(
+            Region::Cn,
+            &[json!({
+                "id": "a1",
+                "uid": "u1",
+                // 真实 CN 账号存的是 API 域，与文件的凭据域不同 —— 这正是根因现场
+                "domain": "www.codebuddy.cn",
+                "nickname": "本工具昵称",
+                "access_token": "AT-local",
+                // ★ 空 refresh token：一旦「只读不写」失效，必然走「缺少 refresh token」
+                //   分支，不会真的发请求。
+                "refresh_token": "",
+                "expiresAt": T0 + 1_000,
+                "refreshedAt": T0 + 1_000,
+            })],
+        )
+        .expect("seed accounts");
+
+        let acc = find_account_for(Region::Cn, "a1").expect("seeded account");
+        let fresh = refresh_account_token_for(Region::Cn, acc).await;
+
+        assert_eq!(fresh["refresh_skipped"], json!(SKIP_REASON_CLIENT_OWNED));
+        assert_eq!(
+            fresh["access_token"],
+            json!("AT-file"),
+            "只读：应抄客户端那一代"
+        );
+        assert_eq!(fresh["refresh_token"], json!("RT-file"));
+        assert_eq!(fresh["refreshedAt"], json!(T0 + 5_000));
+        assert!(
+            fresh.get("needs_relogin").is_none(),
+            "跳过不等于失败，不能标红：{fresh}"
+        );
+        assert_eq!(fresh["nickname"], json!("本工具昵称"), "昵称不被客户端冲掉");
+
+        // 抄到的令牌要落盘，否则下一次又是从旧代开始。
+        let saved = load_accounts_for(Region::Cn);
+        assert_eq!(saved[0]["refresh_token"], json!("RT-file"));
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 刷新前采用文件里更新的一代；域不一致或文件更旧时不得改账号。
     ///
     /// 可证伪：去掉 `matches_account` 里任一条件 ⇒ 第 2/3 段断言变红。
@@ -1142,10 +1382,10 @@ mod tests {
             "id": "a1", "uid": "u1", "domain": "www.workbuddy.cn",
             "access_token": "AT-local", "refresh_token": "RT-local", "refreshedAt": T0 + 1_000
         });
-        assert_eq!(
-            adopt_newer_auth_file_session(Region::Cn, &mut account),
-            T0 + 5_000
-        );
+        let outcome = adopt_newer_auth_file_session(Region::Cn, &mut account);
+        assert_eq!(outcome.step, AuthFileStep::Adopted);
+        assert_eq!(outcome.baseline, T0 + 5_000);
+        assert!(outcome.adopted);
         assert_eq!(account["access_token"], json!("AT-file"));
         assert_eq!(account["refresh_token"], json!("RT-file"));
         assert_eq!(account["refreshedAt"], json!(T0 + 5_000));
@@ -1155,7 +1395,9 @@ mod tests {
             "id": "a2", "uid": "u1", "domain": "www.workbuddy.ai",
             "access_token": "AT-local", "refresh_token": "RT-local", "refreshedAt": T0 + 1_000
         });
-        let _ = adopt_newer_auth_file_session(Region::Cn, &mut cross_region);
+        let cross = adopt_newer_auth_file_session(Region::Cn, &mut cross_region);
+        assert_eq!(cross.step, AuthFileStep::NotSameAccount);
+        assert!(!cross.step.is_same_account(), "跨 region 不算同一个账号");
         assert_eq!(cross_region["refresh_token"], json!("RT-local"));
 
         // 同 uid、**同 region 的另一个域**（真实 CN 账号存的是 API 域 www.codebuddy.cn）：
@@ -1164,7 +1406,12 @@ mod tests {
             "id": "a3", "uid": "u1", "domain": "www.codebuddy.cn",
             "access_token": "AT-local", "refresh_token": "RT-local", "refreshedAt": T0 + 1_000
         });
-        let _ = adopt_newer_auth_file_session(Region::Cn, &mut same_region);
+        let same = adopt_newer_auth_file_session(Region::Cn, &mut same_region);
+        assert_eq!(same.step, AuthFileStep::Adopted);
+        assert!(
+            same.step.is_same_account(),
+            "同 region 的另一种域写法必须算同一个账号"
+        );
         assert_eq!(same_region["refresh_token"], json!("RT-file"));
         assert_eq!(same_region["refreshedAt"], json!(T0 + 5_000));
 
@@ -1173,7 +1420,12 @@ mod tests {
             "id": "a1", "uid": "u1", "domain": "www.workbuddy.cn",
             "access_token": "AT-local", "refresh_token": "RT-local", "refreshedAt": T0 + 9_000
         });
-        let _ = adopt_newer_auth_file_session(Region::Cn, &mut newer);
+        let stale = adopt_newer_auth_file_session(Region::Cn, &mut newer);
+        assert_eq!(stale.step, AuthFileStep::FileNotNewer);
+        assert!(
+            stale.step.is_same_account(),
+            "文件更旧仍然是「客户端持有的账号」"
+        );
         assert_eq!(newer["refresh_token"], json!("RT-local"));
 
         drop(guard);

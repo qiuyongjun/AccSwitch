@@ -2217,7 +2217,22 @@ pub async fn refresh_account_token(
     let region = parse_region(region.as_deref());
     let acc = account::find_account_for(region, &account_id).ok_or("账号不存在")?;
     let fresh = refresh::refresh_account_token_for(region, acc).await;
-    Ok(account::account_meta_for(region, &fresh))
+    let mut meta = account::account_meta_for(region, &fresh);
+    // 当前客户端登录的账号**没有联网刷新**（只读不写，见 docs/specs/DECISIONS.md D57）。
+    // 把这个事实单独下发：否则「什么都没做」会被前端报成「已续期」，正是事故里那次误判。
+    if let Some(skip) = fresh.get("refresh_skipped").cloned() {
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("refreshSkipped".to_string(), skip);
+            obj.insert(
+                "refreshAdopted".to_string(),
+                fresh
+                    .get("refresh_adopted")
+                    .cloned()
+                    .unwrap_or(json!(false)),
+            );
+        }
+    }
+    Ok(meta)
 }
 
 // ---------------------------------------------------------------------------

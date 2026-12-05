@@ -435,6 +435,10 @@ export const zh = {
   // ★ 2026-10-23：凭据含义的 Token 改用中文「凭据」；动作名已统一为「续期凭据」。
   "wbAccounts.toast.tokenRefreshFail": "凭据续期失败",
   "wbAccounts.toast.tokenRefreshed": "凭据已续期",
+  // ★ 2026-12-05：当前登录账号的刷新权只归客户端（D57）。沿用「已续期」会把
+  //   「什么都没做」报成成功，正是 12-04 那次误判的翻版。
+  "wbAccounts.toast.tokenClientOwnedAdopted": "当前登录账号由客户端保活，已同步客户端凭据",
+  "wbAccounts.toast.tokenClientOwnedNoChange": "当前登录账号由客户端保活，本次未联网刷新",
   "wbAccounts.toast.needRelogin": "需重新登录",
   "wbAccounts.toast.checkinBatchSuccess": "{n} 个签到成功",
   "wbAccounts.toast.checkinBatchAlready": "{n} 个已签到",
@@ -478,6 +482,7 @@ export const zh = {
   "wbAccounts.toast.batchTokenDone": "凭据续期完成",
   "wbAccounts.toast.batchTokenFail": "凭据续期失败",
   "wbAccounts.toast.batchTokenRenewed": "已续期 {n} 个",
+  "wbAccounts.toast.batchTokenClientOwned": "客户端保活 {n} 个",
   "wbAccounts.toast.batchTokenRelogin": "需重新登录 {n} 个",
   "wbAccounts.toast.batchTokenFailed": "续期失败 {n} 个",
   "wbAccounts.toast.completeSelectedNone": "所选账号都没有可完成的任务",

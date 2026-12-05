@@ -315,15 +315,6 @@ pub fn write_account_to_auth_file_for(region: Region, acc: &Value) -> Result<(),
     }
 
     let existing = read_auth_file_for(region).unwrap_or_else(|| json!({}));
-    eprintln!(
-        "[auth] write_account: existing is_object={} allAccounts_len={}",
-        existing.is_object(),
-        existing
-            .get("allAccounts")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0)
-    );
     let all_accounts = existing
         .get("allAccounts")
         .cloned()

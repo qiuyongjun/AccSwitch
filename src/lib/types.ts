@@ -32,6 +32,17 @@ export interface AccountMeta {
   needsRelogin: boolean;
   needsReloginReason: string | null;
   /**
+   * 本次刷新**没有联网**的原因 —— 只有「客户端当前登录的那个账号」会出现。
+   *
+   * 该账号的刷新权只归客户端：本工具若也去刷，refresh token 是一次性轮换凭证，
+   * 要么让客户端手里的那一代失效、要么把客户端换成我们这条会话
+   * （`docs/specs/DECISIONS.md` D57）。有值时前端应把「已续期」换成
+   * 「由客户端保活」的措辞，`refreshAdopted` 说明有没有抄到客户端更新的一代。
+   */
+  refreshSkipped?: "client_owned" | null;
+  /** 跳过刷新时：是否已把客户端手里更新的一代抄回账号库。 */
+  refreshAdopted?: boolean;
+  /**
    * 用户自填备注（例如「DS4.1 额度 · 10/03 解禁」）。
    *
    * 后端**原样透传**：未设置时为 `null` 或缺失，前端按「有值才渲染」处理。
