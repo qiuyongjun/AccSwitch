@@ -9254,13 +9254,17 @@ check("★ Qoder 签到展示态：不可签到独立成态，区域级未开放
      `ok:false` 之后（菜单会说「读取失败」）⇒ 本条变红。 */
   const page = readCode("src/pages/QoderAccountsPage.tsx");
   const card = readCode("src/components/qoder/qoder-account-card.tsx");
+  /* ★ 2026-12-05：签到取值口径（`checkinDisplayOf` / `checkinStateOf` / `checkinSkipClaim`）
+     搬到 `useQoderCheckinModel`（纯派生层）—— 判据跟着**实现所在**走；
+     锚点文本与顺序断言一条没改，`runCheckin` 侧的断言仍钉页面。 */
+  const checkinModel = readCode("src/lib/use-qoder-checkin-model.ts");
 
-  const displayStart = page.indexOf("const checkinDisplayOf = useCallback(");
-  const displayEnd = page.indexOf("const checkinCampaignMissing = useCallback(");
+  const displayStart = checkinModel.indexOf("const checkinDisplayOf = useCallback(");
+  const displayEnd = checkinModel.indexOf("const checkinCampaignMissing = useCallback(");
   if (displayStart < 0 || displayEnd <= displayStart) {
     throw new Error("找不到 `checkinDisplayOf` 的实现块");
   }
-  const display = page.slice(displayStart, displayEnd);
+  const display = checkinModel.slice(displayStart, displayEnd);
   const anchors = [
     'if (!entry) return checkinUnavailable ? "unavailable" : "unknown";',
     'if (entry.unavailable === true) return "unavailable";',
@@ -9279,12 +9283,13 @@ check("★ Qoder 签到展示态：不可签到独立成态，区域级未开放
     last = at;
   }
 
-  const stateStart = page.indexOf("function checkinStateOf(");
-  const stateEnd = page.indexOf("function renderAccountMenu(", stateStart);
+  const stateStart = checkinModel.indexOf("function checkinStateOf(");
+  /* 收尾锚点用返回体的第一项：`checkinStateOf` 内部本身就有 `return { kind: … }`。 */
+  const stateEnd = checkinModel.indexOf("    checkinEntryOf,", stateStart);
   if (stateStart < 0 || stateEnd <= stateStart) {
     throw new Error("找不到 `checkinStateOf` 的实现块");
   }
-  const stateOf = page.slice(stateStart, stateEnd);
+  const stateOf = checkinModel.slice(stateStart, stateEnd);
   const regionAt = stateOf.indexOf("if (entry.unavailable === true)");
   const unreadableAt = stateOf.indexOf('kind: "unreadable"');
   if (regionAt < 0) {
@@ -9318,10 +9323,10 @@ check("★ Qoder 签到展示态：不可签到独立成态，区域级未开放
 
   /* 批量：已知领取无效的账号**不发起 claim**（campaignMissing / 区域未开放）。
      `active === false` 但仍有活动（名额锁定）的一档必须保留尝试，不能一并跳过。 */
-  const skipStart = page.indexOf("const checkinSkipClaim = useCallback(");
+  const skipStart = checkinModel.indexOf("const checkinSkipClaim = useCallback(");
   if (skipStart < 0) throw new Error("缺少 `checkinSkipClaim` —— 批量仍会对无入口账号发写请求");
-  const skipEnd = page.indexOf("const checkinHintOf", skipStart);
-  const skip = page.slice(skipStart, skipEnd);
+  const skipEnd = checkinModel.indexOf("const checkinHintOf", skipStart);
+  const skip = checkinModel.slice(skipStart, skipEnd);
   if (!/entry\?\.unavailable === true/.test(skip) || !/checkinCampaignMissing\(account\)/.test(skip)) {
     throw new Error("`checkinSkipClaim` 没覆盖「区域未开放 / 上游未下发」两种确定无效");
   }
