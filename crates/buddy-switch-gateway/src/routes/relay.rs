@@ -41,6 +41,7 @@ use crate::timeutil;
 ///
 /// ⚠️ 这是 P12 T03（本地路由）加入的：**业务请求要复用同一条**换号/熔断逻辑，
 /// 而不是另写一份 —— `relay` 是「把请求送到上游」的**唯一实现**（见模块文档）。
+#[derive(Debug, Clone)]
 pub enum RelayKind {
     /// LLM：路径 `/v2/chat/completions`，头走 `build_chat_headers`，body 走 `chat_body_for`。
     Llm,
@@ -81,6 +82,7 @@ impl BizMethod {
 }
 
 /// 本轮中继的输入。
+#[derive(Clone)]
 pub struct RelayRequest {
     /// 归属域（由 API Key 决定，不接受客户端声明）。
     pub region: Region,
@@ -1479,6 +1481,95 @@ pub fn stream_sinks(
 mod tests {
     use super::*;
     use serde_json::json;
+
+
+    /// ★★ 配额判定必须读**请求带来的账本**，而不是 `state.key_usage`（2026-12-05 安全审计 P1）。
+    ///
+    /// 现场：统一网关的 Key 记在 `gateway_unified_key_usage.json`（`KeyActor::record_tokens`
+    /// 出口记账），而 relay 入口此前硬读产品线账本 ⇒ token 已用量恒为 0，上限永不触发。
+    ///
+    /// 可证伪（变异已验证）：把 `relay_inner` 的 `key_usage` 改回硬取 `state.key_usage` ⇒
+    /// ①号断言红，失败形态恰是修复前的缺陷（`NoCredential` 而不是 429）。
+    #[tokio::test]
+    async fn quota_verdict_reads_the_ledger_the_request_brings() {
+        use crate::GatewayConfig;
+        use crate::apikey::{KeyPolicy, QuotaMode, QuotaPeriod, QuotaUnit, ScopeMode};
+        use crate::key_usage::KeyUsageStore;
+
+        let home = std::env::temp_dir().join(format!(
+            "buddy-switch-relay-quota-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&home).expect("建隔离目录");
+        std::env::set_var(buddy_switch_core::modules::config::BUDDY_SWITCH_HOME_ENV, &home);
+
+        let state = GatewayState::new(GatewayConfig::default());
+        // 统一网关的账本：这把 Key 本周期已用 5000 token（上限 1000）。
+        // state 自带的 WB 账本恒空 —— 若判定读了它，就不会看到这 5000。
+        let unified = Arc::new(KeyUsageStore::new(home.join("gateway_unified_key_usage.json")));
+        unified.record_tokens("uni-1", 5000, QuotaPeriod::None, timeutil::now_ms());
+
+        let policy = KeyPolicy {
+            quota_mode: QuotaMode::Limited,
+            quota_limit: 1000,
+            quota_unit: QuotaUnit::Token,
+            quota_period: QuotaPeriod::None,
+            scope_mode: ScopeMode::All,
+            scope_accounts: Vec::new(),
+            scope_groups: Vec::new(),
+        };
+        let base = RelayRequest {
+            region: Region::Cn,
+            kind: RelayKind::Llm,
+            model: "test-model".to_string(),
+            prepared_body: "{}".to_string(),
+            sanitized: false,
+            conversation_request_id: "turn-1".to_string(),
+            conversation_id: None,
+            trace_id: None,
+            key_policy: Some(policy),
+            key_id: Some("uni-1".to_string()),
+            key_usage: None,
+        };
+
+        // ① 带**统一账本** ⇒ 判定必须读到 5000/1000 ⇒ 429。
+        let with_ledger = RelayRequest {
+            key_usage: Some(unified.clone()),
+            ..base.clone()
+        };
+        let failure = match relay(&state, with_ledger).await {
+            Err(failure) => failure,
+            Ok(_) => panic!("超限必须拒绝，不应进入换号循环"),
+        };
+        match failure.error {
+            GatewayError::KeyQuotaExceeded {
+                used,
+                limit,
+                unit,
+                period,
+            } => {
+                assert_eq!(used, 5000, "used 必须来自统一账本");
+                assert_eq!(limit, 1000);
+                assert_eq!(unit, QuotaUnit::Token);
+                assert_eq!(period, QuotaPeriod::None);
+            }
+            other => panic!("应报配额超限，实际：{other:?}"),
+        }
+
+        // ② 阴性对照：**不带**账本（回落 state 的 WB 账本，恒空）⇒ 不得判超限
+        //    （会继续走到选号，因账号库为空而以 no_credential 档失败）。
+        //    若这条红，说明判定读了统一账本之外的另一份 —— 口径仍然错位。
+        let without_ledger = RelayRequest { key_usage: None, ..base };
+        let failure = match relay(&state, without_ledger).await {
+            Err(failure) => failure,
+            Ok(_) => panic!("空池必然失败"),
+        };
+        assert!(
+            !matches!(failure.error, GatewayError::KeyQuotaExceeded { .. }),
+            "WB 账本为空 ⇒ 不得判配额超限；实际：{:?}",
+            failure.error
+        );
+    }
 
     #[test]
     fn realm_mapping_covers_both_regions() {

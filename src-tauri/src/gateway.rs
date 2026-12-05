@@ -99,3 +99,73 @@ impl GatewayRuntime {
         *self.host.lock().unwrap() = host;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// ★★ 并发 `apply` 必须在 [`GatewayRuntime::apply_lock`] 后**串行**（2026-12-05 安全审计 P2）。
+    ///
+    /// 现场形态：两条并发 `apply` 各自 `mem::take` 宿主（后者拿到的是空宿主）、各自起监听、
+    /// 分别放回 —— 后放回者把先放回者的监听句柄**整体覆盖**，先启动成功的网关就此停止。
+    ///
+    /// ## 为什么判据是「闸门被占时 apply 必须等待」而不是「并发跑完看结果」
+    ///
+    /// 「并发跑两把 apply 再看谁活着」在 Windows 上**测不住**：mio 的 listener 默认带
+    /// SO_REUSEADDR，两个宿主可以同时绑同一端口且都「成功」，外部连接仍然通 ——
+    /// 竞态的可见症状（哪个句柄被 Drop）无法从端口行为区分。而「闸门被占时必须等待」
+    /// 是串行化的**充要机械保证**：锁在 ⇒ 不会有两把宿主同时在飞 ⇒ 互不覆盖。
+    ///
+    /// 可证伪（变异已验证）：删掉 `apply` 里的 `let _serial = …` ⇒ 被占闸门期间 apply
+    /// 照样完成 ⇒ 第一条断言红。
+    #[tokio::test]
+    async fn apply_waits_while_the_apply_lock_is_held() {
+        // 隔离 home：即使闸门意外失效、apply 真的跑起来，也不许读写真实 `~/.buddy-switch/`。
+        let home = std::env::temp_dir().join(format!(
+            "accswitch-apply-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).expect("建隔离目录");
+        std::env::set_var(buddy_switch_core::modules::config::BUDDY_SWITCH_HOME_ENV, &home);
+        // enabled=false：万一锁失效，apply 也只会走到「未启用即返回」，不真的绑端口。
+        std::fs::create_dir_all(home.join(".buddy-switch")).expect("建 store 目录");
+        std::fs::write(
+            home.join(".buddy-switch").join("gateway_config.json"),
+            r#"{"enabled":false}"#,
+        )
+        .expect("写隔离配置");
+
+        let runtime = GatewayRuntime::new();
+
+        // ① 占住写闸门 ⇒ 并发的 apply 必须等待，100ms 内不得完成。
+        {
+            let _gate = runtime.apply_lock.lock().await;
+            let raced = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                runtime.apply(),
+            )
+            .await;
+            assert!(
+                raced.is_err(),
+                "闸门被占用时 apply 不得完成 —— 串行化失效（apply_lock 被移除？）"
+            );
+        }
+
+        // ② 阴性对照：闸门释放后 apply 必须能完成（enabled=false ⇒ Ok(None)）。
+        let finished = tokio::time::timeout(
+            std::time::Duration::from_millis(1000),
+            runtime.apply(),
+        )
+        .await;
+        match finished {
+            Err(_) => panic!("闸门释放后 apply 应能完成"),
+            Ok(Err(error)) => panic!("隔离配置下 apply 不应报错：{error}"),
+            Ok(Ok(addr)) => assert_eq!(addr, None, "enabled=false ⇒ 不启动监听"),
+        }
+    }
+}
