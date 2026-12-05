@@ -1038,6 +1038,27 @@ async fn models_ids(app: &axum::Router, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// 从 id 列表里挑出**影子条目**：`X-max` **且** `X` 本身也在清单里。
+///
+/// ## 为什么判据不是「凡 `-max` 结尾即影子」（2026-12-05 修）
+///
+/// 改造前这条断言写的是「除 `qwen3.8-max` 外，任何 `-max` 都算影子」。但
+/// **客户端清单里本来就有官方 `-max` 模型**（`qwen3.8-max`、`qwen4-max`：它们是
+/// 独立的模型，不是 `qwen4` 的变体记录）。于是本地装了新客户端就红 —— 而生产逻辑
+/// 并没有回退：网关确实一个模型只出一条。
+///
+/// 影子的**真实形态**是「同一个模型出现两条：`X` 与 `X-max`」——
+/// `payload` 里的 Max Mode 曾按基名复制一条。判据必须钉这个形态，而不是钉后缀。
+fn shadow_ids(ids: &[&str]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| {
+            id.strip_suffix("-max")
+                .is_some_and(|base| ids.contains(&base))
+        })
+        .map(|id| (*id).to_string())
+        .collect()
+}
+
 /// ★ Max Mode 的对外表现（issue #53 三版）：清单里**一个模型只有一条记录**，
 /// 不再有 `<模型>-max` 影子条目；窗口数字来自官方目录（本用例没有目录缓存 ⇒
 /// 回落到客户端清单，只验「不虚报、不产生影子 id」这两条硬约束）。
@@ -1058,10 +1079,10 @@ async fn max_mode_has_no_shadow_ids() {
         ids.contains(&"glm-5.3"),
         "静态兜底清单必须有 glm-5.3：{ids:?}"
     );
+    let shadows = shadow_ids(&ids);
     assert!(
-        !ids.iter()
-            .any(|id| id.ends_with("-max") && *id != "qwen3.8-max"),
-        "不得出现 `-max` 影子条目：{ids:?}"
+        shadows.is_empty(),
+        "出现 `<模型>-max` 影子条目（基名同时在场）：{shadows:?}；全量清单：{ids:?}"
     );
     let glm = rows.iter().find(|row| row["id"] == "glm-5.3").unwrap();
     // CI 里没有 Trae 客户端库 ⇒ 走静态兜底（窗口 = 兜底常量）；本地有客户端时是 200k。
@@ -1072,6 +1093,27 @@ async fn max_mode_has_no_shadow_ids() {
     );
 
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// ★ 影子判据本身必须能区分「官方 `-max` 模型」与「`X` + `X-max` 的重复记录」。
+///
+/// 可证伪：把 `shadow_ids` 改回「凡 `-max` 结尾即影子」⇒ 第一条断言红
+/// （`qwen4-max` 单独在场时会被误判）。
+#[test]
+fn shadow_rule_distinguishes_standalone_max_models_from_duplicates() {
+    // 官方 `-max` 模型：基名不在清单里 ⇒ 不是影子。
+    assert!(shadow_ids(&["qwen4-max", "qwen3.8-max", "glm-5.3"]).is_empty());
+    // 真实影子形态：`X` 与 `X-max` 同时在场。
+    assert_eq!(
+        shadow_ids(&["glm-5.3", "glm-5.3-max", "kimi-k3"]),
+        vec!["glm-5.3-max".to_string()]
+    );
+    // 多条同时出现时全部报出（不只看第一条）。
+    assert_eq!(
+        shadow_ids(&["a", "a-max", "b", "b-max"]),
+        vec!["a-max".to_string(), "b-max".to_string()]
+    );
+    assert!(shadow_ids(&[]).is_empty());
 }
 
 /// ★★ P11 **路由级**端到端：被禁用的模型**真的**不在 `/v1/models`，且**真的**被调用拒绝（403）。
