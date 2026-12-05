@@ -35,6 +35,14 @@ const path = require("path");
 
 const ROOT = path.resolve(__dirname, "..");
 const API_TS = path.join(ROOT, "src", "lib", "api.ts");
+/**
+ * 命令面实现所在的目录（2026-12-05 起 `api.ts` 只作 barrel，业务动作拆进 `api/*.ts`）。
+ *
+ * 判据必须读**全部**这些文件：`call("<cmd>")` 与 `ROUTES` 条目分散在不同文件里，
+ * 只读 `api.ts` 会让第 1/2/3/8 条校验全部「查不到 ⇒ 报缺」或更糟：**静默漏检**。
+ * 顺序固定（目录内按文件名排序）以保证报错稳定。
+ */
+const API_DIR = path.join(ROOT, "src", "lib", "api");
 const SCREENSHOT_DEMO_TS = path.join(ROOT, "src", "lib", "screenshot-demo.ts");
 const SERVER_RS = path.join(ROOT, "crates", "buddy-switch-server", "src", "api.rs");
 const TAURI_LIB_RS = path.join(ROOT, "src-tauri", "src", "lib.rs");
@@ -230,6 +238,23 @@ const HOST_COMMAND_FILES = [TAURI_COMMANDS_RS, SERVER_RS];
 /** 读文件并去掉可能存在的 UTF-8 BOM。 */
 function read(file) {
   return fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+}
+
+/**
+ * `api.ts` + `api/*.ts` 的合并文本（**命令面判据的唯一读取入口**）。
+ *
+ * 为什么不是「只读 api.ts」：拆分后 barrel 只剩 re-export，`call("…")`、`ROUTES` 条目、
+ * `DEMO_READ_COMMANDS` 分居不同文件。缺任一文件都会让下面的提取函数得到不完整集合，
+ * 最坏形态是「抛错」被看见，次坏形态是**漏检一条命令**而构建照绿。
+ */
+function readApiSources() {
+  const sources = [read(API_TS)];
+  if (fs.existsSync(API_DIR)) {
+    for (const name of fs.readdirSync(API_DIR).filter((n) => n.endsWith(".ts")).sort()) {
+      sources.push(read(path.join(API_DIR, name)));
+    }
+  }
+  return sources.join("\n");
 }
 
 /**
@@ -568,7 +593,7 @@ function serverReadsScope(serverRs) {
 }
 
 function main() {
-  const apiTs = read(API_TS);
+  const apiTs = readApiSources();
   const screenshotTs = read(SCREENSHOT_DEMO_TS);
   const serverRs = read(SERVER_RS);
   const libRs = read(TAURI_LIB_RS);

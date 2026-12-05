@@ -28,6 +28,9 @@ const path = require("node:path");
 const ts = require("typescript");
 
 const ROOT = path.resolve(__dirname, "..");
+/** 命令面拆分的两个落点（见 `readApiSources`）：barrel 与业务动作目录。 */
+const API_TS_REL = "src/lib/api.ts";
+const API_DIR_REL = "src/lib/api";
 
 /**
  * 只被 hook 用到的包 —— 给**空桩**，避免为了测一个纯函数拉起整个 React 运行时。
@@ -1469,7 +1472,27 @@ check("★ TraeProgram.label 不得作为裸 React 子节点（必须经 display
  */
 
 /** 读源码并**剥注释**（锚必须只落在代码上，避免匹配到注释里的反例）。 */
+/**
+ * `api.ts` + `api/*.ts` 的合并原文（**命令面判据的唯一读取入口**）。
+ *
+ * 2026-12-05 起 `api.ts` 只是 barrel：`ROUTES` 留在 `api.ts`（`extractRoutes` 靠
+ * `const ROUTES` 锚点），而业务动作的 `call("…")` 与导出函数拆进 `api/*.ts`。
+ * 只读 `api.ts` 会得到「ROUTES 有、调用点没有」的不完整视图 ⇒ 本文件的十来条
+ * 「四处接线」断言会集体误判。顺序固定（目录内按文件名排序）以保证报错稳定。
+ */
+function readApiSources() {
+  const sources = [fs.readFileSync(path.join(ROOT, API_TS_REL), "utf8")];
+  const dir = path.join(ROOT, API_DIR_REL);
+  if (fs.existsSync(dir)) {
+    for (const name of fs.readdirSync(dir).filter((n) => n.endsWith(".ts")).sort()) {
+      sources.push(fs.readFileSync(path.join(dir, name), "utf8"));
+    }
+  }
+  return sources.join("\n");
+}
+
 function readCode(rel) {
+  if (rel === API_TS_REL) return stripComments(readApiSources());
   return stripComments(fs.readFileSync(path.join(ROOT, rel), "utf8"));
 }
 
@@ -3768,7 +3791,7 @@ check("★ P5 §2.7 回收站已落：`account_restore` 必须存在 + 删除文
      ★ P6 T04（撤销 toast）依赖的 `account_restore` **现已存在** ⇒ 解锁。故 `undo-toast.ts`
        由「**不得存在**」**反转为「必须存在」**（反向护栏在事实变化时反转，与 P5 本条同一模式）。
        撤销 toast 的**实质保证**（真撤销 / 不假承诺 / 失败不静默）在下方「P6 T04」一组断言里守。 */
-  const apiCode = fs.readFileSync(path.join(ROOT, "src/lib/api.ts"), "utf8");
+  const apiCode = readApiSources();
   if (!/account_restore|accountRestore/.test(apiCode)) {
     throw new Error("api.ts 缺 `account_restore` —— P5 回收站后端未接线（软删除无恢复入口 = 中间态）");
   }
@@ -7630,7 +7653,7 @@ check("★ C1 双通道形状一致：`import_backup` 的 only_scopes 两侧都�
       throw new Error(`${label} 的 import_backup 没有接 only_scopes —— 双通道形状漂移`);
     }
   }
-  const api = fs.readFileSync(path.join(ROOT, "src/lib/api.ts"), "utf8");
+  const api = readApiSources();
   if (!/onlyScopes:\s*\[\.\.\.onlyScopes\]/.test(api)) {
     throw new Error("`api.ts::importBackup` 没有把 onlyScopes 放进载荷");
   }
