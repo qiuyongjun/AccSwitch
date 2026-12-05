@@ -1076,41 +1076,49 @@ loading toast —— 之前整个过程只有一枚忙态，慢的时候（上�
 - **选反方案的代价**：维持「请先退出客户端」⇒ Qoder 的换号永远是三步骤，且用户不知道自己
   该在什么时候退、退完要不要再开；只加文案不加关闭能力，等于把成本留在用户身上。
 
-### D57 「同一个账号」按 **uid + region** 判，不按域名字符串判 —— ✅ **已落地（2026-12-04）**
+### D57 客户端当前登录的账号：**按 uid+region 认、只读不写** —— ✅ 已落地（2026-12-04 ~ 12-05）
 
-**结论**：`refresh.rs` 的 `AuthFileSession::matches_account` 改为「`uid` 相同 +
-认证文件里的凭据域属于目标 region + 账号记录里的域不属于**另一个** region」，
-不再要求 `account.domain` 与 `auth.domain` 字符串相等。
+**结论**（三条配套生效）：
 
-**理由**：账号库里的 `domain` 是 **API 域**（CN 实测 `www.codebuddy.cn`，取自
-`region_spec(..).billing_base`），而认证文件的 `auth.domain` 是 **凭据域**
-（CN 实测 `www.workbuddy.cn`）。两者本来就不是同一个字符串 ⇒ 旧判定对**所有真实 CN 账号**
+1. **认账号按 uid + region，不按域名字符串**：`AuthFileSession::matches_account` 只要求
+   uid 相同 + 文件里的凭据域属于目标 region + 账号记录里的域不属于**另一个** region。
+2. **同一个账号只允许一个刷新者**：客户端当前登录的那个账号，本工具**只读不写** ——
+   读 = 把客户端手里更新的一代抄回账号库；不写 = **不联网刷新、不回写认证文件**。
+3. **每一步都留痕**：adopt / 回写 / 跳过各自把结果码写进运行日志（`~/.buddy-switch/logs/`）。
+
+**理由一：域判定曾把整段逻辑判成死代码。** 账号库的 `domain` 是 **API 域**
+（CN 实测 `www.codebuddy.cn`，取自 `region_spec(..).billing_base`），认证文件的
+`auth.domain` 是 **凭据域**（`www.workbuddy.cn`）。按字符串相等比 ⇒ 对所有真实 CN 账号
 恒为假 ⇒ `adopt_newer_auth_file_session` 与 `sync_refreshed_account_to_auth_file`
-**双双静默 return**，「双向同步」是一段看起来在工作、实际从未执行的死代码：
+**双双静默 return**：v2026.12.21124 的「双向同步」上线了但从未执行。
 
-| 时刻 | 事件 |
+| 时刻（2026-12-04） | 事件 |
 |:--|:--|
-| 12-02 | v2026.12.21124 上线「与官方 auth 文件双向同步令牌」 |
-| 12-04 20:02:57 | 本工具刷新成功；`sync_refreshed_account_to_auth_file` 被域判定拦下，**没回写** |
-| 12-04 20:03:11 | 客户端启动，读到的是**上一代**凭据 |
-| 12-04 20:35:48 | 客户端拿旧 RT 去刷 ⇒ `invalid_grant: refresh token revoked`（HTTP 401）⇒「登录已失效」 |
+| 20:02:57 | 本工具刷新成功；回写被域判定拦下（没写） |
+| 20:03:11 | 客户端启动，读到**上一代**凭据 |
+| 20:35:48 | 客户端拿旧 RT 去刷 ⇒ `invalid_grant: refresh token revoked` ⇒ 弹「登录已失效」 |
+| 20:35:50 | 客户端 `auth:logout` ⇒ 同 sid 整条会话作废，本工具的令牌陪葬 |
 
-现场证据：客户端 `logout-origin.json` 记 `reason=session_expired` /
-`trigger=renderer.auth_expired`；本工具账号库同一时刻落的是
-`刷新失败(code=12153): … refresh token revoked (http 401)`；两边 JWT 的 `sid` 同为
-`f6d22a0c-…` —— 同一条会话，客户端一 `auth:logout`，本工具手里的「新」令牌陪葬。
+**理由二：把域判定修好之后，仍然不能让两边都刷。** refresh token 是一次性轮换凭证，
+我们刷完只有两条路，两条都坏：
 
-- **定了会动什么**：`matches_account` 增加 `region` 参数（两处调用点：adopt / 回写）；
-  用例 `session_matching_is_region_scoped_not_domain_literal` 按 region 断言，并把
-  「同 uid + API 域 vs 凭据域**必须**匹配」写成第一条 —— 它就是本次事故的根因。
-- **选反方案（继续按字符串比）的代价**：回写与收养继续是**死代码**，而它看起来是活的。
-  这比没有这段代码更坏：排障时会先假设「回写已经做了」，于是往上游、往风控那边查。
-- **安全边界不变**：跨 region 仍然拒绝（Global 凭据不得写进 CN），复用既有 `domain_matches`。
-- **残余风险（本版起真正生效）**：域判定修好后，`sync_refreshed_account_to_auth_file` 会**真的回写** ——
-  客户端运行中时，我们轮换 RT 并写文件，它内存里那份就成了「已轮换」。这条链成立的前提是
-  **客户端监听认证文件并在变更后重读**（其日志里确实是 `authentication.storage_changed` +
-  `AuthDoInitProbe` 重读）。若后续出现「客户端运行中周期性掉线」，回滚杠杆是把回写收窄为
-  「仅当客户端未运行时」，**而不是**把域判定改回字符串比较（那会再退化成死代码）。
+- **不写回** ⇒ 文件里是旧一代，客户端下次刷新被判「已轮换」→ 整条会话撤销（即上表）；
+- **写回** ⇒ 客户端被换成**我们这条会话**，等于替用户换了一次登录态。
+
+2026-12-05 的实测也印证了这一点：账号库的会话是 `32afc9fb…`、认证文件是 `4d4c5177…`，
+两边**已经分叉** —— 双写从未真正协调好。⇒ 这个账号的刷新权只归客户端一处。
+
+**理由三：没有日志就只能靠时间戳反推。** 12-04 / 12-05 两次排查都卡在「到底哪一步没发生」：
+判定不匹配、文件更旧、信封解不开、写回被并发护栏拦下 —— 四种完全不同的原因表现一模一样。
+
+- **定了会动什么**：`matches_account` 增 `region` 参数；新增 `AuthFileStep`（9 个结果码）
+  与 `AdoptOutcome`；`refresh_account_token_inner` 开头按 `step.is_same_account()` 分叉，
+  命中即 adopt-only 返回并写 `refresh_skipped="client_owned"`；保活新增 `status="skipped_client"`；
+  刷新成功 / 失败各写一行运行日志（含 adopt 结果、写回结果、文件会话前 8 位、`lastRefreshTime`）。
+- **代价（已知）**：当前账号的凭据新鲜度完全交给客户端。若文件里的令牌是加密信封且本机解不开，
+  我们抄不到、也不会去刷，该账号会随时间显示成「凭据已过期」，恢复方式是打开一次客户端。
+- **选反方案（两边都刷 + 回写）的代价**：把「同一账号两个刷新者」重新引入 —— 那正是
+  12-04 整条事故的根源。
 
 ---
 
