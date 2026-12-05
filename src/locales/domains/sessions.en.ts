@@ -97,6 +97,10 @@ export const en = {
   "sessions.sync.toast.retryFailed": "Retry failed only",
   "sessions.sync.toast.nothingToRetry": "Nothing left to retry after refresh (session state may have changed)",
   "sessions.sync.toast.error": "Sync request failed",
+  // ★ Region-switch boundary (2026-12-05 audit P2): the visible groups may still belong to
+  //   the previous region — syncing then would write A's session lines into B's replica files.
+  "sessions.region.changed":
+    "Region changed — the previous sync was cancelled. Please start again in the new region.",
 
   /* ★ P8 "resolve divergence" (overwrite-based unify, §3.15.2) — the **opposite** of the
      "safe sync" block above: sync is additive, this **overwrites** the other replicas and

@@ -113,6 +113,9 @@ export const zh = {
   "sessions.sync.toast.retryFailed": "只重试失败项",
   "sessions.sync.toast.nothingToRetry": "刷新后已无可重试的项（会话状态可能已变化）",
   "sessions.sync.toast.error": "同步请求失败",
+  // ★ 切区边界（2026-12-05 安全审计 P2）：列表里的副本组可能仍属于**上一个区域**，
+  //   此刻发出的同步会把 A 的会话行写进 B 的副本文件 ⇒ 一条都不发，如实说明。
+  "sessions.region.changed": "区域已切换，已取消上一次同步（请在新区域重新发起）",
 
   /* ★ P8「分歧处理」（覆盖式统一，§3.15.2）—— 与上面的「安全同步」**语义相反**：
      同步是加法（只追加），这里是**覆盖**（目标的分歧内容会被丢弃）。

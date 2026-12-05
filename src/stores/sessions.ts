@@ -96,7 +96,7 @@ function accountsFor(region: Region) {
  */
 let loadSequence = 0;
 
-export const useSessionsStore = create<SessionsState>((set) => ({
+export const useSessionsStore = create<SessionsState>((set, get) => ({
   region: null,
   groups: [],
   source: null,
@@ -108,7 +108,15 @@ export const useSessionsStore = create<SessionsState>((set) => ({
     /** 本次加载是否已被更新的 `load` 取代（取代后一律不再 set 任何状态）。 */
     const superseded = () => sequence !== loadSequence;
 
-    set({ loading: true, error: null });
+    /* ★ 切区：先把**上一个区域**的数据清掉（2026-12-05 安全审计 P2）。
+       不清的话，「加载中」那几百毫秒里列表仍是旧区域的副本组，而顶部区域选择器
+       已经是新区域 —— 用户对着 A 的会话点「同步」，写进的是 B 的副本文件。
+       同一区域刷新则**保留**（否则每次同步完都闪一下骨架）。 */
+    if (get().region !== region) {
+      set({ region: null, groups: [], source: null, loading: true, error: null });
+    } else {
+      set({ loading: true, error: null });
+    }
     try {
       const response = await api.listSessionReplicas(region);
       if (superseded()) return;

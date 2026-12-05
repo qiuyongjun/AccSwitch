@@ -61,6 +61,15 @@ export default function SessionsPage() {
   const loading = useSessionsStore((s) => s.loading);
   const error = useSessionsStore((s) => s.error);
   const load = useSessionsStore((s) => s.load);
+  /**
+   * 列表当前所属的 region（`null` = 正在切区 / 尚未加载）。
+   *
+   * ★ 与页面上的 `region` 不等 ⇒ 屏幕上的副本组**不属于**当前区域，此时任何写操作
+   * （同步 / 统一）都必须拒绝：`list_session_replicas` 按 region 分文件，拿 A 的
+   * 会话行去同步 B 的副本会写坏 B（2026-12-05 安全审计 P2）。
+   */
+  const loadedRegion = useSessionsStore((s) => s.region);
+  const regionReady = loadedRegion === region;
   const syncItems = useSessionsStore((s) => s.syncItems);
   const unifyItems = useSessionsStore((s) => s.unifyItems);
   /* 错误态「重试」的进行中态（按钮态，同 `syncBusy` 用 Loader2 的语言）。 */
@@ -137,6 +146,13 @@ export default function SessionsPage() {
    */
   async function runSync(items: SyncSessionReplicaItem[], groupKeys: string[]) {
     if (syncBusy || items.length === 0) return;
+    /* ★ 切区边界：`items` 可能来自**上一个区域**的副本组（切区瞬间 / toast 里的
+       「只重试失败项」在切区后才被点）。此刻写下去，A 的会话行会追加进 B 的副本文件，
+       而两份文件本应完全独立。区域不符 ⇒ 一条都不发，如实告诉用户。 */
+    if (useSessionsStore.getState().region !== region) {
+      toast.info(t("sessions.region.changed"));
+      return;
+    }
     setSyncBusy(true);
     setBusyGroupKeys(new Set(groupKeys));
     try {
@@ -237,6 +253,11 @@ export default function SessionsPage() {
    */
   async function runUnify(items: UnifySessionReplicaItem[], keepSessionId: string) {
     if (unifyBusy || items.length === 0) return;
+    // 与 `runSync` 同一条切区边界：覆盖式写入更不能跨区域发生。
+    if (useSessionsStore.getState().region !== region) {
+      toast.info(t("sessions.region.changed"));
+      return;
+    }
     setUnifyBusy(true);
     try {
       const response = await unifyItems(region, items);
@@ -318,7 +339,9 @@ export default function SessionsPage() {
           <Button
             size="default"
             variant="outline"
-            disabled={syncBusy}
+            /* ★ 切区未完成（`regionReady === false`）时不得同步：列表此刻属于旧区域
+               （或已清空），写下去会落到新区域的副本文件里。 */
+            disabled={syncBusy || !regionReady}
             data-sync-all="true"
             title={t("sessions.sync.hint")}
             onClick={syncAll}
