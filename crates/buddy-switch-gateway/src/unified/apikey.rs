@@ -150,8 +150,13 @@ impl UnifiedApiKeyRecord {
 ///
 /// 与 WB 那份一样**每次操作都读盘、无进程内缓存** —— 宿主的管理面与独立监听是两份实例，
 /// 缓存会让「刚创建的 Key」在另一份里看不见。
+///
+/// ★ 写操作持 [`Self::guard`]：整库读改写在并发 `touch` / `revoke` 交错时会互相覆盖
+/// （把已吊销的 Key 复活），与 WB 那份同一个缺陷，见 `crate::apikey::ApiKeyStore` 的文档。
 pub struct UnifiedApiKeyStore {
     path: PathBuf,
+    /// 写闸门（保护「整库读改写」这一段）。
+    lock: std::sync::Mutex<()>,
 }
 
 impl Default for UnifiedApiKeyStore {
@@ -163,7 +168,17 @@ impl Default for UnifiedApiKeyStore {
 impl UnifiedApiKeyStore {
     /// 使用指定文件（便于测试）。
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    /// 取写闸门（中毒视为可用）。
+    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn load(&self) -> Vec<UnifiedApiKeyRecord> {
@@ -235,6 +250,7 @@ impl UnifiedApiKeyStore {
         biz_namespace: Option<String>,
     ) -> Result<(UnifiedApiKeyRecord, String), String> {
         Self::validate_authorization(&namespaces, biz_namespace.as_deref())?;
+        let _guard = self.guard();
         let secret = uuid::Uuid::new_v4().simple().to_string(); // 32 hex
         let plaintext = format!("{UNIFIED_KEY_PREFIX}{secret}");
         let prefix = format!("{UNIFIED_KEY_PREFIX}{}", &secret[..4]);
@@ -264,7 +280,6 @@ impl UnifiedApiKeyStore {
         self.save(&records)?;
         Ok((record, plaintext))
     }
-
     /// 常量时间比较哈希；无效 / 不存在 / **已吊销** 一律 `None`。
     pub fn verify(&self, presented: &str) -> Option<UnifiedApiKeyRecord> {
         let presented = presented.trim();
@@ -284,7 +299,11 @@ impl UnifiedApiKeyStore {
     }
 
     /// 更新最近使用时间（60 秒节流，避免每个请求都写盘）。
+    ///
+    /// ★ 必须持写闸门：与 [`Self::revoke`] 交错时，本方法用旧快照整库覆盖会把
+    /// `revoked_at` 抹掉（已吊销的 Key 复活）。
     pub fn touch(&self, id: &str) {
+        let _guard = self.guard();
         let mut records = self.load();
         let now = core_config::now_ms();
         let mut changed = false;
@@ -306,13 +325,13 @@ impl UnifiedApiKeyStore {
         }
     }
 
-    /// 吊销（置 `revoked_at`，**不物理删除** —— 恢复是同一把 Key，客户端无需改配置）。
     /// 更新策略（配额 + 账号范围）。**不动** id / hash / 吊销态 / **命名空间授权**。
     ///
     /// ★ 命名空间不在这里改：它是「能访问哪些平台」，与配额是**两个维度**，
     /// 混进同一个更新入口会让「只改配额」的调用意外清掉授权。
     pub fn update_policy(&self, id: &str, policy: KeyPolicy) -> Result<(), String> {
         let policy = policy.normalized()?;
+        let _guard = self.guard();
         let mut records = self.load();
         let mut found = false;
         for record in records.iter_mut() {
@@ -334,7 +353,9 @@ impl UnifiedApiKeyStore {
         self.save(&records)
     }
 
+    /// 吊销（置 `revoked_at`，**不物理删除** —— 恢复是同一把 Key，客户端无需改配置）。
     pub fn revoke(&self, id: &str) -> Result<(), String> {
+        let _guard = self.guard();
         let mut records = self.load();
         if !records.iter().any(|record| record.id == id) {
             return Err("密钥不存在".to_string());
@@ -355,6 +376,7 @@ impl UnifiedApiKeyStore {
     ///
     /// 恢复的判据看**行为**（`verify` 重新通过），不是看字段被清。
     pub fn restore(&self, id: &str) -> Result<(), String> {
+        let _guard = self.guard();
         let mut records = self.load();
         match records.iter().find(|record| record.id == id) {
             None => return Err("密钥不存在".to_string()),
@@ -372,6 +394,7 @@ impl UnifiedApiKeyStore {
 
     /// 物理删除（**仅允许删除已吊销的** Key）。
     pub fn delete(&self, id: &str) -> Result<(), String> {
+        let _guard = self.guard();
         let mut records = self.load();
         let before = records.len();
         match records.iter().find(|record| record.id == id) {

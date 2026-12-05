@@ -106,16 +106,24 @@ pub async fn biz_for_region(
     这条路径没有上游 usage（业务代理的响应不是 LLM 流）⇒ token 口径对它天然无意义；
     但「这把 Key 被用了多少次」是事实，超限就该拒 —— 否则业务转发是配额的**绕过口**。 */
     if let Some(actor) = key.as_deref() {
-        if let Some(message) =
-            actor.check_quota_and_count(buddy_switch_core::modules::config::now_ms())
-        {
-            return json_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                serde_json::json!({
-                    "error": "key_quota_exceeded",
-                    "message": message,
-                }),
-            );
+        match actor.check_quota_and_count(buddy_switch_core::modules::config::now_ms()) {
+            Ok(None) => {}
+            Ok(Some(message)) => {
+                return json_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    serde_json::json!({
+                        "error": "key_quota_exceeded",
+                        "message": message,
+                    }),
+                );
+            }
+            // ★ 账本不可用 ⇒ fail-closed（与「没超限」严格区分）。
+            Err(error) => {
+                return json_response(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({ "error": "internal", "message": error }),
+                );
+            }
         }
     }
     // ★ E1：计一次「今日代理请求」。放在**鉴权之后、白名单校验之前** ——
@@ -158,6 +166,8 @@ pub async fn biz_for_region(
             trace_id: None,
             key_policy: key.as_ref().map(|actor| actor.policy.clone()),
             key_id: key.as_ref().map(|actor| actor.key_id.clone()),
+            // ★ 判定与出口记账必须同一份账本（统一网关的 Key 记在统一账本）。
+            key_usage: key.as_ref().map(|actor| actor.usage.clone()),
         },
     )
     .await;

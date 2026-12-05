@@ -367,6 +367,8 @@ async fn run(
             trace_id,
             key_policy: key.map(|actor| actor.policy.clone()),
             key_id: key.as_deref().map(|actor| actor.key_id.clone()),
+            // ★ 判定与出口记账必须同一份账本（统一网关的 Key 记在统一账本）。
+            key_usage: key.as_ref().map(|actor| actor.usage.clone()),
         },
     )
     .await

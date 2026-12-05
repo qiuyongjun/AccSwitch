@@ -110,6 +110,27 @@ pub struct RelayRequest {
     /// 用量账本的键（= Key id）。与 `key_policy` **同生同空**：
     /// 没带 Key 的调用（本地直连）两个都是 `None` ⇒ 不记账、不判配额。
     pub key_id: Option<String>,
+    /// ★ 配额判定要用的账本（2026-12-05 安全审计 P1）。
+    ///
+    /// ## 为什么必须随请求带进来（而不是一律用 `state.key_usage`）
+    ///
+    /// 记账有**两条**路径，它们必须落在**同一份账本**上：
+    ///
+    /// - 入口：`check_and_record`（请求数 / token 判定 + 计数）—— 此前硬编码
+    ///   `state.key_usage`，即**被转发到的产品线**的账本；
+    /// - 出口：`KeyUsageSink` / `KeyActor::record_tokens` —— 记在 **Key 自己所在的**
+    ///   账本（统一网关的 Key ⇒ `gateway_unified_key_usage.json`）。
+    ///
+    /// 统一网关把请求转发给 WB 中继时这两者不是同一份文件：
+    ///
+    /// ```text
+    /// 判定：读 WB 账本（这个 key_id 在上面的 token 计数恒为 0）
+    /// 记账：写统一账本（token 真的累加）
+    /// ⇒ Token 上限永远看不到已用量，超额请求持续放行
+    /// ```
+    ///
+    /// `None` ⇒ 回落 `state.key_usage`（产品线自己的 Key：两者本来就是同一份）。
+    pub key_usage: Option<std::sync::Arc<crate::key_usage::KeyUsageStore>>,
 }
 
 impl RelayRequest {
@@ -286,6 +307,13 @@ async fn relay_inner(
     if let Some(policy) = request.key_policy.as_ref() {
         let now = timeutil::now_ms();
         let key_id = request.key_id_for_policy();
+        // ★★ 账本必须与「出口记账」是**同一份**（2026-12-05 安全审计 P1）：
+        //   统一网关的 Key 记在统一账本（`KeyActor::record_tokens`），判定若读产品线账本
+        //   就永远看不到已用 token ⇒ 上限形同虚设。见 `RelayRequest::key_usage`。
+        let key_usage = request
+            .key_usage
+            .clone()
+            .unwrap_or_else(|| state.key_usage.clone());
         // ★★ 安全审计 P2-17：**判定与记账必须是同一个原子操作**，且**超限不记账**。
         //
         // 改造前是「`used_for` 判 → `record_request` 记 → 再判」—— 两个问题：
@@ -295,22 +323,36 @@ async fn relay_inner(
         //
         // `check_and_record` 本来就实现了正确口径（同一把锁、超限不记），
         // `KeyActor::check_quota_and_count` 也一直用它 —— 只有这条主路径是手写的两步版。
-        if let Some((used, limit, unit, period)) =
-            state.key_usage.check_and_record(&key_id, policy, now)
-        {
-            return Err(RelayFailure {
-                error: GatewayError::KeyQuotaExceeded {
-                    used,
-                    limit,
-                    unit,
-                    period,
-                },
-                // 配额拒绝发生在**选号之前** ⇒ 没有账号可报（与模型闸门短路同一形状）。
-                account: String::new(),
-                uid: String::new(),
-                upstream_message: String::new(),
-                sanitized: false,
-            });
+        //
+        // ★ 返回 `Result`：账本读/写失败 ⇒ `Err` ⇒ **本次请求失败**（fail-closed）。
+        //   改造前保存失败只 `eprintln!` 就放行，写盘一直失败时配额**永久失效**。
+        match key_usage.check_and_record(&key_id, policy, now) {
+            Ok(None) => {}
+            Ok(Some((used, limit, unit, period))) => {
+                return Err(RelayFailure {
+                    error: GatewayError::KeyQuotaExceeded {
+                        used,
+                        limit,
+                        unit,
+                        period,
+                    },
+                    // 配额拒绝发生在**选号之前** ⇒ 没有账号可报（与模型闸门短路同一形状）。
+                    account: String::new(),
+                    uid: String::new(),
+                    upstream_message: String::new(),
+                    sanitized: false,
+                });
+            }
+            Err(error) => {
+                return Err(RelayFailure {
+                    // 502：无法判定配额 ⇒ 不许可（不是「没超限」）。
+                    error: GatewayError::Internal(error),
+                    account: String::new(),
+                    uid: String::new(),
+                    upstream_message: String::new(),
+                    sanitized: false,
+                });
+            }
         }
     }
 
@@ -1711,6 +1753,7 @@ mod tests {
             // ★ issue #76：既有粘性测试都不带 Key ⇒ `None`（不判配额、不记账、不过滤）。
             key_policy: None,
             key_id: None,
+            key_usage: None,
         }
     }
 

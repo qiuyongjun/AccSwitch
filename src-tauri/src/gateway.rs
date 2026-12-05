@@ -29,14 +29,32 @@ pub fn shared_state() -> GatewayState {
 /// `gateway_status` 是**同步命令**，需要**同步**读 [`GatewayRuntime::is_running`] /
 /// [`GatewayRuntime::addr`]。为**不跨 `await` 持有 std 锁**，`apply` 先把
 /// [`GatewayHost`] **整体取出**（`mem::take`），在锁外 `await` 之后再放回。
+///
+/// ## ★ 为什么还要一把 `apply_lock`（2026-12-05 安全审计 P2）
+///
+/// 「取出 → `await` → 放回」本身**不可重入**：两条并发的 `apply`（例如保存配置的
+/// 命令与设置页的「重启监听」同时触发）会各自取走一个宿主 —— 第二个取到的是
+/// `mem::take` 留下的**空宿主** —— 各自起监听，然后分别放回：
+///
+/// ```text
+/// apply#1 取走 H1（含已启动的监听句柄）→ 启动中
+/// apply#2 取走 default（空）→ 启动出自己的监听 H2 → 放回 H2
+/// apply#1 放回 H1 ⇒ H2 被 Drop，刚启动成功的监听**随之停止**
+/// ```
+///
+/// 于是「启动成功」的回执与实际状态不一致。用一把**异步**互斥把整段串行化：
+/// 第二个 `apply` 在第一段放回之后才开始「取 → 启动 → 放回」。
 pub struct GatewayRuntime {
     host: Mutex<GatewayHost<WbGateway>>,
+    /// 串行化 `apply`（**必须跨 `await` 持有** ⇒ 用 `tokio::sync::Mutex`）。
+    apply_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for GatewayRuntime {
     fn default() -> Self {
         Self {
             host: Mutex::new(GatewayHost::new()),
+            apply_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -51,7 +69,10 @@ impl GatewayRuntime {
     ///
     /// **共享状态（E4）**：用 [`shared_state`] 起监听，使独立监听与管理面共享同一份
     /// 请求日志 / Key 库 / 目录缓存（`save_gateway_config` 会把配置同步写回该状态）。
+    ///
+    /// **串行**：并发调用会排队（见 [`GatewayRuntime`] 的竞态说明），不会互相覆盖宿主。
     pub async fn apply(&self) -> Result<Option<String>, String> {
+        let _serial = self.apply_lock.lock().await;
         let mut host = self.take_host();
         let result = host.start().await;
         self.put_host(host);

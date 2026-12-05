@@ -129,6 +129,34 @@ impl KeyUsageStore {
         }
     }
 
+    /// ★ 读账本并**区分三种状态**（判定路径用）：
+    ///
+    /// - 文件不存在 ⇒ 空账本（首次使用，正常）；
+    /// - 读不出来 / 解析失败 ⇒ `Err`（**损坏不能当成「用量为 0」**）；
+    /// - 正常 ⇒ 账本。
+    ///
+    /// ## 为什么不能沿用 [`Self::load`]（2026-12-05 安全审计 P2）
+    ///
+    /// `load` 是给**展示**用的：损坏时显示 0 不致命。但**判定**路径若也把损坏当成
+    /// 「本周期已用 0」，配额就会**永久失效** —— 文件坏一次，此后每个请求都被放行，
+    /// 而且没有任何提示。quota 是硬约束，损坏必须 fail-closed（502 + 可读原因）。
+    fn load_checked(&self) -> Result<BTreeMap<String, KeyUsage>, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|error| {
+                format!(
+                    "用量账本损坏，无法判定配额（{}）：{error}；\
+                     请检查该文件或删除后重建（已用计数会归零）",
+                    self.path.display()
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(error) => Err(format!(
+                "读取用量账本失败，无法判定配额（{}）：{error}",
+                self.path.display()
+            )),
+        }
+    }
+
     fn save(&self, usage: &BTreeMap<String, KeyUsage>) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -209,19 +237,30 @@ impl KeyUsageStore {
     /// - 已超限 ⇒ **不记这一笔**（请求被拒，不该计入），返回超限详情。
     ///
     /// 于是「恰好 limit 个请求通过」是**可保证**的（不是「大约」）。
+    ///
+    /// ## ★ fail-closed（2026-12-05 安全审计 P2）
+    ///
+    /// 账本读不出 / 解析失败 / **写盘失败** ⇒ 返回 `Err`，调用方必须让本次请求失败。
+    /// 改造前这两处都只 `eprintln!` 然后**放行**：写盘一直失败时分母永远不增长，
+    /// 上限被持续突破且无人察觉。返回 `Err` 的语义是「无法判定 ⇒ 不许可」，
+    /// 与 `pool_busy` 同档（502/503、可重试），不是「没超限」。
+    #[allow(clippy::type_complexity)]
     pub fn check_and_record(
         &self,
         key_id: &str,
         policy: &crate::apikey::KeyPolicy,
         now_ms: i64,
-    ) -> Option<(
-        u64,
-        u64,
-        crate::apikey::QuotaUnit,
-        crate::apikey::QuotaPeriod,
-    )> {
+    ) -> Result<
+        Option<(
+            u64,
+            u64,
+            crate::apikey::QuotaUnit,
+            crate::apikey::QuotaPeriod,
+        )>,
+        String,
+    > {
         let _guard = self.guard();
-        let mut usage = self.load();
+        let mut usage = self.load_checked()?;
         {
             let counters = usage
                 .entry(key_id.to_string())
@@ -236,7 +275,7 @@ impl KeyUsageStore {
             } = crate::apikey::quota_verdict_for_policy(policy, used)
             {
                 // 超限：**不记账**（被拒的请求不该消耗额度）。
-                return Some((used, limit, unit, period));
+                return Ok(Some((used, limit, unit, period)));
             }
         }
         /* 未超限：**在同一份 `usage` 上**记账并落盘 —— 不重新 `load()`
@@ -255,10 +294,10 @@ impl KeyUsageStore {
                 counters.period_used = counters.period_used.saturating_add(1);
             }
         }
-        if let Err(error) = self.save(&usage) {
-            eprintln!("[gateway] 保存密钥用量失败: {error}");
-        }
-        None
+        self.save(&usage).map_err(|error| {
+            format!("保存用量账本失败，无法保证配额生效（已拒绝本次请求）：{error}")
+        })?;
+        Ok(None)
     }
 
     /// 查询某把 Key 在**指定口径**下的用量。
@@ -328,6 +367,7 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 if store
                     .check_and_record("k-concurrent", &policy, NOON)
+                    .expect("账本可写")
                     .is_none()
                 {
                     admitted.fetch_add(1, Ordering::Relaxed);
@@ -348,6 +388,51 @@ mod tests {
             10,
             "被拒的请求不该消耗额度（used 必须停在 limit）"
         );
+    }
+
+    /// ★★ 账本损坏 / 写盘失败 ⇒ **不许可**（fail-closed），不得当成「没超限」放行。
+    ///
+    /// 可证伪：把 `check_and_record` 改回「`load()` 失败给空表 / `save()` 失败只打日志」
+    /// ⇒ 两条断言都变红（返回 `Ok(None)` 即放行，配额在此后**永久失效**）。
+    #[test]
+    fn corrupt_ledger_fails_closed_instead_of_admitting() {
+        use crate::apikey::{KeyPolicy, QuotaMode, QuotaPeriod, QuotaUnit, ScopeMode};
+
+        let policy = KeyPolicy {
+            quota_mode: QuotaMode::Limited,
+            quota_limit: 10,
+            quota_unit: QuotaUnit::Request,
+            quota_period: QuotaPeriod::Daily,
+            scope_mode: ScopeMode::All,
+            scope_accounts: Vec::new(),
+            scope_groups: Vec::new(),
+        };
+
+        // 1) 损坏：文件在、但不是合法 JSON。
+        let store = temp_store();
+        std::fs::write(&store.path, "{ this is not json").expect("写坏账本");
+        let error = store
+            .check_and_record("k1", &policy, NOON)
+            .expect_err("损坏的账本必须拒绝，而不是当成 0 用量放行");
+        assert!(error.contains("损坏"), "错误应指明账本损坏：{error}");
+
+        // 2) 写盘失败：父目录是个**普通文件** ⇒ 建目录失败 ⇒ 保存失败。
+        let blocker = std::env::temp_dir().join(format!(
+            "buddy-switch-usage-blocker-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&blocker, "not a dir").expect("占位文件");
+        let broken = KeyUsageStore::new(blocker.join("usage.json"));
+        let error = broken
+            .check_and_record("k1", &policy, NOON)
+            .expect_err("保存失败必须拒绝本次请求");
+        assert!(
+            error.contains("保存") || error.contains("读取"),
+            "错误应指明账本不可写：{error}"
+        );
+
+        // 3) 正常账本不受影响（阴性对照）。
+        assert!(temp_store().check_and_record("k1", &policy, NOON).is_ok());
     }
 
     #[test]

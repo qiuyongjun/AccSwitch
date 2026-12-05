@@ -17,6 +17,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -420,7 +421,7 @@ impl KeyActor {
         }
     }
 
-    /// 配额判定 + 记一笔请求数。返回 `Some(文案)` = 已超限。
+    /// 配额判定 + 记一笔请求数。`Ok(Some(文案))` = 已超限；`Err` = 账本不可用（**不许可**）。
     ///
     /// ★ **原子**：走 `KeyUsageStore::check_and_record`（读-判-写同一把锁）。
     ///   原先「`used_for` 判 + `record_request` 记」是两步，并发下会同时通过判定，
@@ -428,11 +429,17 @@ impl KeyActor {
     ///
     /// ★ 超限时**不记这一笔**：配额是「允许多少次」，不是「尝试多少次」。
     ///   否则用户会看到 101/100 这种越界数字，且被拒的请求会持续抬高分母。
-    pub fn check_quota_and_count(&self, now: i64) -> Option<String> {
-        let (used, limit, unit, period) =
-            self.usage
-                .check_and_record(&self.key_id, &self.policy, now)?;
-        Some(
+    ///
+    /// ★ 账本读/写失败 ⇒ `Err`（fail-closed）。改造前把它当成 `None`（= 没超限）放行，
+    ///   写盘一直失败时配额**永久失效**（2026-12-05 安全审计 P2）。
+    pub fn check_quota_and_count(&self, now: i64) -> Result<Option<String>, String> {
+        let Some((used, limit, unit, period)) = self
+            .usage
+            .check_and_record(&self.key_id, &self.policy, now)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
             crate::error::GatewayError::KeyQuotaExceeded {
                 used,
                 limit,
@@ -440,7 +447,7 @@ impl KeyActor {
                 period,
             }
             .message(),
-        )
+        ))
     }
 
     /// 记 token（**拿不到用量就不记** —— 写 0 样本会让配额晚触发）。
@@ -477,14 +484,45 @@ impl KeyPolicy {
 }
 
 /// 读写 `gateway_keys.json` 的 Key 存储。
+///
+/// ## ★ 为什么每个写操作都要持 [`ApiKeyStore::lock`]（2026-12-05 安全审计 P1）
+///
+/// 所有写操作都是「整库 `load()` → 改 → 整库 `save()`」。没有互斥时，两条并发写
+/// （典型：请求线程的 [`ApiKeyStore::touch`] 回写 `last_used_at` 与用户点「吊销」的
+/// [`ApiKeyStore::revoke`]）会各自读到**同一份旧快照**，后写者整份覆盖先写者：
+///
+/// ```text
+/// touch 读到 revoked_at=None → revoke 写盘 revoked_at=Now → touch 写盘（旧快照）
+/// ⇒ 已吊销的 Key「复活」，且写入方全部返回成功
+/// ```
+///
+/// 这不是理论竞态：网关每个请求都可能 `touch`，而吊销是安全操作 —— 复活一把刚被吊销的
+/// Key 是本模块最不能接受的结果。故**写路径一律持锁**，读路径（[`Self::list`] /
+/// [`Self::verify`]）不持锁（它们不产生覆盖写）。
+///
+/// ⚠️ 锁是**进程内**的：桌面端与 WebUI 两个进程同时写仍有微秒级窗口（与
+/// `core::accounts_txn` 同样的取舍）—— 该场景没有真实使用路径（Key 管理面只在
+/// 独立监听/管理页操作，且 [`Self::load`] 每次读盘 ⇒ 看到的一定是最新内容）。
 pub struct ApiKeyStore {
     path: PathBuf,
+    /// 写闸门：保护「整库读改写」这一段（`Mutex` 不可重入，写操作**不得互相调用**）。
+    lock: Mutex<()>,
 }
 
 impl ApiKeyStore {
     /// 新建存储（不读取文件；每次操作实时读盘）。
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// 取写闸门（中毒视为可用：锁保护的是「写盘不互相覆盖」，不是共享内存的不变式）。
+    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn load(&self) -> Vec<ApiKeyRecord> {
@@ -504,6 +542,7 @@ impl ApiKeyStore {
 
     /// 生成 Key：明文 `sk-wb-` + 32 位 hex；返回 (记录, 明文)。明文仅此一次返回。
     pub fn create(&self, name: String, region: Region) -> (ApiKeyRecord, String) {
+        let _guard = self.guard();
         let secret = uuid::Uuid::new_v4().simple().to_string(); // 32 hex
         let plaintext = format!("sk-wb-{secret}");
         let prefix = format!("sk-wb-{}", &secret[..4]);
@@ -555,7 +594,11 @@ impl ApiKeyStore {
     }
 
     /// 更新最近使用时间（60 秒节流，避免每个请求都写盘）。
+    ///
+    /// ★ 必须持写闸门：与 [`Self::revoke`] 交错时，本方法用旧快照整库覆盖会把
+    /// `revoked_at` 抹掉（已吊销的 Key 复活）。
     pub fn touch(&self, id: &str) {
+        let _guard = self.guard();
         let mut records = self.load();
         let now = core_config::now_ms();
         let mut changed = false;
@@ -579,6 +622,7 @@ impl ApiKeyStore {
 
     /// 吊销（置 `revoked_at`，不物理删除）。
     pub fn revoke(&self, id: &str) -> Result<(), String> {
+        let _guard = self.guard();
         let mut records = self.load();
         let mut found = false;
         for record in records.iter_mut() {
@@ -599,6 +643,7 @@ impl ApiKeyStore {
     /// 已吊销的 Key 也允许改策略：恢复后新策略生效（用户常「先改好再恢复」）。
     pub fn update_policy(&self, id: &str, policy: KeyPolicy) -> Result<(), String> {
         let policy = policy.normalized()?;
+        let _guard = self.guard();
         let mut records = self.load();
         let mut found = false;
         for record in records.iter_mut() {
@@ -626,6 +671,7 @@ impl ApiKeyStore {
     /// 本方法同样**只接受已吊销**的 Key —— 对一把本来就能用的 Key「恢复」是空操作，
     /// 静默成功会让用户以为「刚才那把被吊销过、现在回来了」，而事实相反 ⇒ 明确报错。
     pub fn restore(&self, id: &str) -> Result<(), String> {
+        let _guard = self.guard();
         let mut records = self.load();
         let target_revoked = records
             .iter()
@@ -647,6 +693,7 @@ impl ApiKeyStore {
 
     /// 物理删除（仅允许删除**已吊销**的 Key）。
     pub fn delete(&self, id: &str) -> Result<(), String> {
+        let _guard = self.guard();
         let mut records = self.load();
         let before = records.len();
         let target_revoked = records
@@ -929,6 +976,41 @@ mod tests {
         let b = ApiKeyStore::new(path.clone());
         let (_, plaintext) = a.create("shared".to_string(), Region::Cn);
         assert!(b.verify(&plaintext).is_some(), "另一实例应能看到新建 Key");
+    }
+
+    /// ★★ 并发 `touch` 与 `revoke`：**已吊销的 Key 不得复活**（2026-12-05 安全审计 P1）。
+    ///
+    /// 可证伪：去掉 `touch` / `revoke` 的写闸门 ⇒ 两者各读一份旧快照，`touch` 后写
+    /// 把 `revoked_at` 整份抹回 `null` ⇒ 断言变红（多轮重复以提高命中率；修复后恒绿）。
+    #[test]
+    fn concurrent_touch_cannot_resurrect_a_revoked_key() {
+        for _ in 0..40 {
+            let store = std::sync::Arc::new(temp_store());
+            let (record, plaintext) = store.create("race".to_string(), Region::Cn);
+
+            let toucher = {
+                let store = store.clone();
+                let id = record.id.clone();
+                std::thread::spawn(move || store.touch(&id))
+            };
+            // 与 touch 的「读 → 写」交错执行。
+            store.revoke(&record.id).expect("吊销应成功");
+            toucher.join().expect("touch 不应 panic");
+
+            assert!(
+                store.verify(&plaintext).is_none(),
+                "touch 的整库回写不得抹掉 revoked_at（Key 复活）"
+            );
+            assert!(
+                store
+                    .list()
+                    .iter()
+                    .find(|item| item.id == record.id)
+                    .map(|item| item.revoked_at.is_some())
+                    .unwrap_or(false),
+                "落盘的 revoked_at 必须保留"
+            );
+        }
     }
 
     /* ─────────── 策略（issue #76）─────────── */

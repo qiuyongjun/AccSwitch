@@ -312,15 +312,20 @@ pub async fn chat_for_region(
     //   与 WB / Trae 同位置、同文案（复用 `GatewayError::KeyQuotaExceeded`）。
     if let Some(actor) = key.as_deref() {
         // 判定 + 请求数记账都在 `KeyActor` 里（四条产品线同一份实现）。
-        if let Some(message) =
-            actor.check_quota_and_count(buddy_switch_core::modules::config::now_ms())
-        {
-            return protocol_error(
-                protocol,
-                StatusCode::TOO_MANY_REQUESTS,
-                "key_quota_exceeded",
-                &message,
-            );
+        match actor.check_quota_and_count(buddy_switch_core::modules::config::now_ms()) {
+            Ok(None) => {}
+            Ok(Some(message)) => {
+                return protocol_error(
+                    protocol,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "key_quota_exceeded",
+                    &message,
+                )
+            }
+            // ★ 账本不可用 ⇒ fail-closed（与「没超限」严格区分）。
+            Err(error) => {
+                return protocol_error(protocol, StatusCode::BAD_GATEWAY, "internal", &error)
+            }
         }
     }
     let parsed: Value = match serde_json::from_slice(&body) {
