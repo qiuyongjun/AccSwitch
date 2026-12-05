@@ -48,10 +48,8 @@ import {
   KeyRound,
   Loader2,
   PackageSearch,
-  Plus,
   RefreshCw,
   ShieldAlert,
-  UserRound,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -84,7 +82,8 @@ import {
   qoderSourceLabel,
   type QoderCheckinDisplay,
 } from "@/components/qoder/qoder-account-card";
-import { QoderLocalSourceRow } from "@/components/qoder/qoder-local-source-row";
+import { QoderEmptyCard } from "@/components/qoder/qoder-empty-card";
+import { PastePatDialog } from "@/components/qoder/paste-pat-dialog";
 import { QoderOAuthDialog } from "@/components/qoder/qoder-oauth-dialog";
 import { ScopeChip, scopeLabel } from "@/components/scope-chip";
 import { SwitchProgressBanner } from "@/components/switch-progress-banner";
@@ -94,16 +93,12 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ClientlessStrip } from "@/components/clientless-notice";
-import { EmptyState } from "@/components/ui/empty-state";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import * as api from "@/lib/api";
 import type {
   CheckinStatusEntry,
   QoderAccountView,
   QoderCheckinRow,
   QoderCreditsRow,
-  QoderLocalSourcesView,
   QoderProgramStatus,
 } from "@/lib/api";
 import { accountSearchText } from "@/lib/account-search";
@@ -3546,141 +3541,3 @@ function QoderAccountsPanel({
 }
 
 /** 展示名走卡片模块的**唯一回落链**（页面、卡片、抽屉、toast 同一份）。 */
-
-/**
- * 首屏空态卡（「这个区域还没有账号」）。
- *
- * 照原型 `emptyBlock`（标题 / 说明 / 出口按钮），出口 = 「添加账号」抽屉；并附
- * **本机来源四态**（`missing / unreadable / empty / ready` 对应四种不同的用户动作：
- * 去装 / 去客户端重新登录 / 换个来源 / 直接导入 —— 压成一个「未检测到」就会给错引导）。
- * 失败信息也在这里兜底展示（工作台在首屏空态时会整块替换，含 notices 槽）。
- */
-function QoderEmptyCard({
-  error,
-  sources,
-  onAdd,
-  onReload,
-}: {
-  error: string;
-  sources: QoderLocalSourcesView | null;
-  onAdd: () => void;
-  onReload: () => Promise<void>;
-}) {
-  const t = useT();
-  const { busy, run } = useRefreshAction();
-  return (
-    <Card className="gap-0 py-0">
-      {error ? (
-        <div className="flex flex-wrap items-center gap-2.5 border-b px-4 py-3.5">
-          <ShieldAlert className="size-4 shrink-0 text-destructive" />
-          <div className="min-w-0 grow text-[12.5px]">{error}</div>
-          <Button size="sm" variant="outline" onClick={() => void run(() => onReload())} disabled={busy}>
-            {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-            {t("qoder.page.accounts.recheck")}
-          </Button>
-        </div>
-      ) : null}
-      <EmptyState
-        icon={UserRound}
-        title={t("qoder.page.accounts.empty.title")}
-        description={t("qoder.page.accounts.empty.description")}
-        action={
-          <Button onClick={onAdd}>
-            <Plus className="size-4" />
-            {t("qoder.page.accounts.empty.action")}
-          </Button>
-        }
-      />
-      {sources ? (
-        <div className="border-t">
-          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-4 pb-1 pt-3">
-            <span className="text-[12.5px] font-[550]">{t("qoder.page.accounts.empty.sources")}</span>
-            <span className="text-[11px] text-muted-foreground">
-              {t("qoder.page.accounts.import.description")}
-            </span>
-          </div>
-          {sources.sources.map((source) => (
-            <QoderLocalSourceRow key={source.kind} source={source} />
-          ))}
-        </div>
-      ) : null}
-    </Card>
-  );
-}
-
-/** 粘贴 PAT 弹层：前缀校验（`pt-`）在客户端先拦一道，导入走 `qoder_import_pat`。 */
-function PastePatDialog({
-  open,
-  onOpenChange,
-  scope,
-  onImported,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  scope: Scope;
-  onImported: () => void;
-}) {
-  const t = useT();
-  const [pat, setPat] = useState("");
-  const [error, setError] = useState("");
-  const [saving, setSaving] = useState(false);
-
-  async function submit() {
-    const value = pat.trim();
-    if (!value.startsWith("pt-")) {
-      setError(t("qoder.page.accounts.pat.invalid"));
-      return;
-    }
-    setError("");
-    setSaving(true);
-    try {
-      await api.qoderImportPat(scope, value);
-      toast.success(t("qoder.page.accounts.import.result", { imported: "1", updated: "0" }));
-      setPat("");
-      onOpenChange(false);
-      onImported();
-    } catch (e) {
-      setError(api.asError(e));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{t("qoder.page.accounts.pat.title")}</DialogTitle>
-          <DialogDescription>{t("qoder.page.accounts.pat.description")}</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-2">
-          <Label htmlFor="qoder-pat">PAT</Label>
-          <Input
-            id="qoder-pat"
-            value={pat}
-            onChange={(event) => {
-              setPat(event.target.value);
-              setError("");
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !saving) void submit();
-            }}
-            placeholder={t("qoder.page.accounts.pat.placeholder")}
-            className="font-mono text-[12.5px]"
-            spellCheck={false}
-          />
-          {error ? <div className="text-[11.5px] text-destructive">{error}</div> : null}
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
-            {t("qoder.page.accounts.pat.cancel")}
-          </Button>
-          <Button onClick={() => void submit()} disabled={saving || !pat.trim()}>
-            {saving ? <Loader2 className="size-4 animate-spin" /> : null}
-            {t("qoder.page.accounts.pat.action")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
