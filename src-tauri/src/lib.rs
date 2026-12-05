@@ -752,6 +752,12 @@ pub fn run() {
     app.run(|_app_handle, _event| {});
 }
 
+// 宿主层测试夹具（隔离 home + 串行化探针）：四条 `apply` 用例共用，避免 env 互相踩。
+// ⚠️ 必须留在**文件末尾**：`every_gateway_is_started_from_setup` 用「第一个
+// `#[cfg(test)]` 之前的部分」当生产代码，声明放在前面会把 setup 段一起截掉。
+#[cfg(test)]
+mod test_support;
+
 #[cfg(test)]
 mod tests {
     use super::*;
