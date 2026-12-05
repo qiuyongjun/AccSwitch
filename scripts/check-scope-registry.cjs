@@ -2434,11 +2434,14 @@ check("★ 积分刷新：单航班 · 全量时刻与任意请求时刻分离 �
   /* ★ 2026-11-16（spec §13）：首屏不得再依赖「区域快照一次成功」—— 缺读数的账号必须补一轮
      逐账号查询，否则「打开没有、刷新才有」会复发；而「本区域未开放签到」必须整批跳过。
      2026-11-19：补取收敛到三端共用的 `useCheckinStatusFill`，断言跟着搬到调用点与实现。 */
-  const fillStart = qoder.indexOf("useCheckinStatusFill({");
+  /* ★ 2026-12-05：签到域（读数状态 + 补取）搬到 `useQoderCheckin` —— 判据跟着实现走，
+     `enabled` / `fetchMap` / 共用在途记账三条锚点文本不变。 */
+  const qoderCheckin = readCode("src/lib/use-qoder-checkin-model.ts");
+  const fillStart = qoderCheckin.indexOf("useCheckinStatusFill({");
   if (fillStart < 0) {
     throw new Error("Qoder 首屏签到补取丢了 —— 区域快照全失败时卡片会一直停在「凭据可用」（spec §13）");
   }
-  const fillBlock = qoder.slice(fillStart, qoder.indexOf("});", fillStart));
+  const fillBlock = qoderCheckin.slice(fillStart, qoderCheckin.indexOf("});", fillStart));
   if (!/enabled: checkinLoaded && !checkinUnavailable/.test(fillBlock)) {
     throw new Error("首屏签到补取没排除「本区域未开放签到」—— 会白发 N 次必失败的请求（spec §13）");
   }

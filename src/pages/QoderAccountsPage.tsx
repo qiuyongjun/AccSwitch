@@ -81,7 +81,6 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { ClientlessStrip } from "@/components/clientless-notice";
 import * as api from "@/lib/api";
 import type {
-  CheckinStatusEntry,
   QoderAccountView,
   QoderCheckinRow,
   QoderCreditsRow,
@@ -129,17 +128,11 @@ import { useScope } from "@/lib/use-scope";
 import { useMediaQuery } from "@/lib/use-media-query";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { useCachedResource } from "@/lib/use-cached-resource";
-import { useCheckinStatusFill } from "@/lib/use-checkin-status-fill";
 import { useVisibleRevalidate } from "@/lib/use-visible-revalidate";
 import { useQoderDetailModel } from "@/lib/use-qoder-detail-model";
 import { useQoderCheckinModel } from "@/lib/use-qoder-checkin-model";
+import type { FailedItem } from "@/lib/use-qoder-checkin-model";
 
-
-/** 批量签到 / 批量刷新的失败项（`uid` 用于只重试失败项，`name` 用于展示）。 */
-interface FailedItem {
-  uid: string;
-  name: string;
-}
 
 /**
  * 额度 / 签到 / 程序位的**上次成功快照**（按作用域隔离）。
@@ -221,23 +214,6 @@ function QoderAccountsPanel({
    * 每条都带写入时刻 ⇒ 展示时必须补「上次读数 · N 分钟前」。
    */
   const [cachedCredits, setCachedCredits] = useState<Record<string, CachedQoderCredit>>({});
-  const [checkinRows, setCheckinRows] = useState<Record<string, QoderCheckinRow>>(
-    () => cachedEnrichment?.checkinRows ?? {},
-  );
-  /**
-   * 区域签到快照是否**本轮已经尝试过**（成功 / 失败都算）—— 抽屉的按需补取要等它落地，避免重复请求。
-   *
-   * ⚠️ 初值**不能**看 `enrichmentCache` 有没有条目（spec §11 的契约是「已尝试过」）。
-   * 快照缓存只代表「上次会话读到过」，不代表这一轮的区域请求已经回来：
-   * 拿它当 `true`，缓存里恰好没有某账号的签到行时，抽屉会立刻补发
-   * `qoder_checkin_status_map([uid])`，与在途的区域快照并发多打一轮上游。
-   * 缓存只用于 `credits` / `checkinRows` 的**初值占位**（上面两行）。
-   */
-  const [checkinLoaded, setCheckinLoaded] = useState(false);
-  /** 本区域签到通道是否未开放（`qoder_checkin_status.unavailable`）—— 菜单要如实说「未开放」。 */
-  const [checkinUnavailable, setCheckinUnavailable] = useState(
-    () => cachedEnrichment?.checkinUnavailable ?? false,
-  );
   /* 程序位状态（只读）：决定页脚程序位行、「当前登录」徽章与「切换到此账号」的可用性。 */
   const [programs, setPrograms] = useState<QoderProgramStatus[] | null>(
     () => cachedEnrichment?.programs ?? null,
@@ -336,24 +312,6 @@ function QoderAccountsPanel({
    * 其余在途账号的菜单项会显示成「可点」—— 那是在骗用户。
    */
   const [renewingUids, setRenewingUids] = useState<ReadonlySet<string>>(() => new Set());
-  /** 批量签到结果条（含失败项，可只重试失败项）。`null` = 不渲染。 */
-  /* 五档：成功数 / 不可签到 / **未到签到时间** / 失败 / 未处理（协作式取消后没发出的）。 */
-  const [checkinResult, setCheckinResult] = useState<{
-    /** 本次**真领到**的账号数（不含「今日已签、此前领过」那一档）。 */
-    okCount: number;
-    /** 确认今日已签、但本轮没有实际领取的账号数（此前在别处 / 更早领过）。 */
-    alreadyCount: number;
-    /** 本次**真领到**的额度合计（活动通道；只作展示，不参与成败判定）。 */
-    earned: number;
-    disabled: FailedItem[];
-    /** `disabled` 中由「上游未下发活动」构成的条数（等于总数才讲资格原因）。 */
-    disabledMissing: number;
-    /** 每日 10:00 窗口还没开 / 活动尚未刷新：跳过且不发起领取，既不是成功也不是失败。 */
-    notStarted: FailedItem[];
-    failed: FailedItem[];
-    unprocessed: FailedItem[];
-  } | null>(null);
-
   /** 失败态「重新检测」按钮的进行中态（操作进行中 ⇒ 按钮内 Loader2）。 */
   const { busy: refreshBusy, run } = useRefreshAction();
 
@@ -370,6 +328,33 @@ function QoderAccountsPanel({
    * 已发出的写请求仍会跑完（协作式取消），但它们的结果只属于原作用域，不回灌新页面。
    */
   const aliveRef = useRef(true);
+
+  /* ── 签到域：读数状态 + 取值口径 + 补取（`useQoderCheckinModel`） ──
+     「取数 / 签到」的动作（`loadEnrichment` / `runCheckin`）留在页面 ——
+     它们是「批量 + toast + reload」的编排；本 hook 持有读数与写入语义。 */
+  const {
+    checkinEntryOf,
+    checkinDisplayOf,
+    checkinCampaignMissing,
+    checkinSkipClaim,
+    checkinHintOf,
+    checkinStateOf,
+    setCheckinMap,
+    checkinResult,
+    setCheckinResult,
+    markCheckinWrite,
+    applySnapshot,
+    markAttempted,
+  } = useQoderCheckinModel({
+    scope,
+    t,
+    accounts,
+    detail,
+    aliveRef,
+    initialRows: cachedEnrichment?.checkinRows ?? {},
+    initialUnavailable: cachedEnrichment?.checkinUnavailable ?? false,
+  });
+
   useEffect(() => {
     aliveRef.current = true;
     return () => {
@@ -418,7 +403,8 @@ function QoderAccountsPanel({
       enrichmentCache.has(scope) &&
       Date.now() - (enrichmentFetchedAt.get(scope) ?? 0) < ENRICHMENT_FRESH_MS
     ) {
-      setCheckinLoaded(true);
+      /* 本轮快照没发，但「已尝试」的契约同样成立（补取不必等一个不会来的快照）。 */
+      markAttempted();
       return;
     }
 
@@ -466,16 +452,12 @@ function QoderAccountsPanel({
         if (!live()) return null;
         const next = Object.fromEntries(view.accounts.map((row) => [row.uid, row]));
         const unavailable = Boolean(view.unavailable);
-        /* ★ `checkinLoaded` 的契约是「本轮区域快照**已尝试过**」：成功与失败都要置位，
-           否则抽屉的按需补取会永远等一个不会来的快照。 */
-        setCheckinLoaded(true);
-        setCheckinRows(next);
-        setCheckinUnavailable(unavailable);
+        applySnapshot(next, unavailable);
         return { rows: next, unavailable };
       },
       () => {
         if (!live()) return null;
-        setCheckinLoaded(true);
+        markAttempted();
         return null;
       },
     );
@@ -534,8 +516,7 @@ function QoderAccountsPanel({
     if (!hasAccounts) {
       // 空库时清掉旧快照：切到另一个区域后残留上一个区域的额度 = 撒谎。
       setCredits({});
-      setCheckinRows({});
-      setCheckinUnavailable(false);
+      setCheckinMap({});
       setPrograms(null);
       setEnrichmentLoading(false);
       return;
@@ -739,131 +720,6 @@ function QoderAccountsPanel({
     })?.uid;
   })();
 
-  /**
-   * 逐账号签到状态（`qoder_checkin_status_map`）——**只覆盖被刷新过的账号**。
-   *
-   * 刻意不在进页面时全量拉：那要逐账号打上游（N 个账号 = N 次请求），
-   * 而 `qoder_checkin_status` 的区域快照足够画初值。用户点刷新才去问。
-   */
-  const [checkinMap, setCheckinMap] = useState<Record<string, CheckinStatusEntry>>({});
-
-  /* 签到状态的六个投影（读数 / 展示态 / 跳过判据 / tooltip / 菜单态）在
-     `useQoderCheckinModel` 里 —— 纯派生；页面仍持有三份读数与「取数 / 签到」的动作。 */
-  const {
-    checkinEntryOf,
-    checkinDisplayOf,
-    checkinCampaignMissing,
-    checkinSkipClaim,
-    checkinHintOf,
-    checkinStateOf,
-  } = useQoderCheckinModel({
-    accounts,
-    checkinMap,
-    checkinRows,
-    checkinUnavailable,
-    t,
-  });
-
-
-
-  /**
-   * 每个账号签到读数的**写入序号**：手动刷新 / 签到成功都算「已有更新的事实」，
-   * 让仍在途的自动补取作废 —— 旧响应晚到不得把「已签到」覆盖回「未签到」。
-   */
-  const checkinWriteSeq = useRef<Record<string, number>>({});
-  function markCheckinWrite(uid: string) {
-    checkinWriteSeq.current[uid] = (checkinWriteSeq.current[uid] ?? 0) + 1;
-  }
-
-  /**
-   * 抽屉打开时**补齐该账号的签到明细**（一次只读请求，按 uid 只发一次）。
-   *
-   * ★ 2026-10-29（用户报障「详情卡显示已签到（按本地台账），签到页签三格全是 —，每次都要手动刷新」）：
-   * 本地台账只能证明「今天签过」，没有今日积分 / 连签天数 / 累计积分 —— 那些只有上游知道；
-   * 区域快照（`checkinRows`）读取失败时也不会为账号留下 `ok` 行。WB 打开抽屉就查一次
-   * 该账号的签到状态，Qoder 此前没有这一拍 ⇒ 页签只能等用户点 ⟳。
-   *
-   * ⚠️ 只在**上游读数缺席**（台账兜底 / 读取失败 / 没有条目）时才发；失败**不写** map、
-   * 也**不记账** —— 「暂时读不到」不能被固化成结论，下次打开抽屉再试。
-   * ⚠️ 本区域未开放签到（`checkinUnavailable`）⇒ 不发：结论已知（不可签到），
-   * 逐账号再问一遍只会得到同一条区域原因。
-   * ⚠️ 在途期间用户手动刷新 / 签到成功 ⇒ 写入序号已前进，这份旧响应必须丢弃。
-   */
-  const checkinAutoFetched = useRef<Set<string>>(new Set());
-  const checkinAutoFetching = useRef<Set<string>>(new Set());
-  useEffect(() => {
-    if (!detail || !checkinLoaded || checkinUnavailable) return;
-    const uid = detail.uid;
-    const entry = checkinEntryOf(uid);
-    if (entry?.ok && entry.source !== "ledger") return;
-    if (checkinAutoFetched.current.has(uid) || checkinAutoFetching.current.has(uid)) return;
-    checkinAutoFetching.current.add(uid);
-    const seq = checkinWriteSeq.current[uid] ?? 0;
-    void api
-      .qoderCheckinStatusMap(scope, [uid])
-      .then((map) => {
-        const row = map[uid];
-        if (!aliveRef.current || !row?.ok) return;
-        checkinAutoFetched.current.add(uid);
-        if ((checkinWriteSeq.current[uid] ?? 0) !== seq) return;
-        setCheckinMap((prev) => ({ ...prev, [uid]: row }));
-      })
-      .catch(() => {
-        /* 后台补取失败不打扰：页签仍写「未知」并保留 ⟳；下次打开抽屉重试。 */
-      })
-      .finally(() => {
-        checkinAutoFetching.current.delete(uid);
-      });
-  }, [detail, checkinLoaded, checkinUnavailable, checkinEntryOf, scope]);
-
-  /**
-   * 首屏**补齐**：区域快照落地后，对**仍没有上游读数**的账号补一次逐账号查询。
-   *
-   * ★ 2026-11-16（用户报障「打开账号页默认没有签到状态，手点刷新才显示」）：
-   * 首屏唯一的上游来源是 `qoder_checkin_status` 的**区域快照**；它一次失败
-   * （冷启动的身份探测互相踩、上游限流、某账号 401）就会让整批卡片落回「凭据可用」
-   * 徽章 —— 而逐账号的 `qoder_checkin_status_map` 此前**只在你手点刷新时**才发
-   * （见 `checkinMap` 的注释）。于是「打开没有、刷新才有」成了固定观感。
-   * 这里把抽屉已有的补取口径（`checkinAutoFetched`）搬到首屏：只补**缺读数**的账号，
-   * 每个 uid 每次挂载只试一次，失败不记账、不打扰。
-   *
-   * 边界：
-   * - `checkinUnavailable`（本区域未开放签到）⇒ 整批跳过，不做 N 次必失败的请求；
-   * - 台账已给出「今日已签」的账号**不再补取**（`entry.ok` 已成立，卡片画得出结论）；
-   * - 与抽屉补取**共用同一份在途记账**（`checkinAutoFetching`）：补齐的那几秒里用户点开
-   *   抽屉，抽屉那条 effect 会据此跳过，不会对同一账号再打一次上游；
-   * - 在途期间用户手动刷新 / 签到成功 ⇒ 写入序号已前进，这份旧响应丢弃。
-   */
-  /* 三端共用同一份补取实现（`useCheckinStatusFill`）：分片 50、每账号每作用域一次、
-     失败静默、只合并 `ok:true`。Qoder 的额外语义通过回调保留：
-     · `checkinAutoFetching` —— 与抽屉补取共用「在途」记账，避免同一账号并发两轮；
-     · `checkinWriteSeq` —— 等响应回来期间若用户手动刷新 / 签到成功，这份旧响应丢弃；
-     · `checkinAutoFetched` —— 成功项记「已得」，抽屉以后不必再补。 */
-  const checkinFillSeq = useRef<Record<string, number>>({});
-  const qoderCheckinFillIds = useMemo(() => (accounts ?? []).map((account) => account.uid), [accounts]);
-  useCheckinStatusFill({
-    enabled: checkinLoaded && !checkinUnavailable,
-    ids: qoderCheckinFillIds,
-    scopeKey: scope,
-    needsFetch: (uid) => !checkinEntryOf(uid)?.ok,
-    fetchMap: (uids) => api.qoderCheckinStatusMap(scope, uids),
-    onFetchStart: (uids) => {
-      for (const uid of uids) {
-        checkinAutoFetching.current.add(uid);
-        checkinFillSeq.current[uid] = checkinWriteSeq.current[uid] ?? 0;
-      }
-    },
-    accept: (uid) => (checkinWriteSeq.current[uid] ?? 0) === (checkinFillSeq.current[uid] ?? 0),
-    onEntries: (entries) => {
-      for (const uid of Object.keys(entries)) checkinAutoFetched.current.add(uid);
-      setCheckinMap((prev) => ({ ...prev, ...entries }));
-    },
-    onFetchSettled: (uids) => {
-      /* 失败项**不**记 `checkinAutoFetched`：下次打开抽屉仍会单独试一次（与 §11 同口径）。 */
-      for (const uid of uids) checkinAutoFetching.current.delete(uid);
-    },
-    isStale: () => !aliveRef.current,
-  });
 
   /* ── 选择（照 Trae：全选只作用于**当前可见**的行） ── */
 
@@ -1673,7 +1529,9 @@ function QoderAccountsPanel({
     setQuickBusy("refresh");
     try {
       const ids = rows.map((row) => row.uid);
-      const [creditsResult, checkinResult, accountsResult] = await Promise.allSettled([
+      /* ⚠️ 局部名用 `checkinTask` 而不是 `checkinResult`：后者现在是签到域 hook 的
+         结果条 state（见 `useQoderCheckinModel`），同名会把「结果条」误读成「本轮快照」。 */
+      const [creditsResult, checkinTask, accountsResult] = await Promise.allSettled([
         api.qoderCredits(scope),
         api.qoderCheckinStatusMap(scope, ids),
         reload(),
@@ -1682,20 +1540,20 @@ function QoderAccountsPanel({
         setCredits(Object.fromEntries(creditsResult.value.accounts.map((row) => [row.uid, row])));
         rememberCredits(creditsResult.value.accounts);
       }
-      if (checkinResult.status === "fulfilled") {
-        for (const uid of Object.keys(checkinResult.value)) markCheckinWrite(uid);
-        setCheckinMap((prev) => ({ ...prev, ...checkinResult.value }));
+      if (checkinTask.status === "fulfilled") {
+        for (const uid of Object.keys(checkinTask.value)) markCheckinWrite(uid);
+        setCheckinMap((prev) => ({ ...prev, ...checkinTask.value }));
       }
-      if (creditsResult.status === "fulfilled" || checkinResult.status === "fulfilled") {
+      if (creditsResult.status === "fulfilled" || checkinTask.status === "fulfilled") {
         invalidateEnrichmentFreshness();
       }
       const failed =
         Number(creditsResult.status === "rejected") +
         Number(creditsResult.status === "fulfilled" && creditsResult.value.summary.failedAccounts > 0) +
-        Number(checkinResult.status === "rejected") +
+        Number(checkinTask.status === "rejected") +
         Number(
-          checkinResult.status === "fulfilled" &&
-            Object.values(checkinResult.value).some((entry) => !entry.ok),
+          checkinTask.status === "fulfilled" &&
+            Object.values(checkinTask.value).some((entry) => !entry.ok),
         ) +
         Number(accountsResult.status === "rejected" || !accountsResult.value);
       if (!aliveRef.current) return true;
