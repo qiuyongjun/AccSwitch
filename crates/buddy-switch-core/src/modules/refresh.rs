@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 use crate::modules::account::{
-    envelope_refresh_error, find_account_for, get_str, load_accounts_for, upsert_account_for,
+    envelope_refresh_error, find_account_for, get_str, load_accounts_for,
 };
 use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard, WORKBUDDY_API_PREFIX,
@@ -127,6 +127,102 @@ fn clear_refresh_failure(account: &mut Value) {
     map.remove("needs_relogin_reason");
     map.remove("last_refresh_error");
     map.remove("last_refresh_error_at");
+}
+
+/// 刷新链路**会改**的令牌字段。落盘时只列这些，禁止整条回写（见
+/// [`persist_refresh_fields`]）。
+const REFRESH_TOKEN_FIELDS: [&str; 5] = [
+    "access_token",
+    "refresh_token",
+    "expiresAt",
+    "refreshExpiresAt",
+    "refreshedAt",
+];
+
+/// 刷新失败标记字段（成功时删除，失败时只写这几个）。
+const REFRESH_FAILURE_FIELDS: [&str; 4] = [
+    "needs_relogin",
+    "needs_relogin_reason",
+    "last_refresh_error",
+    "last_refresh_error_at",
+];
+
+/// 解锁信封凭据时可能被替换的字段（`at_rest::unlock_account_for` 的同一组）。
+const UNLOCK_FIELDS: [&str; 3] = ["access_token", "refresh_token", "nickname"];
+
+/// 从账号上摘出指定字段，作为字段级补丁。
+fn fields_patch(account: &Value, fields: &[&str]) -> Value {
+    let mut patch = serde_json::Map::new();
+    for key in fields {
+        if let Some(value) = account.get(*key) {
+            patch.insert((*key).to_string(), value.clone());
+        }
+    }
+    Value::Object(patch)
+}
+
+/// 只收集**值确实变了**的字段（解锁 / adoption 前后对比）。
+fn changed_fields_patch(before: &Value, after: &Value, fields: &[&str]) -> Value {
+    let mut patch = serde_json::Map::new();
+    for key in fields {
+        if before.get(*key) != after.get(*key) {
+            if let Some(value) = after.get(*key) {
+                patch.insert((*key).to_string(), value.clone());
+            }
+        }
+    }
+    Value::Object(patch)
+}
+
+/// 合并两个字段补丁（后者覆盖前者）。
+fn merged_patch(base: &Value, extra: &Value) -> Value {
+    let mut patch = base.as_object().cloned().unwrap_or_default();
+    if let Some(extra) = extra.as_object() {
+        for (key, value) in extra {
+            patch.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(patch)
+}
+
+/// 把刷新结果**按字段**写入账号库；返回是否真的落盘。
+///
+/// # 为什么不再整条 `upsert`（2026-12-05 安全审计 P1）
+///
+/// 网络请求期间用户可能删除账号或修改备注。整条回写会复活已删账号、覆盖新备注；
+/// 写盘失败又只被 `let _ =` 吞掉，随后仍记录 `refresh=ok`。
+///
+/// - 账号已不在库中 ⇒ `Ok(None)`，**不新增**，返回对象带 `refresh_save_error`；
+/// - 写盘失败 ⇒ 新令牌仍留在返回对象里（本次请求可用），但同样带 `refresh_save_error`
+///   —— 调用方与界面不得把它当成「已保存的成功刷新」。
+fn persist_refresh_fields(
+    region: Region,
+    account: &mut Value,
+    set: &Value,
+    remove: &[&str],
+) -> bool {
+    let Some(identity) = account_identity(account) else {
+        account["refresh_save_error"] = json!("账号缺少 id / uid，刷新结果未写回");
+        runtime_log::error("refresh", "刷新结果缺少账号标识，已跳过写回");
+        return false;
+    };
+    // 账号已被删除 ⇒ 不新增；这里只改**仍在库中**的记录。
+    match crate::modules::account::patch_account_for(region, &identity, set, remove) {
+        Ok(Some(_)) => true,
+        Ok(None) => {
+            account["refresh_save_error"] = json!("账号已被删除，刷新结果未写回");
+            runtime_log::warn(
+                "refresh",
+                format!("refresh_save_skipped=deleted identity={identity}"),
+            );
+            false
+        }
+        Err(error) => {
+            account["refresh_save_error"] = json!(format!("刷新结果保存失败：{error}"));
+            runtime_log::error("refresh", format!("刷新结果保存失败：{error}"));
+            false
+        }
+    }
 }
 
 /// 官方 auth 文件（`workbuddy-desktop.info`）里当前登录态的快照。
@@ -513,9 +609,11 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
     //   （东西一直都在，只是解不开）。
     //
     //   解锁本身**不落盘**（见 `at_rest::unlock_account_for`）；明文能保住，是因为
-    //   下面每条返回路径都会 `upsert_account_for(region, &account)`，而 `account`
-    //   此刻已经是解锁后的值 —— 所以网络刷新失败也不会把解出来的明文丢掉。
+    //   每条返回路径都会把「解锁前后变了的字段」随刷新结果按字段补丁写回 ——
+    //   所以网络刷新失败也不会把解出来的明文丢掉。
+    let before_unlock = account.clone();
     account = try_unlock(region, account);
+    let unlock_patch = changed_fields_patch(&before_unlock, &account, &UNLOCK_FIELDS);
     // ★ 先记下「刷新前的 access token」再做 auth 文件对齐：
     //   `sync_windows_env_for_account` 用它判断 settings env 是否仍是我们上次写入的值。
     //   若放到 adoption 之后再取，settings 里还是旧 token，新旧都对不上 ⇒ 同步被跳过，
@@ -540,9 +638,13 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
     //   所以对这个账号，刷新权只归客户端一处 —— 我们只负责「读」。
     if adopt.step.is_same_account() {
         if adopt.adopted {
-            // 抄到了更新的一代就落盘；抄不到（信封解不开 / 文件更旧）就什么都不改，
+            // 抄到了更新的一代就字段级落盘；抄不到（信封解不开 / 文件更旧）就什么都不改，
             // 也**不**标 needs_relogin：这条链路上的失效不归本工具判。
-            let _ = upsert_account_for(region, &account);
+            let set = merged_patch(
+                &unlock_patch,
+                &fields_patch(&account, &REFRESH_TOKEN_FIELDS),
+            );
+            persist_refresh_fields(region, &mut account, &set, &[]);
         }
         account["refresh_skipped"] = json!(SKIP_REASON_CLIENT_OWNED);
         // 供 UI 选措辞：抄到了客户端那一代 / 只是没联网刷新。两者都不算失败。
@@ -573,7 +675,11 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
         let reason = envelope_refresh_error(&account)
             .unwrap_or_else(|| "缺少 refresh token，无法刷新，需重新登录".to_string());
         mark_auth_failure(&mut account, reason);
-        let _ = upsert_account_for(region, &account);
+        let set = merged_patch(
+            &unlock_patch,
+            &fields_patch(&account, &REFRESH_FAILURE_FIELDS),
+        );
+        persist_refresh_fields(region, &mut account, &set, &[]);
         return account;
     }
 
@@ -612,7 +718,11 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
                 short_session(adopt.file_session.as_deref()),
             ),
         );
-        let _ = upsert_account_for(region, &account);
+        let set = merged_patch(
+            &unlock_patch,
+            &fields_patch(&account, &REFRESH_FAILURE_FIELDS),
+        );
+        persist_refresh_fields(region, &mut account, &set, &[]);
         return account;
     }
 
@@ -624,7 +734,11 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
         .map(|s| s.to_string());
     let Some(new_at) = new_at else {
         mark_auth_failure(&mut account, "刷新响应缺少 accessToken".to_string());
-        let _ = upsert_account_for(region, &account);
+        let set = merged_patch(
+            &unlock_patch,
+            &fields_patch(&account, &REFRESH_FAILURE_FIELDS),
+        );
+        persist_refresh_fields(region, &mut account, &set, &[]);
         return account;
     };
 
@@ -667,7 +781,13 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
     }
     account["refreshedAt"] = json!(now_ms());
     clear_refresh_failure(&mut account);
-    let _ = upsert_account_for(region, &account);
+    // ★ 字段级落盘：账号在此期间被删除 ⇒ 不复活；备注等本地标注不被旧对象覆盖。
+    //   写盘失败会在返回对象上留下 `refresh_save_error`，日志也不再记 `refresh=ok`。
+    let set = merged_patch(
+        &unlock_patch,
+        &fields_patch(&account, &REFRESH_TOKEN_FIELDS),
+    );
+    let saved = persist_refresh_fields(region, &mut account, &set, &REFRESH_FAILURE_FIELDS);
     // Windows 不执行 apiKeyHelper；当前 CLI 账号刷新后同步 settings env。
     // 同步失败不阻断 WorkBuddy 保活；状态接口会根据 settings 与账号库是否
     // 一致显示“待同步”，避免把认证配置错误混入账号数据。
@@ -684,7 +804,8 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
     runtime_log::info(
         "refresh",
         format!(
-            "refresh=ok uid={} adopt={} writeback={} file_session={}",
+            "refresh={} uid={} adopt={} writeback={} file_session={}",
+            if saved { "ok" } else { "save_failed" },
             short_session(account.get("uid").and_then(Value::as_str)),
             adopt.step.code(),
             writeback.code(),
@@ -759,7 +880,9 @@ pub async fn run_keepalive_cycle_for(region: Region) -> Value {
             continue;
         }
         // 同 `refresh_account_token_for`：先解锁，再判「有没有 refresh token」。
+        let before_unlock = acc.clone();
         acc = try_unlock(region, acc);
+        let unlock_patch = changed_fields_patch(&before_unlock, &acc, &UNLOCK_FIELDS);
         if acc
             .get("refresh_token")
             .and_then(|v| v.as_str())
@@ -774,7 +897,9 @@ pub async fn run_keepalive_cycle_for(region: Region) -> Value {
                 .clone()
                 .unwrap_or_else(|| "缺少 refresh token，无法保活，需重新登录".to_string());
             mark_auth_failure(&mut acc, reason.clone());
-            let _ = upsert_account_for(region, &acc);
+            // 快照可能已过期（用户并发删除）：字段级写回，不复活账号。
+            let set = merged_patch(&unlock_patch, &fields_patch(&acc, &REFRESH_FAILURE_FIELDS));
+            persist_refresh_fields(region, &mut acc, &set, &[]);
             results.push(json!({
                 "email": crate::modules::account::account_display_name(&acc),
                 "status": if envelope.is_some() { "envelope_rt" } else { "missing_rt" },
@@ -801,14 +926,21 @@ pub async fn run_keepalive_cycle_for(region: Region) -> Value {
             .get("last_refresh_error")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        // ★ 上游轮换成功但落盘失败：不能算保活成功（2026-12-05 安全审计 P1）。
+        let save_error = fresh
+            .get("refresh_save_error")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         let (status, error) = if needs_relogin {
             (
                 "failed",
                 fresh
                     .get("needs_relogin_reason")
-                    .and_then(|v| v.as_str())
+                    .and_then(Value::as_str)
                     .map(str::to_string),
             )
+        } else if save_error.is_some() {
+            ("failed", save_error)
         } else if transient_error.is_some() {
             ("transient", transient_error)
         } else {
@@ -941,7 +1073,7 @@ mod tests {
     /// 「缺少 refresh token，无法刷新，需重新登录」，第 1、2 条断言立刻红。
     #[tokio::test]
     async fn envelope_refresh_token_reports_encrypted_not_missing() {
-        // 本分支会 `upsert_account_for` 落盘 ⇒ 必须隔离 home，否则写真实账号库。
+        // 本分支会按字段补丁落盘 ⇒ 必须隔离 home，否则写真实账号库。
         let dir = std::env::temp_dir().join(format!(
             "buddy-switch-refresh-envelope-{}",
             uuid::Uuid::new_v4().simple()
@@ -957,6 +1089,15 @@ mod tests {
             "refresh_token": {"$wbEncrypted": 1, "envelope": "r"},
             "refreshExpiresAt": 1_795_431_563_919_i64,
         });
+        // 阳性对照：**真缺失**（无 refresh_token 字段）。
+        let without_rt = json!({"id": "a2", "uid": "u2", "access_token": "AT"});
+        // ★ 刷新链路的落盘是字段级补丁（不新增账号），故先入库真实记录。
+        crate::modules::account::save_accounts_for(
+            Region::Cn,
+            &[encrypted.clone(), without_rt.clone()],
+        )
+        .expect("seed accounts");
+
         let fresh = refresh_account_token_for(Region::Cn, encrypted).await;
         assert_eq!(
             fresh["needs_relogin"],
@@ -970,13 +1111,8 @@ mod tests {
             "★ 不得把「已加密」报成「缺少」——这正是本次修复的缺陷形态：{reason}"
         );
 
-        // 2) 阳性对照：**真缺失**（无 refresh_token 字段）仍报「缺少」，
-        //    且不得串到信封文案上 —— 两类原因的修法不同，必须能分开。
-        let missing = refresh_account_token_for(
-            Region::Cn,
-            json!({"id": "a2", "uid": "u2", "access_token": "AT"}),
-        )
-        .await;
+        // 2) 真缺失只报「缺少」，不得串到信封文案上 —— 两类原因的修法不同，必须能分开。
+        let missing = refresh_account_token_for(Region::Cn, without_rt).await;
         let reason2 = missing["needs_relogin_reason"].as_str().unwrap_or_default();
         assert!(
             reason2.contains("缺少 refresh token"),

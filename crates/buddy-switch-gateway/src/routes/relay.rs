@@ -253,12 +253,21 @@ pub async fn body_text_with_prefix(
     prefix: Option<axum::body::Bytes>,
     response: reqwest::Response,
 ) -> String {
-    let mut text = String::new();
-    if let Some(bytes) = prefix {
-        text.push_str(&String::from_utf8_lossy(&bytes));
-    }
-    text.push_str(&response.text().await.unwrap_or_default());
-    text
+    String::from_utf8_lossy(&body_bytes_with_prefix(prefix, response).await).to_string()
+}
+
+/// 非流式**字节级**的正文拼接（业务转发用）。
+///
+/// 业务响应不是 SSE，`peek_first_frame` 取走的首块可能就是整个 JSON 正文 ——
+/// 只读剩余字节会让客户端拿到 200 空体（2026-12-05 安全审计 P1）。这里按字节
+/// 原样拼回，不做任何编码转换。
+pub async fn body_bytes_with_prefix(
+    prefix: Option<axum::body::Bytes>,
+    response: reqwest::Response,
+) -> Vec<u8> {
+    let mut bytes = prefix.map(|prefix| prefix.to_vec()).unwrap_or_default();
+    bytes.extend_from_slice(&response.bytes().await.unwrap_or_default());
+    bytes
 }
 
 /// 进程内的请求序号（半开探针票的归属标识，不需要密码学随机）。
@@ -531,12 +540,15 @@ async fn relay_inner(
         // ★★ 租约必须绑定到变量（PR #41）：`Drop` 归还额度，于是正常返回、
         //   提前 `continue`、以及**handler future 被 axum 取消**都会归还；
         //   手写的「用完再 release」在取消路径上那行永不执行 ⇒ in_flight 漏到整池拒绝。
-        let _lease = if uid.is_empty() {
-            None
-        } else {
+        // ★ 回退账号（池为空时由 `AccountSelector` 选出）**不在池里**，没有在途额度
+        //   可占：硬申请只会排到 `acquire_timeout_ms` 再被误报「在途已满」。
+        let in_pool = !uid.is_empty() && state.pool.read().await.get(&uid).is_some();
+        let _lease = if in_pool {
             acquire_with_wait(state, &uid, config.pool.acquire_timeout_ms).await
+        } else {
+            None
         };
-        if !uid.is_empty() && _lease.is_none() {
+        if in_pool && _lease.is_none() {
             attempts.push(UpstreamAttempt {
                 account: account_name.clone(),
                 uid: uid.clone(),
@@ -1067,7 +1079,9 @@ async fn select_account(
     // 账号删除后池条目仍在（`sync_accounts` 增量 upsert），而 `find_account_for`
     // 只查账号库 ⇒ 选中它取不到凭据。逐个验证，无凭据的记入 `skipped` 后重选。
     let mut skipped: HashSet<String> = tried.clone();
-    let pool_empty = state.pool.read().await.is_empty();
+    // ★ 按**本区域**判空：池一份同时装 CN 与 Global，全池判空会跨区域串扰
+    //   （CN 没号但 Global 有号 ⇒ 回退路径不触发，CN 请求直接 401）。
+    let pool_empty = state.pool.read().await.is_empty_for(realm);
     if !pool_empty {
         loop {
             let picked_uid = {
@@ -1122,6 +1136,15 @@ async fn select_account(
     match selector.select(region, &strategy).await {
         Ok(account_value) => {
             let uid = account::get_str(&account_value, "uid").unwrap_or_default();
+            // ★ 2026-12-05 安全审计 P1：回退路径同样受密钥账号白名单约束。
+            //
+            //   池为空只说明「账号库里没有带 uid 的记录」，并不说明当前登录态在名单内。
+            //   名单可能写的是显式 UID（即使不在库中也会保留），此时 Current 策略读到的
+            //   客户端账号完全可能不在允许范围 —— 放出去就是用未授权账号转发。
+            //   无法确定 uid 时 fail-closed（名单生效时一律拒绝）。
+            if !fallback_uid_allowed(&uid, allowed) {
+                return None;
+            }
             // 已排除的账号**绝不能**从这里漏回来（否则「排除」只是个好看的开关）。
             if !uid.is_empty() && state.pool.read().await.is_excluded(&uid) {
                 return None;
@@ -1134,6 +1157,17 @@ async fn select_account(
             }
         }
         Err(_) => None,
+    }
+}
+
+/// 池为空时的回退候选是否可通过密钥账号白名单（`None` = 名单未生效）。
+///
+/// 名单生效时**必须**能确定 uid 且命中名单；否则拒绝 —— 回退路径没有池的
+/// 账号元数据，无法「先放过再判」，只能 fail-closed。
+fn fallback_uid_allowed(uid: &str, allowed: Option<&HashSet<String>>) -> bool {
+    match allowed {
+        Some(allowed) => !uid.is_empty() && allowed.contains(uid),
+        None => true,
     }
 }
 
@@ -2148,5 +2182,45 @@ mod first_frame_tests {
         let text = body_text_with_prefix(prefix, response).await;
         assert_eq!(text, BODY, "拼回来的正文必须与上游一字不差");
         assert!(text.contains("\"hello\""));
+    }
+
+    /// ★ 业务响应（非 SSE）的字节级拼接：首块可能就是整个 JSON。
+    ///
+    /// 可证伪：让 `body_bytes_with_prefix` 丢掉 prefix（只读剩余字节）⇒ 本用例拿到
+    /// 空正文，正是 2026-12-05 审查发现的「200 空体」形态。
+    #[tokio::test]
+    async fn body_bytes_with_prefix_keeps_single_chunk_json_body() {
+        const BODY: &str = r#"{"code":0,"data":{"streak":7}}"#;
+        let url = spawn_upstream(BODY, "application/json");
+        let response = get(url).await;
+        let (response, prefix, error) = peek_first_frame(response).await;
+        assert!(error.is_none());
+        assert!(prefix.is_some(), "单块响应应被 peek 取走首块");
+
+        let bytes = body_bytes_with_prefix(prefix, response).await;
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            BODY,
+            "业务正文必须与上游逐字节相同"
+        );
+    }
+
+    #[test]
+    fn fallback_allows_only_whitelisted_uids_when_scope_is_active() {
+        let allowed: HashSet<String> = ["u1".to_string()].into_iter().collect();
+
+        assert!(
+            fallback_uid_allowed("u1", Some(&allowed)),
+            "名单内的 uid 可回退"
+        );
+        assert!(
+            !fallback_uid_allowed("u2", Some(&allowed)),
+            "名单外账号不得从回退路径漏出"
+        );
+        assert!(
+            !fallback_uid_allowed("", Some(&allowed)),
+            "名单生效但无法确定 uid ⇒ fail-closed"
+        );
+        assert!(fallback_uid_allowed("u2", None), "名单未生效时不受限制");
     }
 }

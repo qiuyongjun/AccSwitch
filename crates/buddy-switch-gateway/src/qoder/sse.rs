@@ -659,8 +659,8 @@ fn strip_content(frame: &Bytes, finish_reason: Option<&str>, saw_finish: &mut bo
 ///
 /// `[anthropic::push_tool_call]` 读 `chunk["choices"][0]["delta"]["tool_calls"][i]["index"]`
 /// 且 `unwrap_or(0)` ⇒ 合成帧**必须**逐个带 `index`，否则并行调用会被压成同一个；
-/// `AnthropicSseStream` 又按「**见到 finish_reason 就补 usage**」收尾
-/// ⇒ 合成帧的 `finish_reason` 必须落在上游 usage 帧**之前**，否则 usage 永远补不出来。
+/// `AnthropicSseStream` 等到 DONE/EOF 才结算（后置 usage 仍会被消费）
+/// ⇒ 合成帧的 `finish_reason` 仍应落在上游 usage 帧**之前**，保持「结束原因先于用量」的既有顺序。
 pub struct LeakGuardStream<S> {
     inner: S,
     mode: LeakGuardMode,

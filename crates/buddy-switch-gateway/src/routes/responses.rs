@@ -150,6 +150,8 @@ pub async fn responses_for_region(
         inbound_request_id.as_deref(),
         trace_id.clone(),
         key_ref,
+        // 首轮：尚未准入，由 `relay` 在选号前判并记（唯一入口）。
+        false,
     )
     .await;
 
@@ -173,6 +175,9 @@ pub async fn responses_for_region(
                 inbound_request_id.as_deref(),
                 trace_id,
                 key_ref,
+                // 降级重试是**同一个客户端请求**：首轮已准入并记过一笔，
+                // 这里必须跳过，否则一次请求扣两次配额（上限 1 时重试直接被拒）。
+                true,
             )
             .await;
         }
@@ -332,6 +337,9 @@ async fn run(
     trace_id: Option<String>,
     // ★ issue #76：调用方的 API Key（`None` = 无 Key 的本地/测试调用 ⇒ 不判配额、不记账）。
     key: Option<&crate::apikey::KeyActor>,
+    // ★ 同一客户端请求的降级重试：首轮已由 `relay` 准入并记过一笔，
+    //   重试必须跳过准入（否则一次请求扣两次，配额剩 1 时重试必被拒）。
+    quota_admitted: bool,
 ) -> Result<RelayOutcome, relay::RelayFailure> {
     let prepared = relay::prepare_body(
         state,
@@ -360,7 +368,7 @@ async fn run(
             // ★ 判定与出口记账必须同一份账本（统一网关的 Key 记在统一账本）。
             key_usage: key.as_ref().map(|actor| actor.usage.clone()),
             // LLM 路由不在入口预准入：由 `relay` 在选号前判并记（唯一入口）。
-            quota_admitted: false,
+            quota_admitted,
         },
     )
     .await

@@ -270,6 +270,12 @@ fn restore_account_inner(region: QoderRegion, key: &str) -> Result<bool, String>
 /// 认不出的 `key` ⇒ `Err`。Qoder 的凭据内嵌在记录里，随记录一并销毁 ⇒ 无需像「登录态
 /// 存在独立目录」的平台那样额外清理快照。前端必须走 danger 二次确认。
 pub fn purge_account_for(region: QoderRegion, key: &str) -> Result<bool, String> {
+    // ★ 与软删除 / 恢复共用**同一把**（账号库的）锁：只改回收站文件时，
+    //   并发软删除会把旧快照写回，刚永久删除的凭据就此复活。
+    with_accounts_txn(region, || purge_account_inner(region, key))
+}
+
+fn purge_account_inner(region: QoderRegion, key: &str) -> Result<bool, String> {
     let mut trash = load_trash_checked_for(region)?;
     let before = trash.len();
     // `retain` 会清掉**所有**同 key 条目：即便盘上因历史缺陷存在重复，也能一次清干净。
@@ -287,28 +293,40 @@ pub fn purge_account_for(region: QoderRegion, key: &str) -> Result<bool, String>
 /// 直接写空，等于在一次「界面以为回收站是空的」的误判上，把用户仅存的、也许还能手工抢救的
 /// 数据彻底抹掉 —— fail-closed 在这里是「宁可不写」。
 pub fn clear_trash_for(region: QoderRegion) -> usize {
-    let before = match load_trash_checked_for(region) {
-        Ok(entries) => entries.len(),
-        Err(_) => 0,
-    };
-    if before > 0 {
-        let _ = save_trash_to(region, &[]);
-    }
-    before
+    let mut cleared = 0usize;
+    // 与软删除 / 恢复 / 永久删除共用同一把锁（见 `purge_account_for` 的注释）。
+    let _ = with_accounts_txn(region, || {
+        let before = match load_trash_checked_for(region) {
+            Ok(entries) => entries.len(),
+            Err(_) => 0,
+        };
+        if before > 0 {
+            save_trash_to(region, &[])?;
+        }
+        cleared = before;
+        Ok(())
+    });
+    cleared
 }
 
 /// 留存清理（单区域）：清过期 + 裁上限。返回被清理条数（`StartupMaintenance` 调用）。
 ///
 /// 只在**确实清掉了东西**时才落盘：空跑不产生 IO，也不会把「读损坏了」误写成「清空了」。
 pub fn sweep_trash_for(region: QoderRegion) -> usize {
-    let mut trash = match load_trash_checked_for(region) {
-        Ok(entries) => entries,
-        Err(_) => return 0,
-    };
-    let removed = sweep_trash_entries(&mut trash, Local::now());
-    if removed > 0 {
-        let _ = save_trash_to(region, &trash);
-    }
+    let mut removed = 0usize;
+    // 与软删除 / 恢复 / 永久删除共用同一把锁（见 `purge_account_for` 的注释）。
+    let _ = with_accounts_txn(region, || {
+        let mut trash = match load_trash_checked_for(region) {
+            Ok(entries) => entries,
+            Err(_) => return Ok(()),
+        };
+        let count = sweep_trash_entries(&mut trash, Local::now());
+        if count > 0 {
+            save_trash_to(region, &trash)?;
+        }
+        removed = count;
+        Ok(())
+    });
     removed
 }
 

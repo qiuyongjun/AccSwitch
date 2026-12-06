@@ -190,11 +190,18 @@ pub fn ensure_unchanged_io(path: &Path) -> std::io::Result<()> {
 /// 最需要它的路径（读整库 → 合并 → 写整库，窗口最大）。包装错误时必须问一句：
 /// 「这是哨兵吗？」是就原样往上抛。
 pub fn io_error_message(error: std::io::Error, context: &str) -> String {
-    let text = error.to_string();
-    if text == CONFLICT {
-        return text;
+    error_message(error.to_string(), context)
+}
+
+/// [`io_error_message`] 的 `String` 版本：保存链签名已是 `Result<_, String>` 时用。
+///
+/// 同一条纪律：**冲突哨兵逐字保留**，其余错误才补上下文。在中间层直接
+/// `format!("保存账号库失败：{error}")` 会让 [`with_txn`] 认不出哨兵、整段导入中止。
+pub fn error_message(error: String, context: &str) -> String {
+    if error == CONFLICT {
+        return error;
     }
-    format!("{context}：{text}")
+    format!("{context}：{error}")
 }
 
 #[cfg(test)]

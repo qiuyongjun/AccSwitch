@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::modules::account;
+use crate::modules::accounts_txn;
 use crate::modules::region::Region;
 
 /// 导入结果计数。
@@ -257,8 +258,10 @@ pub fn import_accounts_for(
         // ★ 写路径用**严格读**：库损坏时报错，而不是读成空库后整份覆盖（`ACCOUNTS-TXN.md` §1）。
         let mut accounts = account::load_accounts_checked_for(region)?;
         let result = merge_import_records(&mut accounts, text, indexes)?;
+        // ★ 冲突哨兵必须逐字上抛，否则 `with_txn` 认不出、跨进程重试失效
+        //   （见 `accounts_txn::io_error_message` 的文档）。
         account::save_accounts_for(region, &accounts)
-            .map_err(|e| format!("保存账号库失败：{e}"))?;
+            .map_err(|e| accounts_txn::io_error_message(e, "保存账号库失败"))?;
         Ok(result)
     })
 }

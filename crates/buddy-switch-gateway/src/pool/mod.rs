@@ -815,6 +815,18 @@ impl Pool {
         self.entries.is_empty()
     }
 
+    /// 该归属域在池里是否**一条账号都没有**。
+    ///
+    /// ★ 不能拿 [`Self::is_empty`]（全池）代替：WB 池一份同时装 CN 与 Global，
+    ///   全池判空会让「本区域没有账号」被另一区域的账号掩盖 ⇒ 回退路径永远不触发
+    ///   （跨区域串扰）。判据与选号的 `realm` 过滤同源（`entry.realm() == Some(realm)`）。
+    pub fn is_empty_for(&self, realm: RealmTag) -> bool {
+        !self
+            .entries
+            .values()
+            .any(|entry| entry.realm() == Some(realm))
+    }
+
     /// 只读遍历。
     pub fn entries(&self) -> impl Iterator<Item = &PoolEntry> {
         self.entries.values()

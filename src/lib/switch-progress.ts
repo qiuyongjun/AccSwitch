@@ -188,14 +188,60 @@ export async function waitForClientRunning(
   const startedAt = performance.now();
 
   while (!signal?.aborted) {
-    try {
-      if (await probe()) return true;
-    } catch {
-      /* 探测失败不当作「已启动」，也不当作「启动失败」—— 交给下一拍。 */
-    }
-    if (signal?.aborted) return false;
+    const remaining = timeoutMs - (performance.now() - startedAt);
+    if (remaining <= 0) return false;
+    // ★ 单次探测也要受期限与取消约束：探测本身悬挂时（进程枚举卡住），
+    //   直接 `await probe()` 会让 60 秒期限和取消信号一起失效。
+    const outcome = await probeWithDeadline(probe, remaining, signal);
+    if (outcome === "running") return true;
+    if (outcome === "aborted" || outcome === "timeout") return false;
+    // `error` / `not-running`：不当作「已启动」，也不当作「启动失败」—— 交给下一拍。
     if (performance.now() - startedAt >= timeoutMs) return false;
     await sleep(intervalMs, signal);
   }
   return false;
+}
+
+type ProbeOutcome = "running" | "not-running" | "error" | "aborted" | "timeout";
+
+/**
+ * 给一次探测加外层期限：探测挂死 / reject 都不会把等待卡住。
+ *
+ * 超时后**不等待**探测自己结束（它可能永远不结束）；挂着的 promise 由
+ * `.then` 的拒绝回调兜底，不会变成 unhandled rejection。
+ */
+function probeWithDeadline(
+  probe: () => Promise<boolean>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ProbeOutcome> {
+  return new Promise<ProbeOutcome>((resolve) => {
+    let settled = false;
+    let timer: number | undefined;
+    function finish(outcome: ProbeOutcome) {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(outcome);
+    }
+    function onAbort() {
+      finish("aborted");
+    }
+    if (signal?.aborted) {
+      finish("aborted");
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = window.setTimeout(() => finish("timeout"), Math.max(0, timeoutMs));
+    try {
+      probe().then(
+        (running) => finish(running ? "running" : "not-running"),
+        () => finish("error"),
+      );
+    } catch {
+      // 同步抛错的探测（非 Promise）与异步 reject 同档：交给下一拍。
+      finish("error");
+    }
+  });
 }

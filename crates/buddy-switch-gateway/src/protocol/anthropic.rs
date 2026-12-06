@@ -541,6 +541,13 @@ pub struct AnthropicSseStream<S> {
     message_id: String,
     started: bool,
     finished: bool,
+    /// 已收到 `finish_reason`（但客户端侧的终止事件要等 DONE/EOF 才发）。
+    ///
+    /// ★ 2026-12-05 安全审计 P1：上游常在 `finish_reason` **之后**单发一帧
+    /// `usage`。旧实现遇到 `finish_reason` 立刻 `finalize` 并停止 poll 内层，
+    /// 后置用量永远到不了内层 `UsageTap` ⇒ 密钥账本不增长、Token 配额被绕过。
+    /// 现在只记结束原因，继续消费到 DONE/EOF 再结算。
+    stop_received: bool,
     next_index: i64,
     text_index: Option<i64>,
     tool_index: HashMap<i64, i64>,
@@ -568,6 +575,7 @@ impl<S> AnthropicSseStream<S> {
             message_id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
             started: false,
             finished: false,
+            stop_received: false,
             next_index: 0,
             text_index: None,
             tool_index: HashMap::new(),
@@ -688,6 +696,10 @@ impl<S> AnthropicSseStream<S> {
         if let Some(usage) = value.get("usage") {
             self.capture_usage(usage);
         }
+        // finish_reason 之后上游仍可能补发独立的 usage 帧：只收用量，不再输出内容。
+        if self.stop_received {
+            return;
+        }
         self.ensure_started();
         if let Some(model) = value.get("model").and_then(Value::as_str) {
             if !model.is_empty() {
@@ -725,7 +737,8 @@ impl<S> AnthropicSseStream<S> {
             .filter(|reason| !reason.is_empty())
         {
             self.stop_reason = map_stop_reason(Some(finish_reason)).to_string();
-            self.finalize();
+            // ★ 不在这里 finalize：见 `stop_received` 的注释（后置 usage 必须先被消费）。
+            self.stop_received = true;
         }
     }
 
@@ -1489,5 +1502,84 @@ mod tests {
             "只允许一个 message_delta 终止事件：{text}"
         );
         assert!(text.contains("message_stop"), "{text}");
+    }
+
+    /// ★★ 2026-12-05 安全审计 P1：`finish_reason` → 独立 `usage` → `[DONE]`
+    /// 分属三个 chunk 时，后置用量必须仍被消费并写进 `message_delta`。
+    ///
+    /// 可证伪：把 `handle_delta` 恢复成「见到 finish_reason 立即 finalize」⇒
+    /// 转换流在第二个 chunk 后就停止 poll 内层，第三条 usage 永远不会被读到 ⇒
+    /// `output_tokens` 断言红（内层 `UsageTap` 也因此拿不到用量）。
+    #[tokio::test]
+    async fn usage_after_finish_reason_is_still_captured() {
+        let chunks = vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            )),
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            )),
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":7}}\n\n",
+            )),
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: [DONE]\n\n")),
+        ];
+        let stream = AnthropicSseStream::new(futures_util::stream::iter(chunks), "m".to_string());
+        let text = collect_text(&stream.map(|item| item.unwrap()).collect::<Vec<_>>().await);
+
+        assert!(
+            text.contains("\"input_tokens\":42"),
+            "后置 usage 的 prompt_tokens 必须进入 message_delta：{text}"
+        );
+        assert!(
+            text.contains("\"output_tokens\":7"),
+            "后置 usage 的 completion_tokens 必须进入 message_delta：{text}"
+        );
+        assert_eq!(
+            text.matches("\"type\":\"message_stop\"").count(),
+            1,
+            "只能有一个终止事件：{text}"
+        );
+    }
+
+    /// 内层 `UsageTap` 必须看到 `finish_reason` 之后的用量帧（密钥账本靠它记账）。
+    #[tokio::test]
+    async fn usage_tap_sees_post_finish_usage() {
+        use crate::protocol::usage_tap::{UsageReport, UsageSink, UsageTap};
+
+        #[derive(Default)]
+        struct RecordingSink(std::sync::Mutex<Vec<Option<UsageReport>>>);
+        impl UsageSink for RecordingSink {
+            fn finish(&self, usage: Option<UsageReport>) {
+                self.0.lock().expect("lock").push(usage);
+            }
+        }
+
+        let sink = std::sync::Arc::new(RecordingSink::default());
+        let chunks = vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            )),
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            )),
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                b"data: {\"choices\":[],\"usage\":{\"credit\":0.5,\"prompt_tokens\":42,\"completion_tokens\":7}}\n\n",
+            )),
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: [DONE]\n\n")),
+        ];
+        let tap = UsageTap::new(
+            futures_util::stream::iter(chunks),
+            vec![sink.clone() as std::sync::Arc<dyn UsageSink>],
+        );
+        let stream = AnthropicSseStream::new(tap, "m".to_string());
+        let text = collect_text(&stream.map(|item| item.unwrap()).collect::<Vec<_>>().await);
+        assert!(text.contains("\"output_tokens\":7"), "{text}");
+
+        let calls = sink.0.lock().expect("lock");
+        assert_eq!(calls.len(), 1, "流结束必须恰好回报一次用量");
+        let usage = calls[0].expect("后置 usage 必须被探针看到");
+        assert_eq!(usage.prompt_tokens, 42);
+        assert_eq!(usage.completion_tokens, 7);
     }
 }

@@ -1029,6 +1029,8 @@ function RegionPanel({ region }: { region: Region }) {
             try {
               const res = await api.refreshAccountToken(account.id, region);
               if (res.needsRelogin) return "relogin";
+              /* 上游成功但本地落盘失败：库里的凭据没更新，不能计成「已续期」。 */
+              if (res.refreshSaveError) return "failed";
               /* 客户端保活的账号单独计一档（D57），不能混进「已续期」里充数。 */
               return res.refreshSkipped === "client_owned" ? "client" : "renewed";
             } catch {
@@ -2064,6 +2066,13 @@ function RegionPanel({ region }: { region: Region }) {
             ? `${label}${t("shared.punct.colon")}${res.needsReloginReason}`
             : `${label}${t("shared.punct.colon")}${t("wbAccounts.toast.needRelogin")}`,
         });
+      } else if (res.refreshSaveError) {
+        /* ★ 上游轮换成功、但新令牌没写进账号库：不能报「已续期」，也不能继续用
+           旧库里的凭据去补读数（那会拿失败当成功）。 */
+        toast.error(t("wbAccounts.toast.tokenRefreshFail"), {
+          description: `${label}${t("shared.punct.colon")}${res.refreshSaveError}`,
+        });
+        return;
       } else if (res.refreshSkipped === "client_owned") {
         /* 后端**没有联网刷新** —— 这个账号正是客户端当前登录的那个，刷新权归它（D57）。
            抄到客户端新一代时走「已同步」，否则明说「本次未联网刷新」。 */

@@ -177,10 +177,15 @@ pub async fn biz_for_region(
     .await;
 
     match outcome {
-        Ok(RelayOutcome::Ok { response, .. }) => {
+        Ok(RelayOutcome::Ok {
+            response, prefix, ..
+        }) => {
             // ⑤ **透传响应**（状态码 + 正文），**不做协议转换**。
+            //
+            // ★ 2026-12-05 安全审计 P1：`relay` 对业务响应也做了首帧窥探，
+            //   首块已被取走。这里必须把它拼回，否则单块 JSON 会变成 200 空体。
             let status = response.status();
-            let bytes = response.bytes().await.unwrap_or_default();
+            let bytes = relay::body_bytes_with_prefix(prefix, response).await;
             Response::builder()
                 .status(status)
                 .header("Content-Type", "application/json")

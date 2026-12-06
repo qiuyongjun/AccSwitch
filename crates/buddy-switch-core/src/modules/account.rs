@@ -635,6 +635,59 @@ pub fn upsert_account_for(region: Region, updated: &Value) -> std::io::Result<()
     .map_err(std::io::Error::other)
 }
 
+/// **字段级**更新账号（按 `id` / `uid` 命中）：只改 `set` 里的键、删 `remove` 里的键，
+/// 不整条替换、**不存在时不新增**。
+///
+/// # 为什么刷新链路必须用它（2026-12-05 安全审计 P1）
+///
+/// 刷新在任何网络请求**之前**就把整条账号对象拿在手里。请求期间用户完全可能删除该账号
+/// 或修改备注；旧实现完成后 `upsert_account_for(整条)`：
+///
+/// ```text
+/// 删除的账号被旧对象重新追加（复活）
+/// 新备注被刷新前的旧值覆盖
+/// ```
+///
+/// 字段级补丁天然规避这两点：账号不在库里 ⇒ `Ok(None)`，调用方据此停止回写；
+/// 在库里 ⇒ 只覆盖令牌 / 刷新状态，备注等本地标注一律保留。
+pub fn patch_account_for(
+    region: Region,
+    identity: &str,
+    set: &Value,
+    remove: &[&str],
+) -> std::io::Result<Option<Value>> {
+    with_accounts_txn(region, || {
+        let mut accounts = load_accounts_checked_for(region)?;
+        let Some(account) = accounts
+            .iter_mut()
+            .find(|account| resolve_account_key(account, identity))
+        else {
+            return Ok(None);
+        };
+        apply_account_patch(account, set, remove)?;
+        let merged = account.clone();
+        save_accounts_for(region, &accounts).map_err(|error| error.to_string())?;
+        Ok(Some(merged))
+    })
+    .map_err(std::io::Error::other)
+}
+
+/// 把字段补丁应用到一条账号记录上。
+fn apply_account_patch(account: &mut Value, set: &Value, remove: &[&str]) -> Result<(), String> {
+    let Some(map) = account.as_object_mut() else {
+        return Err("账号记录不是对象，已拒绝写入".to_string());
+    };
+    if let Some(set) = set.as_object() {
+        for (key, value) in set {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    for key in remove {
+        map.remove(*key);
+    }
+    Ok(())
+}
+
 /// 该账号是否**只有加密信封凭据**（`access_token` 是信封对象）。
 ///
 /// 返回 `Some(可读文案)` 表示「这个账号不能用于需要账号身份的请求」，调用方应
@@ -1127,6 +1180,59 @@ mod tests {
         );
         // 阴性对照：只读路径仍容错（界面要能打开，不能因为库坏了就整页报错）。
         assert!(load_accounts_for(region).is_empty());
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★ 刷新落盘用字段级补丁：保留并发编辑的本地标注，且**绝不复活**已删账号。
+    ///
+    /// 可证伪：把 `patch_account_for` 改回 `upsert_account_for(整条旧对象)` ⇒
+    /// 第 1 条断言（备注保持最新值）与第 3 条断言（删除后不新增）全红。
+    #[test]
+    fn patch_account_keeps_local_fields_and_never_resurrects() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-account-patch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建隔离目录");
+        let guard = crate::modules::config::HomeOverrideGuard::set(&dir);
+        let region = crate::modules::region::Region::Cn;
+
+        save_accounts_for(
+            region,
+            &[json!({
+                "id": "a1", "uid": "u1",
+                "access_token": "old-at", "refresh_token": "old-rt",
+                "remark": "刷新期间的新备注", "groupName": "G",
+                "needs_relogin": true,
+            })],
+        )
+        .expect("seed accounts");
+
+        let merged = patch_account_for(
+            region,
+            "a1",
+            &json!({"access_token": "new-at", "refresh_token": "new-rt"}),
+            &["needs_relogin"],
+        )
+        .expect("patch 可写")
+        .expect("账号存在");
+        assert_eq!(
+            merged["remark"],
+            json!("刷新期间的新备注"),
+            "备注不得被旧对象覆盖"
+        );
+        assert_eq!(merged["groupName"], json!("G"));
+        assert_eq!(merged["access_token"], json!("new-at"));
+        assert!(merged.get("needs_relogin").is_none(), "失败标记应被删除");
+
+        // 模拟刷新等待期间账号被删除：不得复活。
+        save_accounts_for(region, &[]).expect("清空账号库");
+        let outcome = patch_account_for(region, "a1", &json!({"access_token": "newer-at"}), &[])
+            .expect("patch 可写");
+        assert!(outcome.is_none(), "已删除账号必须返回 None");
+        assert!(load_accounts_for(region).is_empty(), "不得重新追加已删账号");
 
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1844,6 +1950,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// ★ 恢复中途失败（live 已落、trash 未落）必须**可重试补齐**。
+    ///
+    /// 可证伪：删掉 `restore_account_for` 里「live 与回收站条目逐字段相同」的补齐分支
+    /// ⇒ 本用例第一条断言变红（恢复永远卡在「账号库中已存在」）。
+    /// 另一份账号（字段不同）仍必须被拒，见上一个用例的末尾断言。
+    #[test]
+    fn restore_completes_an_interrupted_move() {
+        let dir = std::env::temp_dir().join(format!(
+            "buddy-switch-trash-retry-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let guard = crate::modules::config::HomeOverrideGuard::set(&dir);
+
+        save_accounts_for(
+            Region::Cn,
+            &[json!({
+                "id": "a1", "uid": "u1", "nickname": "甲",
+                "access_token": "AT", "refresh_token": "RT",
+            })],
+        )
+        .expect("seed");
+        delete_account_for(Region::Cn, "a1").expect("软删除");
+
+        // 模拟上一次恢复的中间态：live 已写入、回收站还没收尾（两次写无法原子）。
+        let mut trash = load_trash_for(Region::Cn);
+        let entry = trash.remove(0);
+        save_accounts_for(Region::Cn, &[entry.account.clone()]).expect("模拟半恢复");
+
+        restore_account_for(Region::Cn, "a1").expect("半恢复必须能重试补齐");
+        assert!(load_trash_for(Region::Cn).is_empty(), "补齐后回收站应收尾");
+        let live = load_accounts_for(Region::Cn);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0]["access_token"], "AT", "补齐不得改动 live 里的记录");
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// ★ 永久删除（purge）从回收站真删；留存 sweep 清过期 + 裁上限（先到先出）。
     #[test]
     fn purge_removes_and_sweep_enforces_retention_and_cap() {
@@ -2228,16 +2373,25 @@ pub fn trash_account_for(region: Region, key: &str) -> Result<(), String> {
     //   会随旧快照整份写回，被删除的账号又「复活」）。
     with_accounts_txn(region, || {
         let mut accounts = load_accounts_checked_from_path(&live_path)?;
+        let now = now_ms();
+        let mut trash = load_trash_from_path(&trash_path);
         let Some(index) = accounts
             .iter()
             .position(|account| resolve_account_key(account, key))
         else {
+            // 幂等重试：上一次可能已删掉 live，只是后续步骤失败 ⇒ 视为已删除。
+            if trash
+                .iter()
+                .any(|entry| resolve_account_key(&entry.account, key))
+            {
+                return Ok(());
+            }
             return Err("账号不存在".to_string());
         };
         let account = accounts.remove(index);
 
-        let now = now_ms();
-        let mut trash = load_trash_from_path(&trash_path);
+        // 幂等：先清同 key 的旧条目，避免「trash 写成功、live 写失败」的重试留下双份。
+        trash.retain(|entry| !resolve_account_key(&entry.account, key));
         trash.push(TrashEntry {
             account,
             deleted_at: now,
@@ -2246,15 +2400,20 @@ pub fn trash_account_for(region: Region, key: &str) -> Result<(), String> {
         });
         sweep_trash_entries(&mut trash, now);
 
-        save_accounts_to_path(&live_path, &accounts).map_err(|error| error.to_string())?;
+        // ★ 新增侧（回收站）先落，删除侧（live）后落：中途失败 / 进程退出时凭据
+        //   至少保留在一侧，不会两边都没有（2026-12-05 安全审计 P1）。
         save_trash_to_path(&trash_path, &trash).map_err(|error| error.to_string())?;
+        save_accounts_to_path(&live_path, &accounts).map_err(|error| error.to_string())?;
         Ok(())
     })
 }
 
 /// 恢复：把账号从回收站**移回** live（谓词 `id` **或** `uid`）。
 ///
-/// live 已存在同 key 记录 ⇒ `Err`（**不覆盖**，避免把现有账号冲掉而丢数据）。
+/// live 已存在同 key 记录 ⇒ 分两种情形：
+/// - 与回收站里这份**逐字段相同**：上次恢复已把 live 落盘、只差回收站收尾
+///   （两次写不原子）⇒ **幂等补齐**，补删回收站条目后返回 `Ok`；
+/// - 不同：是另一份账号 ⇒ `Err`（**不覆盖**，避免把现有账号冲掉而丢数据）。
 pub fn restore_account_for(region: Region, key: &str) -> Result<(), String> {
     let live_path = accounts_file_for(region);
     let trash_path = accounts_trash_file_for(region);
@@ -2267,11 +2426,18 @@ pub fn restore_account_for(region: Region, key: &str) -> Result<(), String> {
             return Err("回收站中没有该账号".to_string());
         };
         let mut accounts = load_accounts_checked_from_path(&live_path)?;
-        if accounts
+        if let Some(live_index) = accounts
             .iter()
-            .any(|account| resolve_account_key(account, key))
+            .position(|account| resolve_account_key(account, key))
         {
-            return Err("账号库中已存在该账号，无法恢复".to_string());
+            if accounts[live_index] != trash[index].account {
+                return Err("账号库中已存在该账号，无法恢复".to_string());
+            }
+            // ★ 幂等补齐：上次恢复的 live 已落、trash 未落（写盘失败 / 进程退出）
+            //   ⇒ 直接收尾，否则这条恢复永远卡在「账号库中已存在」。
+            trash.remove(index);
+            save_trash_to_path(&trash_path, &trash).map_err(|error| error.to_string())?;
+            return Ok(());
         }
         let entry = trash.remove(index);
         accounts.push(entry.account);
@@ -2287,7 +2453,9 @@ pub fn restore_account_for(region: Region, key: &str) -> Result<(), String> {
 /// 无需额外处理（区别于 Trae 侧需另删登录态快照目录）。前端必须走 danger 二次确认。
 pub fn purge_account_for(region: Region, key: &str) -> Result<(), String> {
     let trash_path = accounts_trash_file_for(region);
-    accounts_txn::with_txn(&trash_path, || {
+    // ★ 与软删除 / 恢复共用**同一把**（live 库的）锁：只锁回收站文件时，
+    //   并发软删除会把旧快照里的条目整份写回，刚永久删除的凭据就此复活。
+    with_accounts_txn(region, || {
         let mut trash = load_trash_from_path(&trash_path);
         let before = trash.len();
         trash.retain(|entry| !resolve_account_key(&entry.account, key));
@@ -2307,21 +2475,33 @@ pub fn load_trash_for(region: Region) -> Vec<TrashEntry> {
 /// 清空某 region 的回收站，返回删除条数（**不可逆**）。
 pub fn clear_trash_for(region: Region) -> usize {
     let trash_path = accounts_trash_file_for(region);
-    let before = load_trash_from_path(&trash_path).len();
-    if before > 0 {
-        let _ = save_trash_to_path(&trash_path, &[]);
-    }
-    before
+    let mut cleared = 0usize;
+    // 与软删除 / 恢复 / 永久删除共用同一把锁（见 `purge_account_for` 的注释）。
+    let _ = with_accounts_txn(region, || {
+        let before = load_trash_from_path(&trash_path).len();
+        if before > 0 {
+            save_trash_to_path(&trash_path, &[]).map_err(|error| error.to_string())?;
+        }
+        cleared = before;
+        Ok(())
+    });
+    cleared
 }
 
 /// 留存清理（单 region）：清过期 + 裁上限。返回被清理条数。
 pub fn sweep_trash_for(region: Region, now: i64) -> usize {
     let trash_path = accounts_trash_file_for(region);
-    let mut trash = load_trash_from_path(&trash_path);
-    let removed = sweep_trash_entries(&mut trash, now);
-    if removed > 0 {
-        let _ = save_trash_to_path(&trash_path, &trash);
-    }
+    let mut removed = 0usize;
+    // 与软删除 / 恢复 / 永久删除共用同一把锁（见 `purge_account_for` 的注释）。
+    let _ = with_accounts_txn(region, || {
+        let mut trash = load_trash_from_path(&trash_path);
+        let count = sweep_trash_entries(&mut trash, now);
+        if count > 0 {
+            save_trash_to_path(&trash_path, &trash).map_err(|error| error.to_string())?;
+        }
+        removed = count;
+        Ok(())
+    });
     removed
 }
 

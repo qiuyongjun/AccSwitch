@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::modules::accounts_txn;
 use crate::modules::export_import::{ConflictPolicy, MergeOutcome, TokenPolicy};
 use crate::modules::trae::account::{self, RawAccount};
 use crate::modules::trae::variant::TraeVariant;
@@ -251,7 +252,9 @@ pub fn import_accounts_for(
         //    另一份数据却没了，且没有任何报错。
         //    这不是假想风险：同族的 `GroupsFile`（`account.rs`）已经是 `groups` + `membership`
         //    双键结构，`AccountsFile` 目前单键只是**当前**状态，不是承诺。
-        account::save_accounts_for(variant, &file).map_err(|e| format!("保存账号库失败：{e}"))?;
+        // ★ 冲突哨兵必须逐字上抛（与 WB 侧同一纪律，见 `accounts_txn::error_message`）。
+        account::save_accounts_for(variant, &file)
+            .map_err(|e| accounts_txn::error_message(e, "保存账号库失败"))?;
         Ok(result)
     })
 }

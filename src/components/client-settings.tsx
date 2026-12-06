@@ -186,6 +186,18 @@ function ClientSettingsPanel() {
 
   // 竞态防护：切槽位 / 刷新时旧请求可能后到，用序号丢弃过期响应。
   const requestSeq = useRef(0);
+  /**
+   * 当前槽位的**同步**镜像。
+   *
+   * 仅靠 `requestSeq` 不够：保存请求在途时切槽，旧槽的响应仍可能被当成新槽的结果，
+   * 甚至用旧槽数据刷新展示。所有异步回调都必须再核对一次「槽位有没有变」。
+   */
+  const selectedRef = useRef<string | null>(null);
+  /**
+   * 比对请求代次：切槽 / 更换比较目标后，旧响应不得回填到新目标上。
+   * （`requestSeq` 只管「读当前槽内容」，比对的是两个任意槽位，需要独立代次。）
+   */
+  const diffSeq = useRef(0);
 
   const loadSlots = useCallback(async () => {
     setSlotsError(null);
@@ -193,10 +205,32 @@ function ClientSettingsPanel() {
       const next = await api.listClientSettingsSlots();
       setSlots(next.slots);
       // 首次进入：优先选中第一个已安装槽位；都未安装则选第一个（仍可看路径）。
-      setSelected((prev) => prev ?? next.slots.find((s) => s.installed)?.key ?? next.slots[0]?.key ?? null);
+      if (!selectedRef.current) {
+        const first = next.slots.find((s) => s.installed)?.key ?? next.slots[0]?.key ?? null;
+        selectedRef.current = first;
+        setSelected(first);
+      }
     } catch (cause) {
       setSlotsError(api.asError(cause));
     }
+  }, []);
+
+  /** 切槽位：立即作废在途读取并清空旧槽内容，避免加载期间还能看到 / 编辑旧槽。 */
+  const selectSlot = useCallback((slot: string) => {
+    if (selectedRef.current === slot) return;
+    selectedRef.current = slot;
+    requestSeq.current += 1;
+    diffSeq.current += 1;
+    setSelected(slot);
+    setRead(null);
+    setReadError(null);
+    setReadLoading(true);
+    setDrafts({});
+    setRowNotice(null);
+    setNotice(null);
+    setShowRaw(false);
+    setBackups(null);
+    setDiffResult(null);
   }, []);
 
   useEffect(() => {
@@ -204,20 +238,28 @@ function ClientSettingsPanel() {
   }, [loadSlots]);
 
   const loadBackups = useCallback(async (slot: string) => {
+    // ★ 切槽后旧调用（保存 / 恢复的收尾）不得再把 loading 置真：它的 finally 因
+    //   槽位不符不会复位，会把新槽的备份面板永久停在骨架态（读取失败时尤其明显）。
+    if (selectedRef.current !== slot) return;
     setBackupsLoading(true);
     try {
       const next = await api.listClientSettingsBackups(slot);
+      if (selectedRef.current !== slot) return;
       setBackups(next);
     } catch {
+      if (selectedRef.current !== slot) return;
       // 备份列表读失败不阻断主视图：置空即可（面板顶部已有错误位）。
       setBackups(null);
     } finally {
-      setBackupsLoading(false);
+      if (selectedRef.current === slot) setBackupsLoading(false);
     }
   }, []);
 
   const loadRead = useCallback(
     async (slot: string) => {
+      // ★ 切槽后旧调用不得再占用序号：否则会把新槽的在途读取作废，
+      //   且 loading 因槽位不符无人复位（主面板骨架永久卡住）。
+      if (selectedRef.current !== slot) return;
       const seq = ++requestSeq.current;
       setReadLoading(true);
       setReadError(null);
@@ -225,17 +267,17 @@ function ClientSettingsPanel() {
       setShowRaw(false);
       try {
         const next = await api.readClientSettings(slot);
-        if (seq !== requestSeq.current) return;
+        if (seq !== requestSeq.current || selectedRef.current !== slot) return;
         setRead(next);
         // 新数据到达即丢弃旧草稿，避免把上一份文件的行内修改带过去。
         setDrafts({});
         setRowNotice(null);
       } catch (cause) {
-        if (seq !== requestSeq.current) return;
+        if (seq !== requestSeq.current || selectedRef.current !== slot) return;
         setRead(null);
         setReadError(api.asError(cause));
       } finally {
-        if (seq === requestSeq.current) setReadLoading(false);
+        if (seq === requestSeq.current && selectedRef.current === slot) setReadLoading(false);
       }
     },
     [],
@@ -263,6 +305,9 @@ function ClientSettingsPanel() {
 
   async function saveValue(key: string, draftText: string) {
     if (!selected || savingKey) return;
+    // ★ 草稿属于发起保存时的槽位；切槽后旧草稿既不可见，也不得写进新槽。
+    const slot = selected;
+    if (selectedRef.current !== slot) return;
     const parsed = parseRawValue(draftText);
     if (!parsed.ok) {
       setRowNotice({
@@ -276,7 +321,9 @@ function ClientSettingsPanel() {
     setNotice(null);
     setRowNotice(null);
     try {
-      const result = await api.patchClientSettings(selected, { [key]: parsed.value });
+      const result = await api.patchClientSettings(slot, { [key]: parsed.value });
+      // 写后核对：期间切了槽 ⇒ 本次结果不属于当前展示的槽位。
+      if (selectedRef.current !== slot) return;
       let message: string;
       if (!result.changed) {
         message = t("clientSettings.edit.unchanged");
@@ -286,11 +333,13 @@ function ClientSettingsPanel() {
           : t("clientSettings.edit.noBackup");
         message = `${t("clientSettings.edit.done", { keys: result.keys.join(", ") })} · ${backupText}`;
       }
-      await loadRead(selected);
-      await loadBackups(selected);
+      await loadRead(slot);
+      await loadBackups(slot);
+      if (selectedRef.current !== slot) return;
       // 放在重载之后：`loadRead` 会清空行内提示。
       setRowNotice({ key, type: "ok", text: message });
     } catch (cause) {
+      if (selectedRef.current !== slot) return;
       setRowNotice({
         key,
         type: "err",
@@ -303,14 +352,18 @@ function ClientSettingsPanel() {
 
   async function onRestore(id: string) {
     if (!selected || restoringId) return;
+    const slot = selected;
+    if (selectedRef.current !== slot) return;
     setRestoringId(id);
     setNotice(null);
     try {
-      await api.restoreClientSettingsBackup(selected, id);
+      await api.restoreClientSettingsBackup(slot, id);
+      if (selectedRef.current !== slot) return;
       setNotice({ type: "ok", text: t("clientSettings.backups.done", { id }) });
-      await loadRead(selected);
-      await loadBackups(selected);
+      await loadRead(slot);
+      await loadBackups(slot);
     } catch (cause) {
+      if (selectedRef.current !== slot) return;
       setNotice({
         type: "err",
         text: t("clientSettings.backups.failed", { message: api.asError(cause) }),
@@ -322,11 +375,16 @@ function ClientSettingsPanel() {
 
   async function onDiff() {
     if (!diffA || !diffB || diffing) return;
+    const seq = ++diffSeq.current;
     setDiffing(true);
     setNotice(null);
     try {
-      setDiffResult(await api.diffClientSettings(diffA, diffB));
+      const result = await api.diffClientSettings(diffA, diffB);
+      // 期间切槽 / 换了比较目标 ⇒ 这份结果不属于当前目标，丢弃。
+      if (seq !== diffSeq.current) return;
+      setDiffResult(result);
     } catch (cause) {
+      if (seq !== diffSeq.current) return;
       setDiffResult(null);
       setNotice({ type: "err", text: t("clientSettings.diff.failed", { message: api.asError(cause) }) });
     } finally {
@@ -364,7 +422,7 @@ function ClientSettingsPanel() {
       <div className="flex flex-wrap items-center gap-3">
         <Select
           value={selected ?? undefined}
-          onValueChange={(value) => setSelected(value)}
+          onValueChange={selectSlot}
         >
           <SelectTrigger className="w-[240px]" aria-label={t("clientSettings.title")}>
             <SelectValue placeholder={t("clientSettings.loading")} />
@@ -634,8 +692,26 @@ function ClientSettingsPanel() {
             </div>
             <Card className="min-w-0 gap-0 overflow-hidden rounded-xl p-4 shadow-none">
               <div className="flex flex-wrap items-end gap-3">
-                <SlotPicker label={t("clientSettings.diff.a")} value={diffA} slots={slots} onChange={setDiffA} />
-                <SlotPicker label={t("clientSettings.diff.b")} value={diffB} slots={slots} onChange={setDiffB} />
+                <SlotPicker
+                  label={t("clientSettings.diff.a")}
+                  value={diffA}
+                  slots={slots}
+                  onChange={(value) => {
+                    diffSeq.current += 1;
+                    setDiffResult(null);
+                    setDiffA(value);
+                  }}
+                />
+                <SlotPicker
+                  label={t("clientSettings.diff.b")}
+                  value={diffB}
+                  slots={slots}
+                  onChange={(value) => {
+                    diffSeq.current += 1;
+                    setDiffResult(null);
+                    setDiffB(value);
+                  }}
+                />
                 <Button
                   size="sm"
                   variant="outline"

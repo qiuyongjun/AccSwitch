@@ -508,12 +508,22 @@ fn apply_payload(payload: &Value) -> Result<Value, String> {
         };
 
         let merged = (|| -> Result<_, String> {
-            let mut local = (spec.read)(scope)?;
             let mut incoming = incoming.clone();
             let dropped = normalize_incoming(scope, &mut incoming);
-            let mut counts = (spec.merge)(scope, &mut local, &incoming, ConflictPolicy::Overwrite);
+            // ★ 账号分区必须走**同一个账号事务**（read → merge → write）：否则后台刷新
+            //   夹在读写之间时，刚落盘的新令牌会被旧快照整份覆盖（2026-12-05 安全审计 P1）。
+            //   回退分支保留给未来可能加入的非账号分区（同步负载当前只有 accounts）。
+            let mut counts = match spec.merge_commit {
+                Some(commit) => commit(scope, &incoming, ConflictPolicy::Overwrite)?,
+                None => {
+                    let mut local = (spec.read)(scope)?;
+                    let counts =
+                        (spec.merge)(scope, &mut local, &incoming, ConflictPolicy::Overwrite);
+                    (spec.write)(scope, &local)?;
+                    counts
+                }
+            };
             counts.skipped += dropped;
-            (spec.write)(scope, &local)?;
             Ok(counts)
         })();
 
