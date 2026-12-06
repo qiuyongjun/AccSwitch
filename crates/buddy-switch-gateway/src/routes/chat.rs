@@ -232,6 +232,8 @@ pub async fn chat_for_region(
             prefix,
             account,
             uid,
+            // ★ 在途租约：流式交给 `prefix_stream` 捕获，非流式随本作用域结束归还。
+            lease,
         }) => {
             // ★ 上游**响应头**已到 ⇒ 此刻的耗时就是 `latencyMs`（TTFB，与改造前逐字同语义）。
             //   绝不能等到流结束再算 —— 那是 `totalMs`（2026-10-15 事故根因）。
@@ -271,12 +273,17 @@ pub async fn chat_for_region(
                 sse_response(SsePassthrough::new(
                     crate::protocol::reasoning::ReasoningDelta::new(
                         crate::protocol::usage_tap::UsageTap::new(
-                            relay::prefix_stream(prefix, response),
+                            relay::prefix_stream(prefix, response, lease),
                             sinks,
                         )
                         // ★ 流内信封错误（P0-3 流式半边）：逐帧旁听，命中就记冷却 +
                         //   计模型闸门。**不改字节**，客户端看到的内容与改造前完全一致。
-                        .with_error_sink(relay::envelope_error_sink(&state, &uid, &model)),
+                        .with_error_sink(relay::envelope_error_sink(
+                            &state,
+                            relay::realm_of(region),
+                            &uid,
+                            &model,
+                        )),
                     ),
                 ))
             } else {
@@ -361,7 +368,7 @@ async fn envelope_error_response(
 
     // 治理副作用与 HTTP 非 2xx 走**同一条**路径（冷却口径、熔断、模型闸门都一致），
     // 收在 `relay::note_envelope_failure` 里供三条路由共用。
-    relay::note_envelope_failure(state, uid, model, &envelope.event).await;
+    relay::note_envelope_failure(state, relay::realm_of(region), uid, model, &envelope.event).await;
 
     let elapsed_ms = started.elapsed().as_millis() as i64;
     state.log.record(

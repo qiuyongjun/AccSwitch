@@ -9,9 +9,10 @@
 //! - 账号被禁用（12153 三振）时立即跳出——继续重试没有意义；
 //! - 全部失败时返回**最后一个**上游错误（而非第一个），它对用户更有诊断价值。
 //!
-//! 已知偏差（有意为之，非缺陷）：在途租约在**拿到响应头**后即释放，而非持有到流
-//! 结束。流式场景下这会略微放松并发保护，换取实现不需要把池句柄塞进响应流；
-//! 非流式场景无差别（响应体在 handler 内被消费完毕）。
+//! 在途租约**持有到响应体消费完毕**：成功时随 [`RelayOutcome::Ok::lease`] 交给路由层，
+//! 流式场景由 [`prefix_stream`] 捕获（客户端断开 ⇒ body 被丢弃 ⇒ 租约归还），非流式在
+//! handler 内读完正文后随作用域结束归还。改造前「拿到响应头即释放」会让长流式请求
+//! 绕开并发上限。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -176,6 +177,12 @@ pub enum RelayOutcome {
         account: String,
         /// 命中账号的 uid（用于后续记账本）。
         uid: String,
+        /// 命中账号的**在途租约**（池外回退账号为 `None`）。
+        ///
+        /// ★ 必须随响应一起交出去、并在响应体被消费完（或流被丢弃）之前保持存活：
+        /// 它决定「同账号并发数」的计数。调用方要把它交给 [`prefix_stream`]（流式）
+        /// 或绑定到 handler 作用域（非流式）；**不要**在拿到响应头后就地丢弃。
+        lease: Option<InFlightLease>,
     },
 }
 
@@ -239,13 +246,23 @@ pub(crate) async fn peek_first_frame(
 /// 把 peek 取走的首块**拼回流首**，得到完整的字节流。
 ///
 /// `prefix = None` 时与 `response.bytes_stream()` 逐字等价 —— 没 peek 过的请求零开销。
+///
+/// ★ `lease` 被流**捕获**：租约的归还动作挂在 `Drop` 上，因此它随流存活到流结束
+/// （或客户端断开导致 body 被丢弃）—— 长流式请求不再绕开同账号并发上限。
 pub fn prefix_stream(
     prefix: Option<axum::body::Bytes>,
     response: reqwest::Response,
+    lease: Option<InFlightLease>,
 ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> {
     use futures_util::StreamExt;
     let head: Vec<Result<axum::body::Bytes, reqwest::Error>> = prefix.into_iter().map(Ok).collect();
-    futures_util::stream::iter(head).chain(response.bytes_stream())
+    futures_util::stream::iter(head)
+        .chain(response.bytes_stream())
+        .map(move |item| {
+            // 只捕获不使用：保住 `lease` 的生命周期，`Drop` 时归还额度。
+            let _lease_guard = &lease;
+            item
+        })
 }
 
 /// 非流式：把 peek 取走的首块拼回正文，再读出剩余全部字节。
@@ -299,8 +316,14 @@ pub async fn relay(
 ) -> Result<RelayOutcome, RelayFailure> {
     let probe_tag = next_probe_tag();
     let model = request.model.clone();
+    // 闸门按**域 × 模型**分键（CN / Global 是两个上游）—— 归还探针票必须用同一个域。
+    let realm = realm_of(request.region);
     let outcome = relay_inner(state, request, &probe_tag).await;
-    state.pool.write().await.release_probe(&model, &probe_tag);
+    state
+        .pool
+        .write()
+        .await
+        .release_probe(Some(realm), &model, &probe_tag);
     outcome
 }
 
@@ -428,11 +451,12 @@ async fn relay_inner(
         //
         // 与下面的「本轮第 2 个账号失败即停」是两个层次：那条只能挽回**当前**这一轮，
         // 这条让**后续请求**也直接快速失败 —— 否则每个新请求都要重新撞一遍同样的墙。
-        if let Some(block) = state
-            .pool
-            .write()
-            .await
-            .admit_model(&request.model, now_ms, probe_tag)
+        if let Some(block) =
+            state
+                .pool
+                .write()
+                .await
+                .admit_model(Some(realm), &request.model, now_ms, probe_tag)
         {
             // ★★ issue #106：闸门短路必须**自带错误**，不能落到下面 `last == None` 的兜底。
             //
@@ -543,12 +567,12 @@ async fn relay_inner(
         // ★ 回退账号（池为空时由 `AccountSelector` 选出）**不在池里**，没有在途额度
         //   可占：硬申请只会排到 `acquire_timeout_ms` 再被误报「在途已满」。
         let in_pool = !uid.is_empty() && state.pool.read().await.get(&uid).is_some();
-        let _lease = if in_pool {
+        let lease = if in_pool {
             acquire_with_wait(state, &uid, config.pool.acquire_timeout_ms).await
         } else {
             None
         };
-        if in_pool && _lease.is_none() {
+        if in_pool && lease.is_none() {
             attempts.push(UpstreamAttempt {
                 account: account_name.clone(),
                 uid: uid.clone(),
@@ -594,9 +618,11 @@ async fn relay_inner(
             }
         };
 
-        // ★ 这里原本有一句手写的 `release(&uid)`。现在归还由 `_lease` 的 `Drop` 负责
-        //   （见上），**不要再加回来**：两句 release 会把计数压成负数（虽然有幂等保护，
+        // ★ 这里原本有一句手写的 `release(&uid)`。现在归还由 `lease` 的 `Drop` 负责，
+        //   **不要再加回来**：两句 release 会把计数压成负数（虽然有幂等保护，
         //   但语义上会让「同账号并发数」永久少算）。
+        //   成功路径把 `lease` 移交给 `RelayOutcome::Ok`（随响应体消费完毕才归还）；
+        //   失败 / 换号路径在作用域结束时就地归还。
 
         match result {
             UpstreamChatResult::Ok(ok) => {
@@ -617,7 +643,7 @@ async fn relay_inner(
                             let disabled =
                                 pool.apply_upstream_error(&uid, &request.model, &event, now_ms);
                             let gate_opened = if is_model_level(&event) {
-                                pool.note_model_failure(&request.model, now_ms)
+                                pool.note_model_failure(Some(realm), &request.model, now_ms)
                             } else {
                                 false
                             };
@@ -661,7 +687,7 @@ async fn relay_inner(
                     {
                         let mut pool = state.pool.write().await;
                         pool.note_success(&uid, &request.model, 0.0, 0, now_ms);
-                        pool.note_model_success(&request.model);
+                        pool.note_model_success(Some(realm), &request.model);
                     }
                     // 会话粘性：**只在成功之后**绑定，让下一轮优先复用这个账号。
                     if let Some(key) = sticky_key.as_deref() {
@@ -673,6 +699,7 @@ async fn relay_inner(
                     prefix,
                     account: account_name,
                     uid,
+                    lease,
                 });
             }
             UpstreamChatResult::Err {
@@ -689,7 +716,7 @@ async fn relay_inner(
                     // 只有**模型级**失败才计入闸门：账号级 429 / 402 / 5xx 是「那个号的事」，
                     // 计进来会让「一个号额度耗尽」把整个模型停掉（误触发比不触发更糟）。
                     let gate_opened = if is_model_level(&event) {
-                        pool.note_model_failure(&request.model, now_ms)
+                        pool.note_model_failure(Some(realm), &request.model, now_ms)
                     } else {
                         false
                     };
@@ -866,6 +893,8 @@ fn should_rotate(event: &UpstreamEvent, attempt: usize) -> bool {
 /// 而阻塞流会让客户端感知到「卡住」——那是更坏的结果。
 pub struct EnvelopeErrorSink {
     state: GatewayState,
+    /// 闸门域（CN / Global 分键）。
+    realm: RealmTag,
     uid: String,
     model: String,
 }
@@ -873,10 +902,11 @@ pub struct EnvelopeErrorSink {
 impl crate::protocol::usage_tap::StreamErrorSink for EnvelopeErrorSink {
     fn on_error(&self, error: crate::protocol::error_sniffer::SniffedError) {
         let state = self.state.clone();
+        let realm = self.realm;
         let uid = self.uid.clone();
         let model = self.model.clone();
         tokio::spawn(async move {
-            note_envelope_failure(&state, &uid, &model, &error.event).await;
+            note_envelope_failure(&state, realm, &uid, &model, &error.event).await;
         });
     }
 }
@@ -884,6 +914,7 @@ impl crate::protocol::usage_tap::StreamErrorSink for EnvelopeErrorSink {
 /// 构造流内错误接收方；`uid` 为空（没选到账号）时返回 `None` —— 没有账号就没有可冷却的对象。
 pub fn envelope_error_sink(
     state: &GatewayState,
+    realm: RealmTag,
     uid: &str,
     model: &str,
 ) -> Option<std::sync::Arc<dyn crate::protocol::usage_tap::StreamErrorSink>> {
@@ -892,6 +923,7 @@ pub fn envelope_error_sink(
     }
     Some(std::sync::Arc::new(EnvelopeErrorSink {
         state: state.clone(),
+        realm,
         uid: uid.to_string(),
         model: model.to_string(),
     }))
@@ -908,6 +940,7 @@ pub fn envelope_error_sink(
 /// `uid` 为空（未选到账号）时什么也不做 —— 与 HTTP 非 2xx 的治理路径一致。
 pub async fn note_envelope_failure(
     state: &GatewayState,
+    realm: RealmTag,
     uid: &str,
     model: &str,
     event: &UpstreamEvent,
@@ -919,7 +952,7 @@ pub async fn note_envelope_failure(
     let mut pool = state.pool.write().await;
     pool.apply_upstream_error(uid, model, event, now_ms);
     if is_model_level(event) {
-        pool.note_model_failure(model, now_ms);
+        pool.note_model_failure(Some(realm), model, now_ms);
     }
 }
 
@@ -2148,7 +2181,7 @@ mod first_frame_tests {
         if let Some(prefix) = prefix {
             collected.extend_from_slice(&prefix);
         }
-        let mut stream = Box::pin(prefix_stream(None, response));
+        let mut stream = Box::pin(prefix_stream(None, response, None));
         while let Some(chunk) = stream.next().await {
             collected.extend_from_slice(&chunk.expect("chunk"));
         }

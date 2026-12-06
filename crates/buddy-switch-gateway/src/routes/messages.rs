@@ -213,6 +213,8 @@ pub async fn messages_for_region(
             prefix,
             account,
             uid,
+            // ★ 在途租约：流式交给 `prefix_stream` 捕获，非流式随本作用域结束归还。
+            lease,
         }) => {
             // ★ 上游**响应头**已到 ⇒ 此刻的耗时就是 `latencyMs`（TTFB）；总耗时是 `totalMs`。
             let header_at_ms = started.elapsed().as_millis() as i64;
@@ -248,11 +250,16 @@ pub async fn messages_for_region(
                 sse_response(
                     AnthropicSseStream::new(
                         crate::protocol::usage_tap::UsageTap::new(
-                            relay::prefix_stream(prefix, response),
+                            relay::prefix_stream(prefix, response, lease),
                             sinks,
                         )
                         // ★ 流内信封错误：与 chat 路由同一判据，只是错误体形状不同。
-                        .with_error_sink(relay::envelope_error_sink(&state, &uid, &model)),
+                        .with_error_sink(relay::envelope_error_sink(
+                            &state,
+                            relay::realm_of(region),
+                            &uid,
+                            &model,
+                        )),
                         model,
                     )
                     // ★ issue #139：`message_start` 必须当场给 `input_tokens`，而上游
@@ -268,7 +275,14 @@ pub async fn messages_for_region(
                 // ★ 200 信封错误（P0-3）：与 chat 路由同一判据、同一治理副作用，
                 //   只是对外错误体走 Anthropic 形状。
                 if let Some(envelope) = crate::protocol::error_sniffer::sniff_http_body(&text) {
-                    relay::note_envelope_failure(&state, &uid, &model, &envelope.event).await;
+                    relay::note_envelope_failure(
+                        &state,
+                        relay::realm_of(region),
+                        &uid,
+                        &model,
+                        &envelope.event,
+                    )
+                    .await;
                     let elapsed_ms = started.elapsed().as_millis() as i64;
                     state.log.record(
                         RequestMeta {

@@ -178,7 +178,11 @@ pub async fn biz_for_region(
 
     match outcome {
         Ok(RelayOutcome::Ok {
-            response, prefix, ..
+            response,
+            prefix,
+            // ★ 非流式：租约绑定到本作用域，正文读完后随作用域结束归还。
+            lease: _lease,
+            ..
         }) => {
             // ⑤ **透传响应**（状态码 + 正文），**不做协议转换**。
             //

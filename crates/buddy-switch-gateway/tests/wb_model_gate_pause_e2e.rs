@@ -29,6 +29,7 @@ use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
 
 use buddy_switch_core::modules::region::Region;
+use buddy_switch_gateway::pool::RealmTag;
 use buddy_switch_gateway::{router, GatewayConfig, GatewayState};
 
 /// 串行化所有触碰 `BUDDY_SWITCH_HOME` 的用例。
@@ -89,15 +90,22 @@ async fn paused_model_gate_returns_503_with_retry_after_instead_of_401() {
     // 把闸门真的压下去：默认 `gate_threshold = 2` ⇒ 连记两次模型级失败即暂停。
     {
         let mut pool = state.pool.write().await;
-        assert!(!pool.note_model_failure(model, now_ms), "第 1 次不该开闸");
-        assert!(pool.note_model_failure(model, now_ms), "第 2 次必须开闸");
+        // 闸门按「域 × 模型」分键，必须与请求的 `Region::Cn` 同一域才会命中。
+        assert!(
+            !pool.note_model_failure(Some(RealmTag::Cn), model, now_ms),
+            "第 1 次不该开闸"
+        );
+        assert!(
+            pool.note_model_failure(Some(RealmTag::Cn), model, now_ms),
+            "第 2 次必须开闸"
+        );
     }
 
     // 前提自检：此刻闸门确实挡着（否则下面的 503 可能来自别的原因，断言就假了）。
     {
         let mut pool = state.pool.write().await;
         let block = pool
-            .admit_model(model, now_ms, "probe-gate")
+            .admit_model(Some(RealmTag::Cn), model, now_ms, "probe-gate")
             .expect("暂停中必须被挡住（前提自检）");
         assert!(block.remain_ms > 0, "剩余时长必须为正");
         assert_eq!(
@@ -155,8 +163,13 @@ async fn paused_model_gate_returns_503_with_retry_after_instead_of_401() {
     {
         let mut pool = state.pool.write().await;
         assert!(
-            pool.admit_model("deepseek-v4-flash", now_ms, "probe-other")
-                .is_none(),
+            pool.admit_model(
+                Some(RealmTag::Cn),
+                "deepseek-v4-flash",
+                now_ms,
+                "probe-other"
+            )
+            .is_none(),
             "另一个模型不得被同一道闸门挡住"
         );
     }
@@ -185,7 +198,7 @@ async fn paused_model_gate_returns_503_with_retry_after_instead_of_401() {
 ///   `pool::pick::tests::model_cooling_until_ignores_other_models` 钉住。
 #[tokio::test]
 async fn single_account_model_cooldown_returns_503_instead_of_401() {
-    use buddy_switch_gateway::pool::{RealmTag, UpstreamEvent};
+    use buddy_switch_gateway::pool::UpstreamEvent;
 
     let _guard = guard();
     let home = isolated_home("single-cooled");
@@ -218,7 +231,8 @@ async fn single_account_model_cooldown_returns_503_instead_of_401() {
     {
         let mut pool = state.pool.write().await;
         assert!(
-            pool.admit_model(model, now_ms, "probe-gate").is_none(),
+            pool.admit_model(Some(RealmTag::Cn), model, now_ms, "probe-gate")
+                .is_none(),
             "单账号池不该开闸（去重账号数上限 1 < gate_threshold 2）"
         );
     }
@@ -313,8 +327,8 @@ async fn abandoned_probe_is_returned_when_the_request_has_no_model_verdict() {
     let now_ms = buddy_switch_gateway::timeutil::now_ms();
     {
         let mut pool = state.pool.write().await;
-        pool.note_model_failure(model, now_ms);
-        pool.note_model_failure(model, now_ms);
+        pool.note_model_failure(Some(RealmTag::Cn), model, now_ms);
+        pool.note_model_failure(Some(RealmTag::Cn), model, now_ms);
     }
     // 等闸门到期（1ms 退避）。
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -334,7 +348,8 @@ async fn abandoned_probe_is_returned_when_the_request_has_no_model_verdict() {
     let later = buddy_switch_gateway::timeutil::now_ms();
     let mut pool = state.pool.write().await;
     assert!(
-        pool.admit_model(model, later, "req-next").is_none(),
+        pool.admit_model(Some(RealmTag::Cn), model, later, "req-next")
+            .is_none(),
         "上一个请求没有模型级结论 ⇒ 票必须归还，否则整模型要被白锁 120 秒"
     );
 

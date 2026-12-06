@@ -34,7 +34,15 @@
 
 use std::collections::HashMap;
 
-use crate::pool::PoolConfig;
+use crate::pool::{realm_key, PoolConfig, RealmTag};
+
+/// 闸门键：**域 × 模型**。
+///
+/// 同名模型在 CN / Global 是**两个上游**，限流互不相干 —— 只按模型名分键时，
+/// 国内某模型被限流会把国际版同名模型一起停掉（2026-12-06 审查 P2）。
+fn gate_key(realm: Option<RealmTag>, model: &str) -> String {
+    format!("{}/{}", realm_key(realm), model)
+}
 
 /// 半开探针的租约（毫秒）：领票后这么久仍未回填结果，视为「试出去没回来」。
 ///
@@ -111,17 +119,24 @@ impl ModelGates {
     ///
     /// 只用于**模型级**失败（`6004` 模型限流 / `11102` 封禁）—— 账号级 429 / 402 / 5xx
     /// 是「那个号的事」，换个号大概率就好，计进模型失败数会让闸门频繁误触发。
-    pub fn record_failure(&mut self, model: &str, now_ms: i64, config: &PoolConfig) -> bool {
+    pub fn record_failure(
+        &mut self,
+        realm: Option<RealmTag>,
+        model: &str,
+        now_ms: i64,
+        config: &PoolConfig,
+    ) -> bool {
         if model.is_empty() {
             return false;
         }
+        let key = gate_key(realm, model);
         let window = config.gate_window_ms.max(1);
-        let entry = self.recent.entry(model.to_string()).or_default();
+        let entry = self.recent.entry(key.clone()).or_default();
         entry.retain(|at| now_ms.saturating_sub(*at) <= window);
         entry.push(now_ms);
 
         // 已经在暂停中：只累计计数，不重复开闸（退避在**重新**触发时才翻倍）。
-        if let Some(gate) = self.gates.get(model) {
+        if let Some(gate) = self.gates.get(&key) {
             if gate.phase == GatePhase::Paused && now_ms < gate.until_ms {
                 return false;
             }
@@ -131,7 +146,7 @@ impl ModelGates {
                 let until = now_ms.saturating_add(backoff_ms(config, trips));
                 let failures = gate.failures.max(entry.len());
                 self.gates.insert(
-                    model.to_string(),
+                    key,
                     ModelGate {
                         model: model.to_string(),
                         failures,
@@ -150,10 +165,10 @@ impl ModelGates {
         if entry.len() < config.gate_threshold.max(1) as usize {
             return false;
         }
-        let trips = self.gates.get(model).map(|gate| gate.trips).unwrap_or(0) + 1;
+        let trips = self.gates.get(&key).map(|gate| gate.trips).unwrap_or(0) + 1;
         let until = now_ms.saturating_add(backoff_ms(config, trips));
         self.gates.insert(
-            model.to_string(),
+            key,
             ModelGate {
                 model: model.to_string(),
                 failures: entry.len(),
@@ -171,8 +186,15 @@ impl ModelGates {
     /// 该模型此刻是否应被拒绝；`None` = 放行。
     ///
     /// 到期后**不自动放行全量**：转入 `HalfOpen`，由 [`Self::try_probe`] 发一张探针票。
-    pub fn blocked(&mut self, model: &str, now_ms: i64, config: &PoolConfig) -> Option<GateBlock> {
-        let gate = self.gates.get_mut(model)?;
+    pub fn blocked(
+        &mut self,
+        realm: Option<RealmTag>,
+        model: &str,
+        now_ms: i64,
+        config: &PoolConfig,
+    ) -> Option<GateBlock> {
+        let key = gate_key(realm, model);
+        let gate = self.gates.get_mut(&key)?;
         match gate.phase {
             GatePhase::Paused if now_ms >= gate.until_ms => {
                 gate.phase = GatePhase::HalfOpen;
@@ -198,7 +220,7 @@ impl ModelGates {
                     let failures = gate.failures;
                     let model = gate.model.clone();
                     self.gates.insert(
-                        model.clone(),
+                        key,
                         ModelGate {
                             model: model.clone(),
                             failures,
@@ -232,8 +254,14 @@ impl ModelGates {
     /// | 半开、票已发给**别的**请求 / 仍在暂停 | — | `false`（否则一次到期会放出双倍探针） |
     ///
     /// `owner` 为空串时退化成旧语义（只发一张、永不复用）—— 供不关心归属的调用方使用。
-    pub fn try_probe(&mut self, model: &str, now_ms: i64, owner: &str) -> bool {
-        match self.gates.get_mut(model) {
+    pub fn try_probe(
+        &mut self,
+        realm: Option<RealmTag>,
+        model: &str,
+        now_ms: i64,
+        owner: &str,
+    ) -> bool {
+        match self.gates.get_mut(&gate_key(realm, model)) {
             Some(gate) if gate.phase == GatePhase::HalfOpen => {
                 if gate.probed {
                     return !owner.is_empty() && gate.probe_owner == owner;
@@ -255,9 +283,9 @@ impl ModelGates {
     /// ★ 用来替换 `GateBlock.remain_ms = 0` 那个哨兵值：改造前「票被占用」的响应
     /// 会告诉客户端 `Retry-After: 1`，而真实等待可能是整整 `PROBE_LEASE_MS`（120s）——
     /// 文案写「一两秒」，用户就按 1 秒的节奏去撞一堵 120 秒的墙。
-    pub fn probe_remaining_ms(&self, model: &str, now_ms: i64) -> i64 {
+    pub fn probe_remaining_ms(&self, realm: Option<RealmTag>, model: &str, now_ms: i64) -> i64 {
         self.gates
-            .get(model)
+            .get(&gate_key(realm, model))
             .map(|gate| gate.probe_until_ms.saturating_sub(now_ms).max(0))
             .unwrap_or(0)
     }
@@ -273,8 +301,8 @@ impl ModelGates {
     ///
     /// ⚠️ 只清 `probed` / `probe_until_ms`，**不动** `trips` / `until_ms`：
     /// 「试探没有结论」不是「试探失败」，不该把退避翻倍。
-    pub fn release_probe(&mut self, model: &str, owner: &str) {
-        let Some(gate) = self.gates.get_mut(model) else {
+    pub fn release_probe(&mut self, realm: Option<RealmTag>, model: &str, owner: &str) {
+        let Some(gate) = self.gates.get_mut(&gate_key(realm, model)) else {
             return;
         };
         if gate.probed && !owner.is_empty() && gate.probe_owner == owner {
@@ -284,21 +312,30 @@ impl ModelGates {
         }
     }
 
+    /// 该（域, 模型）窗口内的失败次数（无闸门时为 0）。
+    pub fn failures_of(&self, realm: Option<RealmTag>, model: &str) -> usize {
+        self.gates
+            .get(&gate_key(realm, model))
+            .map(|gate| gate.failures)
+            .unwrap_or(0)
+    }
+
     /// 该模型当前是否有闸门（暂停或半开）。
     ///
     /// 调用方需要它来区分「从来没失败过」与「半开且票已被领走」——
     /// 两者的 `blocked()` 都是 `None`，但后者必须被拒绝。
-    pub fn is_gated(&self, model: &str) -> bool {
-        self.gates.contains_key(model)
+    pub fn is_gated(&self, realm: Option<RealmTag>, model: &str) -> bool {
+        self.gates.contains_key(&gate_key(realm, model))
     }
 
     /// 该模型成功一次 ⇒ 闸门关闭（成功是最强的反证）。
-    pub fn record_success(&mut self, model: &str) {
+    pub fn record_success(&mut self, realm: Option<RealmTag>, model: &str) {
         if model.is_empty() {
             return;
         }
-        self.gates.remove(model);
-        self.recent.remove(model);
+        let key = gate_key(realm, model);
+        self.gates.remove(&key);
+        self.recent.remove(&key);
     }
 
     /// 惰性清理：已关闭（无闸门）且最近失败都在窗口外的条目。
@@ -321,10 +358,10 @@ impl ModelGates {
         self.gates.values().collect()
     }
 
-    /// 单元测试用：按模型取闸门。
+    /// 单元测试用：按（域, 模型）取闸门。
     #[cfg(test)]
-    fn get(&self, model: &str) -> Option<&ModelGate> {
-        self.gates.get(model)
+    fn get(&self, realm: Option<RealmTag>, model: &str) -> Option<&ModelGate> {
+        self.gates.get(&gate_key(realm, model))
     }
 }
 
@@ -358,15 +395,18 @@ mod tests {
         let mut gates = ModelGates::default();
         let cfg = config();
         assert!(
-            !gates.record_failure("m", NOW, &cfg),
+            !gates.record_failure(None, "m", NOW, &cfg),
             "第 1 个账号失败不该开闸"
         );
-        assert!(gates.blocked("m", NOW, &cfg).is_none(), "未开闸 ⇒ 放行");
         assert!(
-            gates.record_failure("m", NOW, &cfg),
+            gates.blocked(None, "m", NOW, &cfg).is_none(),
+            "未开闸 ⇒ 放行"
+        );
+        assert!(
+            gates.record_failure(None, "m", NOW, &cfg),
             "第 2 个账号失败必须开闸"
         );
-        let blocked = gates.blocked("m", NOW, &cfg).expect("必须被挡住");
+        let blocked = gates.blocked(None, "m", NOW, &cfg).expect("必须被挡住");
         assert_eq!(blocked.failures, 2);
         assert!(blocked.remain_ms > 0);
     }
@@ -375,31 +415,31 @@ mod tests {
     fn window_expiry_forgets_old_failures() {
         let mut gates = ModelGates::default();
         let cfg = config();
-        gates.record_failure("m", NOW, &cfg);
+        gates.record_failure(None, "m", NOW, &cfg);
         // 窗口外的第二次失败 ⇒ 计数从 0 重来，不该开闸。
         let later = NOW + 120_000;
-        assert!(!gates.record_failure("m", later, &cfg));
-        assert!(gates.blocked("m", later, &cfg).is_none());
+        assert!(!gates.record_failure(None, "m", later, &cfg));
+        assert!(gates.blocked(None, "m", later, &cfg).is_none());
     }
 
     #[test]
     fn half_open_lets_exactly_one_probe_through() {
         let mut gates = ModelGates::default();
         let cfg = config();
-        gates.record_failure("m", NOW, &cfg);
-        gates.record_failure("m", NOW, &cfg);
-        let until = gates.get("m").unwrap().until_ms;
+        gates.record_failure(None, "m", NOW, &cfg);
+        gates.record_failure(None, "m", NOW, &cfg);
+        let until = gates.get(None, "m").unwrap().until_ms;
 
         // 到期 ⇒ 转入半开并**放行这一次**（票还没被领）
-        assert!(gates.blocked("m", until + 1, &cfg).is_none());
+        assert!(gates.blocked(None, "m", until + 1, &cfg).is_none());
         assert!(
-            gates.try_probe("m", until + 1, "req-a"),
+            gates.try_probe(None, "m", until + 1, "req-a"),
             "半开必须发一张探针票"
         );
         // 第二个请求领不到票 ⇒ 视为仍在暂停（`blocked` 对 HalfOpen 恒 None，
         // 由调用方用 `try_probe` 的返回值兜住）
         assert!(
-            !gates.try_probe("m", until + 2, "req-b"),
+            !gates.try_probe(None, "m", until + 2, "req-b"),
             "一张票只能领一次（别的请求领不走）"
         );
     }
@@ -408,20 +448,20 @@ mod tests {
     fn half_open_failure_doubles_backoff() {
         let mut gates = ModelGates::default();
         let cfg = config();
-        gates.record_failure("m", NOW, &cfg);
-        gates.record_failure("m", NOW, &cfg);
-        let first_until = gates.get("m").unwrap().until_ms;
+        gates.record_failure(None, "m", NOW, &cfg);
+        gates.record_failure(None, "m", NOW, &cfg);
+        let first_until = gates.get(None, "m").unwrap().until_ms;
         let first_pause = first_until - NOW;
         assert_eq!(first_pause, 1_000, "首次暂停 = base");
 
         // 到期 → 领票 → 试探失败 ⇒ 重新暂停且翻倍
         let at = first_until + 1;
-        assert!(gates.blocked("m", at, &cfg).is_none());
-        assert!(gates.try_probe("m", at, "req-a"));
-        assert!(gates.record_failure("m", at, &cfg));
-        let second_pause = gates.get("m").unwrap().until_ms - at;
+        assert!(gates.blocked(None, "m", at, &cfg).is_none());
+        assert!(gates.try_probe(None, "m", at, "req-a"));
+        assert!(gates.record_failure(None, "m", at, &cfg));
+        let second_pause = gates.get(None, "m").unwrap().until_ms - at;
         assert_eq!(second_pause, 2_000, "半开失败必须退避翻倍");
-        assert_eq!(gates.get("m").unwrap().trips, 2);
+        assert_eq!(gates.get(None, "m").unwrap().trips, 2);
     }
 
     /// ★★ QA 复核抓到的阻塞项：半开领票后**没人回填**，闸门不能永久锁死。
@@ -432,40 +472,40 @@ mod tests {
     fn lost_probe_ticket_reopens_pause_instead_of_locking_forever() {
         let mut gates = ModelGates::default();
         let cfg = config();
-        gates.record_failure("m", NOW, &cfg);
-        gates.record_failure("m", NOW, &cfg);
-        let until = gates.get("m").unwrap().until_ms;
+        gates.record_failure(None, "m", NOW, &cfg);
+        gates.record_failure(None, "m", NOW, &cfg);
+        let until = gates.get(None, "m").unwrap().until_ms;
 
         // 到期 → 领票；但**没有人回填结果**（请求根本没发出去）
         let at = until + 1;
-        assert!(gates.blocked("m", at, &cfg).is_none());
-        assert!(gates.try_probe("m", at, "req-a"));
+        assert!(gates.blocked(None, "m", at, &cfg).is_none());
+        assert!(gates.try_probe(None, "m", at, "req-a"));
         // 租约内：仍按「票已被领」拒绝
         assert!(
-            gates.blocked("m", at + 1_000, &cfg).is_none(),
+            gates.blocked(None, "m", at + 1_000, &cfg).is_none(),
             "半开期间本身不返回 Blocked"
         );
         assert!(
-            !gates.try_probe("m", at + 1_000, "req-b"),
+            !gates.try_probe(None, "m", at + 1_000, "req-b"),
             "一张票只能领一次"
         );
 
         // 超过租约 ⇒ 必须重新暂停（而不是永远停在「票已领」）
         let after_lease = at + PROBE_LEASE_MS + 1;
         let blocked = gates
-            .blocked("m", after_lease, &cfg)
+            .blocked(None, "m", after_lease, &cfg)
             .expect("探针租约到期必须重新暂停");
         assert!(blocked.remain_ms > 0);
         assert_eq!(
-            gates.get("m").unwrap().trips,
+            gates.get(None, "m").unwrap().trips,
             2,
             "丢失的探针同样算一次失败（退避翻倍）"
         );
         // 而且**仍能**继续走半开（到期后重新发得出票）
         let next = after_lease + blocked.remain_ms + 1;
-        assert!(gates.blocked("m", next, &cfg).is_none());
+        assert!(gates.blocked(None, "m", next, &cfg).is_none());
         assert!(
-            gates.try_probe("m", next, "req-c"),
+            gates.try_probe(None, "m", next, "req-c"),
             "重开暂停后必须能再发一张票"
         );
     }
@@ -474,11 +514,14 @@ mod tests {
     fn success_closes_the_gate() {
         let mut gates = ModelGates::default();
         let cfg = config();
-        gates.record_failure("m", NOW, &cfg);
-        gates.record_failure("m", NOW, &cfg);
-        assert!(gates.blocked("m", NOW, &cfg).is_some());
-        gates.record_success("m");
-        assert!(gates.blocked("m", NOW, &cfg).is_none(), "成功必须立刻关闸");
+        gates.record_failure(None, "m", NOW, &cfg);
+        gates.record_failure(None, "m", NOW, &cfg);
+        assert!(gates.blocked(None, "m", NOW, &cfg).is_some());
+        gates.record_success(None, "m");
+        assert!(
+            gates.blocked(None, "m", NOW, &cfg).is_none(),
+            "成功必须立刻关闸"
+        );
         assert!(gates.snapshot().is_empty());
     }
 
@@ -496,7 +539,7 @@ mod tests {
     fn prune_drops_stale_bookkeeping() {
         let mut gates = ModelGates::default();
         let cfg = config();
-        gates.record_failure("m", NOW, &cfg); // 1 次，未开闸
+        gates.record_failure(None, "m", NOW, &cfg); // 1 次，未开闸
         gates.prune(NOW + 120_000, cfg.gate_window_ms);
         assert!(gates.recent.is_empty(), "窗口外的失败记录必须被清掉");
         assert!(gates.snapshot().is_empty());
@@ -509,9 +552,9 @@ mod tests {
     /// 半开 + 已经发过两次失败 ⇒ 进入 `HalfOpen` 并返回闸门到期时刻。
     fn half_open(gates: &mut ModelGates) -> i64 {
         let cfg = config();
-        gates.record_failure("m", NOW, &cfg);
-        gates.record_failure("m", NOW, &cfg);
-        gates.get("m").unwrap().until_ms
+        gates.record_failure(None, "m", NOW, &cfg);
+        gates.record_failure(None, "m", NOW, &cfg);
+        gates.get(None, "m").unwrap().until_ms
     }
 
     /// ★★ 安全审计 P1-3：**持票的那个请求自己再来，不该被自己那张票挡住**。
@@ -527,20 +570,29 @@ mod tests {
         cfg.gate_base_ms = 1_000;
         let until = half_open(&mut gates);
 
-        assert!(gates.blocked("m", until + 1, &cfg).is_none(), "到期转半开");
-        assert!(gates.try_probe("m", until + 1, "req-a"), "第一个请求领到票");
+        assert!(
+            gates.blocked(None, "m", until + 1, &cfg).is_none(),
+            "到期转半开"
+        );
+        assert!(
+            gates.try_probe(None, "m", until + 1, "req-a"),
+            "第一个请求领到票"
+        );
         // ① 持票者自己换号重试 ⇒ 仍然可以继续。
         assert!(
-            gates.try_probe("m", until + 2, "req-a"),
+            gates.try_probe(None, "m", until + 2, "req-a"),
             "持票者第二次尝试不该被自己挡住（max_rotate 不能退化）"
         );
         // ② 别的请求 ⇒ 一律领不到（半开的语义不变）。
         assert!(
-            !gates.try_probe("m", until + 3, "req-b"),
+            !gates.try_probe(None, "m", until + 3, "req-b"),
             "别的请求不能蹭票，否则一次到期会放出双倍探针"
         );
         // 反向对照：清空 owner 的调用方退化成旧语义（只发一张、永不复用）。
-        assert!(!gates.try_probe("m", until + 4, ""), "空 owner 不得续用");
+        assert!(
+            !gates.try_probe(None, "m", until + 4, ""),
+            "空 owner 不得续用"
+        );
     }
 
     /// ★★ 安全审计 P1-3：**票必须有归还路径**，且归还不能算作失败。
@@ -554,30 +606,30 @@ mod tests {
         let mut cfg = config();
         cfg.gate_base_ms = 1_000;
         let until = half_open(&mut gates);
-        let before = gates.get("m").unwrap().clone();
+        let before = gates.get(None, "m").unwrap().clone();
 
-        assert!(gates.blocked("m", until + 1, &cfg).is_none());
-        assert!(gates.try_probe("m", until + 1, "req-a"));
-        let lease = gates.probe_remaining_ms("m", until + 1);
+        assert!(gates.blocked(None, "m", until + 1, &cfg).is_none());
+        assert!(gates.try_probe(None, "m", until + 1, "req-a"));
+        let lease = gates.probe_remaining_ms(None, "m", until + 1);
         assert_eq!(lease, PROBE_LEASE_MS, "租约必须是完整时长");
 
-        gates.release_probe("m", "req-a");
+        gates.release_probe(None, "m", "req-a");
         // ① 票已归还 ⇒ 另一个请求立刻能领（不必等 120s）。
         assert!(
-            gates.try_probe("m", until + 2, "req-b"),
+            gates.try_probe(None, "m", until + 2, "req-b"),
             "归还后别的请求必须能立刻探路"
         );
         // ② 归还**不是失败**：退避次数与暂停截止时刻都不能变。
-        let after = gates.get("m").unwrap();
+        let after = gates.get(None, "m").unwrap();
         assert_eq!(after.trips, before.trips, "归还不该把退避翻倍");
         assert_eq!(after.until_ms, before.until_ms, "归还不该延长暂停");
         assert_eq!(after.failures, before.failures, "归还不该记一次失败");
 
         // ③ 幂等：再归还一次不出错、也不改变状态。
-        gates.release_probe("m", "req-b");
+        gates.release_probe(None, "m", "req-b");
         // ④ 票已空出来 ⇒ 下一个请求能领到。
         assert!(
-            gates.try_probe("m", until + 3, "req-c"),
+            gates.try_probe(None, "m", until + 3, "req-c"),
             "归还后票应可被下一个请求领取"
         );
     }
@@ -590,15 +642,15 @@ mod tests {
         cfg.gate_base_ms = 1_000;
         let until = half_open(&mut gates);
 
-        assert!(gates.blocked("m", until + 1, &cfg).is_none());
-        assert!(gates.try_probe("m", until + 1, "req-a"));
-        gates.release_probe("m", "req-b");
+        assert!(gates.blocked(None, "m", until + 1, &cfg).is_none());
+        assert!(gates.try_probe(None, "m", until + 1, "req-a"));
+        gates.release_probe(None, "m", "req-b");
         assert!(
-            gates.try_probe("m", until + 2, "req-a"),
+            gates.try_probe(None, "m", until + 2, "req-a"),
             "别人归还后持票者必须仍持票"
         );
         assert!(
-            !gates.try_probe("m", until + 3, "req-b"),
+            !gates.try_probe(None, "m", until + 3, "req-b"),
             "非持票者不得因为「归还」而获得票"
         );
     }
@@ -614,16 +666,46 @@ mod tests {
         cfg.gate_base_ms = 1_000;
         let until = half_open(&mut gates);
 
-        assert_eq!(gates.probe_remaining_ms("m", until), 0, "还没发票");
-        assert!(gates.blocked("m", until + 1, &cfg).is_none());
-        assert!(gates.try_probe("m", until + 1, "req-a"));
-        assert_eq!(gates.probe_remaining_ms("m", until + 1), PROBE_LEASE_MS);
+        assert_eq!(gates.probe_remaining_ms(None, "m", until), 0, "还没发票");
+        assert!(gates.blocked(None, "m", until + 1, &cfg).is_none());
+        assert!(gates.try_probe(None, "m", until + 1, "req-a"));
         assert_eq!(
-            gates.probe_remaining_ms("m", until + 1 + PROBE_LEASE_MS / 2),
+            gates.probe_remaining_ms(None, "m", until + 1),
+            PROBE_LEASE_MS
+        );
+        assert_eq!(
+            gates.probe_remaining_ms(None, "m", until + 1 + PROBE_LEASE_MS / 2),
             PROBE_LEASE_MS / 2,
             "半程时剩余应是半程"
         );
         // 没有闸门的模型恒 0（不能返回负数或 panic）。
-        assert_eq!(gates.probe_remaining_ms("never", until), 0);
+        assert_eq!(gates.probe_remaining_ms(None, "never", until), 0);
+    }
+
+    /// ★ 闸门按**域 × 模型**分键：CN 的模型级限流不得波及国际版同名模型。
+    ///
+    /// 可证伪：把 `gate_key` 改回只拼接模型名 ⇒ 第二条断言红（Global 被 CN 的闸门挡住）。
+    #[test]
+    fn gates_are_isolated_between_realms() {
+        let mut gates = ModelGates::default();
+        let cfg = config();
+        assert!(!gates.record_failure(Some(RealmTag::Cn), "m", NOW, &cfg));
+        assert!(
+            gates.record_failure(Some(RealmTag::Cn), "m", NOW, &cfg),
+            "CN 开闸"
+        );
+        assert!(
+            gates
+                .blocked(Some(RealmTag::Global), "m", NOW, &cfg)
+                .is_none(),
+            "国际版同名模型不应被国内闸门挡住"
+        );
+        assert!(
+            gates.blocked(Some(RealmTag::Cn), "m", NOW, &cfg).is_some(),
+            "本域仍应被挡住"
+        );
+        // 成功只关**本域**的闸门，另一域不受影响。
+        gates.record_success(Some(RealmTag::Global), "m");
+        assert!(gates.blocked(Some(RealmTag::Cn), "m", NOW, &cfg).is_some());
     }
 }

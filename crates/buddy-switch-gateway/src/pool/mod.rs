@@ -1007,36 +1007,31 @@ impl Pool {
     /// 两处各拿一次锁会给「探针票」留下竞态窗口（两个请求同时领到票）。
     pub fn admit_model(
         &mut self,
+        realm: Option<RealmTag>,
         model: &str,
         now_ms: i64,
         request_tag: &str,
     ) -> Option<GateBlock> {
         let config = self.config.clone();
-        if let Some(block) = self.gates.blocked(model, now_ms, &config) {
+        if let Some(block) = self.gates.blocked(realm, model, now_ms, &config) {
             return Some(block);
         }
-        if !self.gates.is_gated(model) {
+        if !self.gates.is_gated(realm, model) {
             return None;
         }
         // 走到这里 = 刚到期转入半开（或已在半开）。
         //
         // ★★ 安全审计 P1-3：`request_tag` 是**本次请求**的唯一标识。
         //   半开时同一请求的换号重试可以继续用它自己那张票，别的请求仍然被挡住。
-        if self.gates.try_probe(model, now_ms, request_tag) {
+        if self.gates.try_probe(realm, model, now_ms, request_tag) {
             None
         } else {
             Some(GateBlock {
                 model: model.to_string(),
                 // ★ 不再是 0：给出**真实**的租约剩余，否则文案只能说「一两秒」，
                 //   而真实等待可能是 120s（见 `probe_remaining_ms` 的文档）。
-                remain_ms: self.gates.probe_remaining_ms(model, now_ms),
-                failures: self
-                    .gates
-                    .snapshot()
-                    .iter()
-                    .find(|gate| gate.model == model)
-                    .map(|gate| gate.failures)
-                    .unwrap_or(0),
+                remain_ms: self.gates.probe_remaining_ms(realm, model, now_ms),
+                failures: self.gates.failures_of(realm, model),
             })
         }
     }
@@ -1045,22 +1040,27 @@ impl Pool {
     ///
     /// 由中继在**函数出口统一调用**（一个归还点，而不是在每个失败分支各写一遍）——
     /// 漏一处就等于「票遗弃 120 秒、整模型 503」。
-    pub fn release_probe(&mut self, model: &str, request_tag: &str) {
-        self.gates.release_probe(model, request_tag);
+    pub fn release_probe(&mut self, realm: Option<RealmTag>, model: &str, request_tag: &str) {
+        self.gates.release_probe(realm, model, request_tag);
     }
 
     /// 记一次**模型级**失败（`6004` / `11102`）。返回是否因此新开了闸门。
     ///
     /// 只该由中继在 `apply_upstream_error` 之后调用，且**仅当**事件归因到模型 ——
     /// 账号级失败计进来会让闸门频繁误触发（一个号额度耗尽就把整个模型停掉）。
-    pub fn note_model_failure(&mut self, model: &str, now_ms: i64) -> bool {
+    pub fn note_model_failure(
+        &mut self,
+        realm: Option<RealmTag>,
+        model: &str,
+        now_ms: i64,
+    ) -> bool {
         let config = self.config.clone();
-        self.gates.record_failure(model, now_ms, &config)
+        self.gates.record_failure(realm, model, now_ms, &config)
     }
 
     /// 该模型成功一次 ⇒ 立刻关闸（成功是最强的反证）。
-    pub fn note_model_success(&mut self, model: &str) {
-        self.gates.record_success(model);
+    pub fn note_model_success(&mut self, realm: Option<RealmTag>, model: &str) {
+        self.gates.record_success(realm, model);
     }
 
     /// 当前所有闸门（管理面/诊断用）。
@@ -2533,26 +2533,31 @@ mod tests {
         pool.upsert("u2", None, "");
 
         assert!(
-            pool.admit_model("m", NOW, "req-1").is_none(),
+            pool.admit_model(None, "m", NOW, "req-1").is_none(),
             "无闸门 ⇒ 放行"
         );
         assert!(
-            !pool.note_model_failure("m", NOW),
+            !pool.note_model_failure(None, "m", NOW),
             "第 1 个账号失败不该开闸"
         );
-        assert!(pool.admit_model("m", NOW, "req-1").is_none());
-        assert!(pool.note_model_failure("m", NOW), "第 2 个账号失败必须开闸");
+        assert!(pool.admit_model(None, "m", NOW, "req-1").is_none());
+        assert!(
+            pool.note_model_failure(None, "m", NOW),
+            "第 2 个账号失败必须开闸"
+        );
 
-        let block = pool.admit_model("m", NOW, "req-1").expect("暂停中必须被拒");
+        let block = pool
+            .admit_model(None, "m", NOW, "req-1")
+            .expect("暂停中必须被拒");
         assert!(block.remain_ms > 0, "拒绝信息必须带剩余时长");
         assert_eq!(block.failures, 2);
 
         // 另一个模型不受影响（闸门按模型分家）
-        assert!(pool.admit_model("other", NOW, "req-1").is_none());
+        assert!(pool.admit_model(None, "other", NOW, "req-1").is_none());
 
-        pool.note_model_success("m");
+        pool.note_model_success(None, "m");
         assert!(
-            pool.admit_model("m", NOW, "req-1").is_none(),
+            pool.admit_model(None, "m", NOW, "req-1").is_none(),
             "成功必须立刻关闸"
         );
     }
@@ -4467,8 +4472,11 @@ mod tests {
             "没有闸门时必须是空数组（不是 null）"
         );
 
-        pool.note_model_failure("glm-5.3", NOW);
-        assert!(pool.note_model_failure("glm-5.3", NOW), "第 2 次失败应开闸");
+        pool.note_model_failure(None, "glm-5.3", NOW);
+        assert!(
+            pool.note_model_failure(None, "glm-5.3", NOW),
+            "第 2 次失败应开闸"
+        );
 
         let snapshot = pool.snapshot(NOW);
         let gates = snapshot["model_gates"].as_array().expect("数组");
