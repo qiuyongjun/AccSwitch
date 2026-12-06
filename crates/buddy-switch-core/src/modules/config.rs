@@ -628,10 +628,18 @@ pub fn load_checkin_config() -> Value {
 
 /// 保存签到配置（只保留已知字段）。
 ///
-/// ⚠️ 起点是 [`default_checkin_config`]，**不读盘** ⇒ 整份覆盖。与备份导入的
-/// 「读 → 合并 → 写」交错时会丢更新（已知债务，修法与验收判据见
-/// `docs/specs/ACCOUNTS-TXN.md` §4.4）。
+/// ⚠️ 起点是 [`default_checkin_config`]，**不读盘** ⇒ 仍是「默认值 + 已知字段」的整份覆盖
+/// （第二步语义债务，见 `docs/specs/ACCOUNTS-TXN.md` §4.4）。并发窗口已关闭：
+/// 本函数与备份导入共用 `file_gate` 的同路径闸门。
 pub fn save_checkin_config(cfg: &Value) -> std::io::Result<()> {
+    crate::modules::file_gate::with_lock(&checkin_config_file(), || save_checkin_config_locked(cfg))
+}
+
+/// [`save_checkin_config`] 的**不取锁**版本（调用方必须已持同文件闸门）。
+///
+/// 备份导入的「锁内读 → 合并 → 写」用它：同一路径的 `file_gate` 不可重入，
+/// 导入侧持锁后再调 `save_checkin_config` 会自锁（见 `file_gate` 模块注释）。
+pub(crate) fn save_checkin_config_locked(cfg: &Value) -> std::io::Result<()> {
     let merged = merge_checkin_config(cfg);
     ensure_private_dir(&store_dir())?;
     let content = serde_json::to_string_pretty(&merged).unwrap_or_default();
@@ -826,6 +834,11 @@ pub fn load_travel_config() -> Value {
 /// 2. **将来给旅行配置加字段时**，本函数会把新字段静默写回默认值 —— 加字段必须同步
 ///    改这里（或直接改成「以现值为起点」）。
 pub fn save_travel_config(cfg: &Value) -> std::io::Result<()> {
+    crate::modules::file_gate::with_lock(&travel_config_file(), || save_travel_config_locked(cfg))
+}
+
+/// [`save_travel_config`] 的**不取锁**版本（调用方必须已持同文件闸门）。
+pub(crate) fn save_travel_config_locked(cfg: &Value) -> std::io::Result<()> {
     let mut merged = default_travel_config();
     if let Some(enabled) = cfg.get("enabled").and_then(Value::as_bool) {
         merged["enabled"] = json!(enabled);
@@ -890,6 +903,13 @@ pub fn load_auto_rotate_config() -> Value {
 
 /// 保存自动轮换配置（只保留已知字段）。
 pub fn save_auto_rotate_config(cfg: &Value) -> std::io::Result<()> {
+    crate::modules::file_gate::with_lock(&auto_rotate_config_file(), || {
+        save_auto_rotate_config_locked(cfg)
+    })
+}
+
+/// [`save_auto_rotate_config`] 的**不取锁**版本（调用方必须已持同文件闸门）。
+pub(crate) fn save_auto_rotate_config_locked(cfg: &Value) -> std::io::Result<()> {
     let mut merged = default_auto_rotate_config();
     let allowed: Vec<&str> = vec![
         "enabled",
@@ -956,6 +976,11 @@ pub fn load_switch_config() -> Value {
 
 /// 保存账号切换配置（只保留已知字段）。
 pub fn save_switch_config(cfg: &Value) -> std::io::Result<()> {
+    crate::modules::file_gate::with_lock(&switch_config_file(), || save_switch_config_locked(cfg))
+}
+
+/// [`save_switch_config`] 的**不取锁**版本（调用方必须已持同文件闸门）。
+pub(crate) fn save_switch_config_locked(cfg: &Value) -> std::io::Result<()> {
     let merged = normalize_switch_config(cfg);
     ensure_private_dir(&store_dir())?;
     let content = serde_json::to_string_pretty(&merged).unwrap_or_default();

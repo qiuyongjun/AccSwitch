@@ -100,6 +100,7 @@ WB 侧的写路径读统一用 `account::load_accounts_checked_for`（损坏 ⇒
 | 账号库（三产品线 + 回收站） | `accounts_txn::with_txn` → `file_gate::gate_for(path)` |
 | WB / Trae / Qoder / 统一 四套 `ApiKeyStore` | `file_gate::gate_for(键库路径)` |
 | 备份导入的网关分区 | `backup_sections::merge_gateway_committed`（**逐文件**锁内读 → 合并 → 写） |
+| 配置七写入点（WB 四个 `save_*` / Trae `settings::save`+`patch` / Qoder 设置写） | `file_gate::with_lock(目标文件)`；导入侧走 `merge_config_committed`（逐文件锁内读 → 合并 → 写） |
 
 ⚠️ 备份导入的网关分区必须**逐子文件**做完整段读改写，不能沿用「整段 read → 合并 → 整段
 write」：那三步之间没有互斥，窗口仍在（锁只保护了写，读到的还是旧快照）。
@@ -137,35 +138,15 @@ Trae / Qoder 的账号库是容器（`AccountsFile`），写回时要保留容�
 | `groups.json`（分组 / 成员关系） | 进程内被账号库事务顺带串行，跨进程无保护 | 不是凭据；丢失后果可修（重新分组），且改动面会扩散到整套分组 API |
 | 回收站文件 | 同上 | 软删除的中间态；`qoder::trash` 的写入顺序已保证「两边都有」而不是丢一边 |
 | `region_migrate` | 只把目标库的读改成 fail-closed，未包写事务 | 启动期一次性迁移，既有备份；并发窗口可接受 |
-| **`config` 分区**（签到 / 旅行 / 轮换 / 切换 / Trae 设置 / Qoder 设置） | 写函数各自**整份覆盖**且**未接 `file_gate`**；备份导入的「读 → 合并 → 写」三步之间无互斥 | 非凭据、非安全；最坏是「用户刚改的一项设置被导入覆盖」，导入前有强制快照可回滚。修法与代价见 §4.4 |
 
-### 4.4 `config` 分区为什么还没进闸门（已知债务）
+### 4.4 `config` 分区：第一步（关窗口）已落地
 
-#### 现场形态
+> 状态：第一步已落地（2026-12-06）；第二步（保存语义）仍待单独评审。
 
-`backup_sections::write_config` 对 WB 分四次调用 `config::save_checkin_config` /
-`save_travel_config` / `save_auto_rotate_config` / `save_switch_config`，Trae / Qoder 则各写
-一份设置文件。这些写函数的形态并不统一，但**没有一个持闸门**：
+#### 原来的问题
 
-| 写函数 | 形态 | 并发下的后果 |
-|:--|:--|:--|
-| WB 四个 `save_*_config` | 起点是 `default_*_config()`，**不读盘** ⇒ 整份覆盖 | 与导入的「读 → 写」交错时，用户在 t1 的修改被 t0 基础上算出的整份覆盖 |
-| Trae `settings::save` | 整份覆盖 | 同上 |
-| Trae `settings::patch` | 读现有 → 改几个键 → 写（**不持锁**） | 与导入交错时丢更新；两个 patch 并发也会互相覆盖 |
-| Qoder 设置 | `write_json_section` 整份写 | 同 `settings::save` |
-
-WB 那四个的起点尤其值得注意 —— 它们连「现值」都不看：
-
-```rust
-// config.rs:600 / 630 —— merge_checkin_config 的起点是 default_checkin_config()，
-// 不是文件里的现值；save_travel_config 同理（起点是 {"enabled": true}）。
-pub fn save_checkin_config(cfg: &Value) -> std::io::Result<()> {
-    let merged = merge_checkin_config(cfg);   // ← 不读盘
-    atomic_write(&checkin_config_file(), &content)
-}
-```
-
-于是导入这条路径的时序是：
+`backup_sections::write_config` 原先走「编排层 `read_config`（t0）→ 合并 → 整份写回（t2）」，
+而设置页 / 签到 / 轮换的写函数不持锁：
 
 ```text
 导入侧 read_config（拿到 t0 的现值）
@@ -174,46 +155,32 @@ pub fn save_checkin_config(cfg: &Value) -> std::io::Result<()> {
 ⇒ 用户 t1 的修改消失，两边都返回成功
 ```
 
-与「密钥复活」同形，但**后果不是一个量级**：配置不含凭据、不影响鉴权，且导入前强制快照
-（D18）能原样恢复。这就是它没被列为 P1 的原因 —— **不是判断它没问题，而是它的爆炸半径
-明显小于密钥与账号库**。
+WB 的四个子项还更宽：`write_config` 从本地读到的 `merged` 回写**全部四个子配置**，
+连备份里根本没带的子项也会被旧快照覆盖。
 
-另有一处与并发无关的既有行为，记录在此免得被误当成新缺陷：`save_travel_config` 从
-`default_travel_config()` 重建（只保留 `enabled`），所以导入旅行配置写出来的是一份
-「默认 + enabled」的文件；如果将来给旅行配置加字段，这里会静默丢字段。
+#### 现在的形态（第一步）
 
-#### 为什么这轮不修
+- 七个写入点全部接 `file_gate::with_lock(目标文件)`：
+  WB 四个 `save_*_config`、Trae `settings::save` / `settings::patch`、Qoder 设置写
+  （后者原本就经 `write_json_section` 取同一把锁）；
+- 导入侧走 `backup_sections::merge_config_committed`（与 `merge_gateway_committed` 同构）：
+  **逐文件**「锁内重读 → 合并 → 写」，且**只写来件里出现的子项** ——
+  备份没带的子配置一个字节都不碰；
+- 持锁的写函数拆出 `*_locked` 内部版本供导入侧使用（`file_gate` 不可重入，嵌套会自锁）。
 
-修它不是一个「加一行 `with_lock`」的改动：
+回归用例：`backup_sections::tests::config_import_no_longer_clobbers_an_unrelated_section`
+—— B 先改签到、A 只导入旅行；断言签到现值仍在、且只写了 `travel` 一项。
+（变异验证：把 `merge_config_committed` 改回「read_config → merge → write_config」⇒ 红。）
 
-1. 七个写入点（WB 四个 `save_*_config` + Trae `settings::save` / `settings::patch` + Qoder 设置写）
-   都要接 `file_gate`，否则导入侧加了锁、用户侧没加，等于没锁；
-2. `save_*` 现在**不读盘**（起点是默认值），要让「锁内读 → 合并 → 写」成立，得先把它们改成
-   「以现值为起点、只覆盖来件里出现的字段」—— 这是行为变更，会牵动设置页的保存语义；
-3. 导入侧要像网关那样逐文件事务化（`merge_gateway_committed` 的形状），并且 WB 的四个子项
-   目前是四次独立写：第 3 个失败时前两个已落盘（部分失败态，重试幂等，但不是原子的）。
+#### 仍未做的第二步（改语义）
 
-#### 修法（两步，可分开做）
+- WB `save_*` 仍从 `default_*_config()` 起步、不读盘 ⇒ 设置页保存仍是「默认值 + 已知字段」的
+  整份覆盖（这次没改语义，只把窗口关掉）；Trae `patch` 已是锁内读改写；
+- `save_travel_config` 仍从 `default_travel_config()` 重建（只保留 `enabled`）——
+  将来给旅行配置加字段时，这条路径会静默丢未知字段；
+- WB 四个子项是四次独立写：第 3 个失败时前两个已落盘（部分失败态，重试幂等，但不是原子的）。
 
-- **第一步（关窗口，不改语义）**：导入侧不再「先 `read_config` 再 `write_config`」，而是
-  逐文件「**锁内**读 → 合并 → 写」（与 `merge_gateway_committed` 同构）；同时那七个写入点都接
-  `file_gate::with_lock(目标文件)`。`save_*` 仍是「默认值 + 已知字段」的整份覆盖 —— 语义没变，
-  但它和导入的读改写不再交错，丢更新窗口关闭。
-- **第二步（改语义，单独评审）**：把 `save_*` 改成「锁内读现有 → 只覆盖来件字段 → 写」，
-  并给 `save_travel_config` 补上「保留未知字段」（现在它是从 `{"enabled": true}` 重建）。
-
-#### 验收判据
-
-债务已经有**可执行的现状固化**：
-`backup_sections::tests::config_import_still_clobbers_a_concurrent_save_known_debt`
-—— 它把「A 读 → B 改 → A 整份写回」的时序固定下来，断言 B 的修改**被覆盖**（现在通过）。
-这不是在给错误行为背书，而是：
-
-1. 证明丢更新是**确定性**的，不是「理论上可能」；
-2. 谁把配置写路径接进闸门，这条会红 —— 红的时候把断言翻成「B 的修改仍在」，
-   并把上面「刻意未覆盖」表里那一行删掉，即为完成。
-
-第一步（关窗口）完成即可让这条转红；第二步（改语义）另开一条用例覆盖「未知字段保留」。
+第二步要动设置页的保存语义，单独评审；完成前不要声称「配置写入已完全事务化」。
 
 ## 5. 验证方式
 

@@ -307,6 +307,14 @@ pub fn load() -> TraeSettings {
 
 /// 全量写入设置。
 pub fn save(settings: &TraeSettings) -> Result<(), String> {
+    crate::modules::file_gate::with_lock(&paths::settings_file(), || save_locked(settings))
+}
+
+/// [`save`] 的**不取锁**版本（调用方必须已持同文件闸门）。
+///
+/// 备份导入的「锁内读 → 合并 → 写」用它：`file_gate` 不可重入，
+/// 导入侧持锁后再调 `save` 会自锁。
+pub(crate) fn save_locked(settings: &TraeSettings) -> Result<(), String> {
     store::write_json(&paths::settings_file(), settings)?;
     // 客户端路径（`traePaths`）可能变了 ⇒ 安装探测缓存立即失效，
     // 否则用户改完路径后 30 秒内仍会看到旧结果（见 `platform` 的缓存说明）。
@@ -320,17 +328,21 @@ pub fn save(settings: &TraeSettings) -> Result<(), String> {
 /// 「字段未提供」与「字段显式设为 null」——后者用于清空 `trae_path` / `browser_path`
 /// 这类可选设置。前端只需提交要改的键。
 pub fn patch(patch: serde_json::Value) -> Result<TraeSettings, String> {
-    let mut current = serde_json::to_value(load()).map_err(|e| e.to_string())?;
-    let (Some(base), Some(delta)) = (current.as_object_mut(), patch.as_object()) else {
-        return Err("设置必须是 JSON 对象".into());
-    };
-    for (key, value) in delta {
-        base.insert(key.clone(), value.clone());
-    }
-    let merged: TraeSettings =
-        serde_json::from_value(current).map_err(|e| format!("设置字段无效: {e}"))?;
-    save(&merged)?;
-    Ok(merged)
+    // ★ 读 → 合并 → 写必须持**同一把文件闸门**：备份导入也会写这份设置，
+    //   不持锁时两个「读现有 → 改几个键 → 写整份」会互相丢更新（ACCOUNTS-TXN §4.4）。
+    crate::modules::file_gate::with_lock(&paths::settings_file(), || {
+        let mut current = serde_json::to_value(load()).map_err(|e| e.to_string())?;
+        let (Some(base), Some(delta)) = (current.as_object_mut(), patch.as_object()) else {
+            return Err("设置必须是 JSON 对象".into());
+        };
+        for (key, value) in delta {
+            base.insert(key.clone(), value.clone());
+        }
+        let merged: TraeSettings =
+            serde_json::from_value(current).map_err(|e| format!("设置字段无效: {e}"))?;
+        save_locked(&merged)?;
+        Ok(merged)
+    })
 }
 
 #[cfg(test)]

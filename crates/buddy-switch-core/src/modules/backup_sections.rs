@@ -117,7 +117,9 @@ pub fn backup_sections() -> &'static [BackupSectionSpec] {
             read: read_config,
             merge: merge_object_section,
             write: write_config,
-            merge_commit: None,
+            // ★ 逐子文件「锁内读 → 合并 → 写」：与设置页 / 签到 / 轮换的写函数共用
+            //   同一把路径闸门，丢更新窗口关闭（ACCOUNTS-TXN §4.4 第一步）。
+            merge_commit: Some(merge_config_committed),
             replace_commit: None,
         },
         BackupSectionSpec {
@@ -648,7 +650,7 @@ fn write_accounts(scope: Scope, merged: &Value) -> Result<(), String> {
     }
 }
 
-/// 回写配置分区。
+/// 回写配置分区（**恢复 / 整份替换**路径；导入合并走 [`merge_config_committed`]）。
 ///
 /// - WorkBuddy：签到 / 旅行 / 轮换 / 切换四项，各自走其既有 `save_*`（只保留已知字段）；
 /// - Trae：整体写入 `trae/settings.json`（反序列化成 `TraeSettings` 再存）。
@@ -656,21 +658,12 @@ fn write_accounts(scope: Scope, merged: &Value) -> Result<(), String> {
 /// 只写**来件里出现过的子项**：备份文件可能只含部分配置，缺的子项保持本地不变
 /// （避免用「没带这个键」抹掉用户当前配置）。
 ///
-/// ## ⚠️ 已知债务：本函数**不持闸门**，且不是逐文件的「锁内读 → 合并 → 写」
+/// ## 闸门
 ///
-/// 与 [`write_gateway`] 不同，配置分区仍是「编排层先 `read_config` → 合并 → 这里整份写」。
-/// 而各写函数都不持 [`crate::modules::file_gate`]：WB 的四个 `save_*` 起点是默认值、
-/// **不读盘**（`config::merge_checkin_config` 从 `default_checkin_config()` 起步）；
-/// Trae `settings::save` 整份覆盖、`patch` 读现有但不持锁。于是：
-///
-/// ```text
-/// 导入侧 read_config（t0 的现值）→ 用户改设置（save_* 整份覆盖，t1）
-/// → 导入侧 write_config（把 t0 基础上算出的整份写回，t2）⇒ t1 的修改消失
-/// ```
-///
-/// **不是「已确认无风险」**：配置不含凭据、不影响鉴权，且导入前有强制快照（D18）可回滚，
-/// 所以爆炸半径明显小于密钥与账号库 —— 但丢更新这件事本身成立。修法（两步：先关窗口、
-/// 再改语义）与验收判据见 `docs/specs/ACCOUNTS-TXN.md` §4.4，**改这里之前先读那一节**。
+/// 各写函数现在都持 [`crate::modules::file_gate`] 的同路径闸门
+/// （WB 四个 `save_*` / Trae `settings::save` / Qoder `write_json_section`）——
+/// 本函数逐个调用即可，**不要**在外层再包一层同路径的 `with_lock`（不可重入）。
+/// 导入合并为什么必须逐文件「锁内读 → 合并 → 写」见 [`merge_config_committed`]。
 fn write_config(scope: Scope, merged: &Value) -> Result<(), String> {
     match scope.product() {
         Product::Workbuddy => {
@@ -787,6 +780,138 @@ fn merge_json_file(
         let counts = merge_object_section(scope, &mut holder, &incoming_holder, policy);
         if counts.added + counts.overwritten > 0 {
             write_json_locked(path, &holder["v"])?;
+        }
+        Ok(counts)
+    })
+}
+
+/// ★ 配置分区的**事务化合并**：逐子文件「锁内读 → 合并 → 锁内写」。
+///
+/// 与 [`merge_gateway_committed`] 同构。旧实现是「编排层读 → 合并 → 整份写回」，
+/// 而设置页 / 签到 / 轮换的写函数不持锁：两者交错时，导入会把读到的旧快照整份写回，
+/// 用户刚改的一项设置消失（`docs/specs/ACCOUNTS-TXN.md` §4.4）。
+///
+/// - WB：四个子项**各自一个文件** ⇒ 只写来件里出现的子项，其余文件一个字节都不碰；
+/// - Trae / Qoder：各一份设置文件 ⇒ 锁内读现值、按顶层键合并、再写。
+fn merge_config_committed(
+    scope: Scope,
+    incoming: &Value,
+    policy: ConflictPolicy,
+) -> Result<SectionCounts, String> {
+    let Some(incoming_map) = incoming.as_object() else {
+        // 形状不对 ⇒ 一项都不写（与 `merge_gateway_committed` 的宽容口径一致）。
+        return Ok(SectionCounts::default());
+    };
+    match scope.product() {
+        Product::Workbuddy => {
+            // 表驱动：键 ↔ 文件 ↔ 读现值 ↔ 持锁写（`*_locked` 不取锁，见 helper 注释）。
+            let files: Vec<(
+                &'static str,
+                std::path::PathBuf,
+                fn() -> Value,
+                fn(&Value) -> Result<(), String>,
+            )> = vec![
+                (
+                    "checkin",
+                    config::checkin_config_file(),
+                    config::load_checkin_config,
+                    |merged| {
+                        config::save_checkin_config_locked(merged)
+                            .map_err(|error| format!("保存签到配置失败：{error}"))
+                    },
+                ),
+                (
+                    "travel",
+                    config::travel_config_file(),
+                    config::load_travel_config,
+                    |merged| {
+                        config::save_travel_config_locked(merged)
+                            .map_err(|error| format!("保存旅行配置失败：{error}"))
+                    },
+                ),
+                (
+                    "autoRotate",
+                    config::auto_rotate_config_file(),
+                    config::load_auto_rotate_config,
+                    |merged| {
+                        config::save_auto_rotate_config_locked(merged)
+                            .map_err(|error| format!("保存轮换配置失败：{error}"))
+                    },
+                ),
+                (
+                    "switch",
+                    config::switch_config_file(),
+                    config::load_switch_config,
+                    |merged| {
+                        config::save_switch_config_locked(merged)
+                            .map_err(|error| format!("保存切换配置失败：{error}"))
+                    },
+                ),
+            ];
+            let mut total = SectionCounts::default();
+            for (key, path, read, write) in files {
+                let Some(value) = incoming_map.get(key) else {
+                    continue;
+                };
+                if value.is_null() {
+                    // 备份里没有这一项 ⇒ 跳过，不用空值抹掉本地。
+                    continue;
+                }
+                let counts = merge_config_json_file(scope, &path, value, policy, read, write)?;
+                total.added += counts.added;
+                total.overwritten += counts.overwritten;
+                total.skipped += counts.skipped;
+                total.conflicts += counts.conflicts;
+            }
+            Ok(total)
+        }
+        Product::Trae => {
+            let path = trae::paths::settings_file();
+            // ★ 与预览**逐字同口径**：对设置对象的**顶层键**合并（计数按键数），
+            //   只是把「读现值」挪进了闸门内。
+            crate::modules::file_gate::with_lock(&path, || {
+                let mut local = serde_json::to_value(trae::settings::load()).unwrap_or(Value::Null);
+                let counts = merge_object_section(scope, &mut local, incoming, policy);
+                if counts.added + counts.overwritten > 0 {
+                    let settings: trae::settings::TraeSettings = serde_json::from_value(local)
+                        .map_err(|error| format!("Trae 设置形状不合法：{error}"))?;
+                    trae::settings::save_locked(&settings)?;
+                }
+                Ok(counts)
+            })
+        }
+        Product::Qoder => {
+            let path = qoder::paths::settings_file();
+            crate::modules::file_gate::with_lock(&path, || {
+                let mut local = read_json_file(&path);
+                let counts = merge_object_section(scope, &mut local, incoming, policy);
+                if counts.added + counts.overwritten > 0 {
+                    write_json_locked(&path, &local)?;
+                }
+                Ok(counts)
+            })
+        }
+    }
+}
+
+/// 单个配置文件（或子配置文件）的「锁内读 → 合并 → 写」。
+///
+/// `write` **必须**是不取锁的版本（调用方已持同路径闸门；`file_gate` 不可重入）。
+fn merge_config_json_file(
+    scope: Scope,
+    path: &std::path::Path,
+    incoming: &Value,
+    policy: ConflictPolicy,
+    read: impl FnOnce() -> Value,
+    write: impl FnOnce(&Value) -> Result<(), String>,
+) -> Result<SectionCounts, String> {
+    crate::modules::file_gate::with_lock(path, || {
+        // ★ 锁内**重读**：锁外读到的那份可能已经被设置页改过（这正是本函数存在的理由）。
+        let mut holder = json!({ "v": read() });
+        let incoming_holder = json!({ "v": incoming });
+        let counts = merge_object_section(scope, &mut holder, &incoming_holder, policy);
+        if counts.added + counts.overwritten > 0 {
+            write(&holder["v"])?;
         }
         Ok(counts)
     })
@@ -1246,37 +1371,37 @@ mod tests {
         assert_eq!(read_json_file(&keys_path)[0]["id"], json!("k1"));
     }
 
-    /// ⚠️ **已知债务的现状固化**（不是「正确行为」的断言）。
+    /// ★ ACCOUNTS-TXN §4.4 第一步的回归：配置导入不再把旧快照整份写回。
     ///
-    /// `config` 分区还没进 `file_gate`（见 `docs/specs/ACCOUNTS-TXN.md` §4.4）：
-    /// 导入侧「读 → 合并 → 写」与用户的 `save_*` 交错时，用户在 t1 的修改会被
-    /// t2 的整份写回覆盖。这条用例把那个时序**固定下来**，作用是：
+    /// 场景：B 在设置页改了「签到」；A 只导入「旅行」配置。
+    /// 旧实现（`read_config` 全量 → merge → `write_config` 全量）会把 B 的签到改动
+    /// 覆盖回读到的旧值；现在逐子文件「锁内读 → 合并 → 写」，来件里没有 `checkin`
+    /// ⇒ 签到文件一个字节都不写。
     ///
-    /// 1. 证明债务是**确定性**的，不是「理论上可能」；
-    /// 2. 谁把配置写路径接进闸门，这条会红 —— 红的时候**不要删它**，把最后那条
-    ///    断言翻成 `false` 并删掉本条注释里「现状固化」的说明，同时在 §4.4 把该行
-    ///    从「刻意未覆盖」表里去掉。
+    /// 可证伪：把 `merge_config_committed` 改回「read_config → merge → write_config」
+    /// 的三步形态 ⇒ 本用例红。
     #[test]
-    fn config_import_still_clobbers_a_concurrent_save_known_debt() {
-        let (_dir, _guard) = isolated_home("config-debt");
-        // A：导入侧读（t0）
-        let mut local = read_config(Scope::WbCn).expect("read");
-        // B：用户在设置页改（t1）
+    fn config_import_no_longer_clobbers_an_unrelated_section() {
+        let (_dir, _guard) = isolated_home("config-txn");
+        // B：用户在设置页改签到（t1）
         crate::modules::config::save_checkin_config(&json!({ "enabled": false })).expect("save");
-        // A：合并 + 写回（t2）
-        let incoming = json!({ "checkin": { "enabled": true } });
-        merge_object_section(
-            Scope::WbCn,
-            &mut local,
-            &incoming,
-            ConflictPolicy::Overwrite,
-        );
-        write_config(Scope::WbCn, &local).expect("write");
-        // 债务确认：B 的 false 被 A 的整份写回覆盖成 true。
         assert_eq!(
             crate::modules::config::load_checkin_config()["enabled"],
-            json!(true),
-            "如果这里是 false，说明债务已被修掉 —— 请同步更新 ACCOUNTS-TXN §4.4"
+            json!(false)
+        );
+        // A：只导入旅行配置（t2）
+        let incoming = json!({ "travel": { "enabled": false } });
+        let counts = merge_config_committed(Scope::WbCn, &incoming, ConflictPolicy::Overwrite)
+            .expect("import");
+        assert_eq!(counts.overwritten, 1, "只应写来件里出现的 travel 一项");
+        assert_eq!(
+            crate::modules::config::load_checkin_config()["enabled"],
+            json!(false),
+            "导入未涉及的子项必须保留用户现值（旧实现会整份写回）"
+        );
+        assert_eq!(
+            crate::modules::config::load_travel_config()["enabled"],
+            json!(false)
         );
     }
 

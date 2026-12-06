@@ -1,24 +1,9 @@
-<!-- TRELLIS:START -->
-# Trellis Instructions
+## AI 协作入口（Project Entry Points）
 
-These instructions are for AI assistants working in this project.
-
-This project is managed by Trellis. The working knowledge you need lives under `.trellis/`:
-
-- `.trellis/workflow.md` — development phases, when to create tasks, skill routing
-- `.trellis/spec/` — package- and layer-scoped coding guidelines (read before writing code in a given layer)
-- `.trellis/workspace/` — per-developer journals and session traces
-- `.trellis/tasks/` — active and archived tasks (PRDs, research, jsonl context)
-
-If a Trellis command is available on your platform (e.g. `/trellis:finish-work`, `/trellis:continue`), prefer it over manual steps. Not every platform exposes every command.
-
-If you're using Codex or another agent-capable tool, additional project-scoped helpers may live in:
-- `.agents/skills/` — reusable Trellis skills
-- `.codex/agents/` — optional custom subagents
-
-Managed by Trellis. Edits outside this block are preserved; edits inside may be overwritten by a future `trellis update`.
-
-<!-- TRELLIS:END -->
+- **文档地图**：从 [`docs/README.md`](docs/README.md) 进入（按生命周期分区的唯一入口）。
+- **本仓库未初始化 Trellis**：不存在 `.trellis/`、`.agents/`、`.codex/`。
+  此前模板生成的 `.trellis/workflow.md` / `.trellis/spec/` 等指引**不适用**；
+  工作知识以 `docs/specs/` 与代码内注释为准。若将来初始化 Trellis，由 `trellis` 工具重新生成该段。
 
 ## UI Component Policy
 
