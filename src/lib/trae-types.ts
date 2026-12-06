@@ -432,6 +432,32 @@ export interface TraeCreditPackage {
   expiringSoon: boolean;
 }
 
+/** 快照凭据相对账号库的新旧（后端 `credential_sync::SnapshotCredentialState`）。 */
+export type TraeSnapshotState =
+  | "current"
+  | "stale"
+  | "newer"
+  | "missing"
+  | "unverifiable";
+
+/**
+ * 切换前预检结果（`trae_switch_preflight`）。
+ *
+ * `state === "stale"` 表示目标快照比账号库旧：切换默认被后端拒绝，前端应展示
+ * 「快照保存于 X / 账号库更新于 Y」并让用户显式确认后再强制切换。
+ */
+export interface TraeSwitchPreflight {
+  state: TraeSnapshotState;
+  /** 快照凭据到期（Unix 秒）。 */
+  snapshotExpiredAt: number | null;
+  /** 账号库凭据到期（Unix 秒）。 */
+  accountExpiredAt: number | null;
+  /** 快照里 storage.json 的保存时刻（`YYYY-MM-DD HH:MM`）。 */
+  snapshotSavedAt: string | null;
+  /** 账号库记录的最后更新时间（`YYYY-MM-DDTHH:MM:SS`）。 */
+  accountUpdatedAt: string | null;
+}
+
 /** 账号视图。 */
 export interface TraeAccount {
   userId: string;
@@ -460,6 +486,17 @@ export interface TraeAccount {
   cooldownSince: number | null;
   hasRefreshToken: boolean;
   jwtAutoRefresh: boolean;
+  /**
+   * 客户端登录快照与账号库的凭据代次关系（`current` / `stale` / `newer` / …）。
+   *
+   * `stale` = 快照比账号库旧：直接切换会把旧令牌写回客户端，导致客户端要求重新登录。
+   * 旧后端不返回该键时为 `undefined`（按「未知」处理，不显示标签）。
+   */
+  snapshotState?: TraeSnapshotState;
+  /** 快照凭据的到期时间（Unix 秒）。 */
+  snapshotExpiredAt?: number | null;
+  /** 快照里 storage.json 的保存时刻（`YYYY-MM-DD HH:MM`）。 */
+  snapshotSavedAt?: string | null;
   addedAt: string | null;
   updatedAt: string | null;
   /**

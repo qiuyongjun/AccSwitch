@@ -5,7 +5,7 @@ import { t } from "../i18n";
 import { scopeOf } from "../scope";
 import { traeRegionOf } from "../trae-types";
 import { call } from "./core";
-import type { TraeAccount, TraeAccountsOverview, TraeCapabilities, TraeCheckinReport, TraeCheckinStatus, TraeCreditsOverview, TraeDeviceResetReport, TraeEnvStatus, TraeExportRecord, TraeGroup, TraeImportPreview, TraeLegacyMergeReport, TraeLogQuery, TraeLogsResponse, TraeOAuthPollResult, TraeOAuthStartResult, TraeProfilesOverview, TraeSettings, TraeSwitchOutcome, TraeTokenScope, TraeTokenStatistics, TraeVariantId, TraeVariantsStatus } from "../trae-types";
+import type { TraeAccount, TraeAccountsOverview, TraeCapabilities, TraeCheckinReport, TraeCheckinStatus, TraeCreditsOverview, TraeDeviceResetReport, TraeEnvStatus, TraeExportRecord, TraeGroup, TraeImportPreview, TraeLegacyMergeReport, TraeLogQuery, TraeLogsResponse, TraeOAuthPollResult, TraeOAuthStartResult, TraeProfilesOverview, TraeSettings, TraeSwitchOutcome, TraeSwitchPreflight, TraeTokenScope, TraeTokenStatistics, TraeVariantId, TraeVariantsStatus } from "../trae-types";
 import type { AccountTokenTodayResponse } from "../types";
 import type { CheckinStatusEntry } from "./checkin";
 
@@ -519,6 +519,20 @@ export function traeMergeLegacyRegions(): Promise<TraeLegacyMergeReport> {
 }
 
 /**
+ * 切换前预检：目标快照的凭据与账号库是同一代吗（`trae_switch_preflight`）。
+ *
+ * 纯本地读，不关客户端、不写文件。`state === "stale"` 时说明快照比账号库旧，
+ * 直接切换会把失效令牌写回客户端（客户端会弹「登录已失效」）；页面据此在
+ * 统一重启确认框里给出警示，并把 `allowStaleSnapshot` 传给 {@link traeSwitchAccount}。
+ */
+export function traeSwitchPreflight(
+  userId: string,
+  variant?: TraeVariantId | null,
+): Promise<TraeSwitchPreflight> {
+  return call("trae_switch_preflight", { userId, variant: variant ?? null });
+}
+
+/**
  * 切换账号（含「先保存当前登录态」的兜底）。
  *
  * `variant` 决定读/写哪条产品线的快照与客户端目录。它是**数据维度**，
@@ -551,6 +565,12 @@ export async function traeSwitchAccount(options: {
   proxyPort?: number | null;
   resetDevice?: boolean;
   variant?: TraeVariantId | null;
+  /**
+   * 用户已确认「快照凭据比账号库旧，仍然切换」。
+   *
+   * 缺省 `false`：后端在关闭客户端之前拒绝，避免把失效令牌写回客户端。
+   */
+  allowStaleSnapshot?: boolean;
 }): Promise<TraeSwitchOutcome> {
   const outcome = await call<TraeSwitchOutcome>("trae_switch_account", {
     options: {
@@ -558,6 +578,7 @@ export async function traeSwitchAccount(options: {
       launch: options.launch ?? true,
       proxyPort: options.proxyPort ?? null,
       resetDevice: options.resetDevice ?? false,
+      allowStaleSnapshot: options.allowStaleSnapshot ?? false,
       variant: options.variant ?? null,
     },
   });

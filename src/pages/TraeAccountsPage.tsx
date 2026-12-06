@@ -117,7 +117,7 @@ import {
   loadScheduleConfig,
   SCHEDULE_CONFIG_KEY,
 } from "@/lib/schedule-config";
-import { traeVariantLabel, type TraeLogEntry } from "@/lib/trae-types";
+import { traeVariantLabel, type TraeLogEntry, type TraeSwitchPreflight } from "@/lib/trae-types";
 import {
   TRAE_VARIANT_FALLBACK,
   loadTraeVariantLogins,
@@ -516,7 +516,16 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     name: string;
     variant: TraeVariantId;
     label: string;
+    /**
+     * 切换前预检（快照凭据 vs 账号库）。
+     *
+     * `null` = 预检失败 / 旧后端没返回 —— 按「未知」处理，不阻断切换；
+     * `state === "stale"` 时确认框里加一条警示，确认后带 `allowStaleSnapshot` 强制切换。
+     */
+    preflight: TraeSwitchPreflight | null;
   } | null>(null);
+  /** 预检请求序号：连点两个账号时只让最后一次结果落到确认框。 */
+  const switchPreflightSeq = useRef(0);
 
   /**
    * P4：详情抽屉 + 最小批量选择（与 WorkBuddy 账号页 `AccountsPage` 同构）。
@@ -904,6 +913,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     programLabel: string,
     restart: boolean,
     accountName: string,
+    allowStaleSnapshot = false,
   ) {
     const key = `switch-${userId}@${programVariant}`;
     if (busy !== null) return;
@@ -951,6 +961,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         userId,
         launch: restart,
         variant: programVariant,
+        allowStaleSnapshot,
       });
       const launchStep = outcome.steps?.find((step) => step.stage === "launch");
       const last = outcome.steps?.[outcome.steps.length - 1];
@@ -1234,8 +1245,12 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   }, [variant]);
 
   /**
-   * 请求把账号切到指定 Trae 产品线：**先走统一重启确认**（TraeWork / TraeCode 需先关再开），
-   * 真正的切换在确认框的 `onConfirm` 里调 `doSwitchTo`。
+   * 请求把账号切到指定 Trae 产品线：**先做凭据预检，再走统一重启确认**。
+   *
+   * 预检是纯本地读（`trae_switch_preflight`）：确认目标快照的凭据是否比账号库旧。
+   * 旧快照直接切换会把失效令牌写回客户端（客户端弹「登录已失效」），所以这里先取结论，
+   * 在同一个确认框里给出警示；用户确认后由 `doSwitchTo` 带 `allowStaleSnapshot` 放行。
+   * 预检失败**不阻断**切换（失败开放）：确认框照常弹出，后端仍会做最终守卫。
    *
    * ★ 抽成具名函数：卡片与抽屉（「切换到此账号」）必须是**同一条**流程 ——
    * 两处各写一遍内联箭头，迟早出现「卡片会确认、抽屉直接切」的分叉。
@@ -1244,12 +1259,21 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
    * `traeVariantLabel(programVariant)` 反推：合并版 `trae` 与遗留 `trae_code`
    * **共用变体** `trae_cn`，反推会把合并版说成 `TraeCode`（issue #20 报障）。
    */
-  function requestSwitchTo(account: TraeAccount, programVariant: TraeVariantId, label: string) {
+  async function requestSwitchTo(account: TraeAccount, programVariant: TraeVariantId, label: string) {
+    const seq = ++switchPreflightSeq.current;
+    let preflight: TraeSwitchPreflight | null = null;
+    try {
+      preflight = await api.traeSwitchPreflight(account.userId, programVariant);
+    } catch {
+      /* 预检失败（旧后端 / 读不到快照）不阻断：确认框照常弹，后端仍是最终守卫。 */
+    }
+    if (seq !== switchPreflightSeq.current) return;
     setSwitchConfirm({
       userId: account.userId,
       name: displayText(account.name)?.trim() || account.userId,
       variant: programVariant,
       label,
+      preflight,
     });
   }
 
@@ -3235,6 +3259,10 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     </Dialog>
   );
 
+  /** 目标快照比账号库旧：确认框里必须把「切换后可能要重新登录」讲在前面。 */
+  const switchStalePreflight =
+    switchConfirm?.preflight?.state === "stale" ? switchConfirm.preflight : null;
+
   return (
     <div className="mx-auto w-full max-w-[1240px] px-7 pt-[26px] pb-[60px]">
       {mergeGuideDialog}
@@ -3750,11 +3778,32 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         }}
         clientLabel={switchConfirm?.label ?? ""}
         isCli={false}
+        notice={
+          switchStalePreflight ? (
+            <Alert variant="warning">
+              <AlertTriangle aria-hidden="true" />
+              <AlertDescription>
+                {t("trae.page.accounts.snapshotStaleNotice", {
+                  snapshot: switchStalePreflight.snapshotSavedAt ?? "—",
+                  account:
+                    switchStalePreflight.accountUpdatedAt?.replace("T", " ").slice(0, 16) ?? "—",
+                })}
+              </AlertDescription>
+            </Alert>
+          ) : undefined
+        }
         onConfirm={(restart) => {
           const target = switchConfirm;
           setSwitchConfirm(null);
           if (target) {
-            void doSwitchTo(target.userId, target.variant, target.label, restart, target.name);
+            void doSwitchTo(
+              target.userId,
+              target.variant,
+              target.label,
+              restart,
+              target.name,
+              target.preflight?.state === "stale",
+            );
           }
         }}
       />

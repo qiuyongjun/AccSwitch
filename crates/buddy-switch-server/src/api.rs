@@ -460,6 +460,10 @@ fn api_routes() -> Router {
         .route("/api/trae/profiles/restore", post(api_trae_restore_profile))
         .route("/api/trae/profiles/delete", post(api_trae_delete_profile))
         .route("/api/trae/switch", post(api_trae_switch))
+        .route(
+            "/api/trae/switch/preflight",
+            post(api_trae_switch_preflight),
+        )
         // ---- Qoder（第三个平台）----
         // ⚠️ path + method 必须与 `src/lib/api.ts` 的 ROUTES、以及
         // `src-tauri/src/lib.rs` 的 invoke_handler 三方一致（门禁 check-api-contract.cjs）。
@@ -3026,7 +3030,35 @@ async fn api_refresh_token(Json(body): Json<Value>) -> Response {
     let Some(acc) = account::find_account_for(region, id) else {
         return json_err("账号不存在".to_string(), StatusCode::BAD_REQUEST);
     };
-    json_ok(refresh::refresh_account_token_for(region, acc).await)
+    let fresh = refresh::refresh_account_token_for(region, acc).await;
+    // ★ 与 Tauri 宿主同形：下发展示元数据（camelCase），并带上「没联网刷新」与
+    //   「落盘失败」两个诊断字段 —— 否则 WebUI 会把失败也渲染成「已续期」。
+    let mut meta = account::account_meta_for(region, &fresh);
+    if let Some(obj) = meta.as_object_mut() {
+        // 刷新结果来自 core，字段是 snake_case；服务端契约检查要求多词键有 camelCase
+        // 双读，这里沿用同一写法（先 camel 后 snake，命中任意一个即可）。
+        let skip = fresh
+            .get("refreshSkipped")
+            .or_else(|| fresh.get("refresh_skipped"))
+            .cloned();
+        if let Some(skip) = skip {
+            obj.insert("refreshSkipped".to_string(), skip);
+            let adopted = fresh
+                .get("refreshAdopted")
+                .or_else(|| fresh.get("refresh_adopted"))
+                .cloned()
+                .unwrap_or(json!(false));
+            obj.insert("refreshAdopted".to_string(), adopted);
+        }
+        let save_error = fresh
+            .get("refreshSaveError")
+            .or_else(|| fresh.get("refresh_save_error"))
+            .and_then(Value::as_str);
+        if let Some(error) = save_error {
+            obj.insert("refreshSaveError".to_string(), json!(error));
+        }
+    }
+    json_ok(meta)
 }
 
 // ---------------------------------------------------------------------------
@@ -4317,6 +4349,35 @@ async fn api_trae_delete_profile(Json(body): Json<Value>) -> Response {
         Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
         Err(error) => json_err(
             format!("删除快照失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// POST /api/trae/switch/preflight —— 切换前检查「快照凭据 vs 账号库」的代次。
+///
+/// 与 Tauri 侧同源（[`trae::handlers::switch_preflight_for`]）；纯本地读，
+/// webui 与桌面端都应给出同一结论。
+async fn api_trae_switch_preflight(Json(body): Json<Value>) -> Response {
+    let user_id = body
+        .get("userId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if user_id.is_empty() {
+        return json_err("缺少 userId".to_string(), StatusCode::BAD_REQUEST);
+    }
+    let variant = trae::handlers::parse_variant_param(&body);
+    match tokio::task::spawn_blocking(move || {
+        trae::handlers::switch_preflight_for(variant, &user_id)
+    })
+    .await
+    {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("切换预检失败: {error}"),
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
     }

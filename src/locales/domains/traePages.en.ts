@@ -20,6 +20,8 @@ export const en = {
   "trae.page.accounts.switchLoading": "Switching the {line} account…",
   "trae.page.accounts.switchLoadingAuto": "{line} will be reopened after the write (closed first if it is running)",
   "trae.page.accounts.switchLoadingManual": "{line} will not be restarted",
+  "trae.page.accounts.snapshotStaleNotice":
+    "The client login snapshot for this account is older than the account library (snapshot saved {snapshot}, account library updated {account}). Switching will write the old credentials back to the client and may require signing in again. Sign in to this account in the Trae client and save the login state first; continue only if you really want to switch.",
   "trae.page.accounts.actionSaveLogin": "Save sign-in state",
   "trae.page.accounts.saveLoginNoProgram": "This account is not signed in on any Trae client, so its sign-in state cannot be saved",
   "trae.page.accounts.autosaveSaved": "Sign-in state saved automatically for {names}",

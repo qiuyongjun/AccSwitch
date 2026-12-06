@@ -284,6 +284,16 @@ export function TraeStatusChips({
             tab: "credential",
           })
         : null}
+      {!credentialSide && account.snapshotState === "stale"
+        ? chip({
+            variant: "warning",
+            content: t("trae.comp.card.chip.snapshotStale"),
+            tip: t("trae.comp.card.snapshotStaleTip", {
+              time: account.snapshotSavedAt ?? "—",
+            }),
+            tab: "credential",
+          })
+        : null}
     </>
   );
 }

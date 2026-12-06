@@ -672,6 +672,7 @@ pub fn run() {
             commands::trae_refresh_credits,
             commands::trae_refresh_jwt,
             commands::trae_clear_cooldown,
+            commands::trae_switch_preflight,
             commands::trae_switch_account,
             // Qoder（第三个平台）—— 6 条命令，全部参数化 `scope`。
             // ⚠️ 与 `crates/buddy-switch-server/src/api.rs` 的路由表**一一对应**，

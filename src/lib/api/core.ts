@@ -427,6 +427,7 @@ const ROUTES: Record<string, Route> = {
   trae_clear_cooldown: { method: "POST", path: "/api/trae/cooldown/clear" },
   trae_merge_legacy_regions: { method: "POST", path: "/api/trae/legacy-merge" },
   trae_switch_account: { method: "POST", path: "/api/trae/switch" },
+  trae_switch_preflight: { method: "POST", path: "/api/trae/switch/preflight" },
   trae_save_login: { method: "POST", path: "/api/trae/login/save" },
   trae_autosave_login: { method: "POST", path: "/api/trae/login/autosave" },
   trae_backup_profile: { method: "POST", path: "/api/trae/profiles/backup" },
@@ -657,6 +658,7 @@ export function normalizeAccountMeta(account: AccountMeta): AccountMeta {
     email: displayText(account.email),
     enterpriseName: displayText(account.enterpriseName),
     needsReloginReason: displayText(account.needsReloginReason),
+    refreshSaveError: displayText(account.refreshSaveError),
     remark: displayText(account.remark),
     groupName: displayText(account.groupName),
   };

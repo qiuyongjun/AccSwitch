@@ -36,6 +36,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use serde_json::{json, Value};
 
 use crate::modules::trae::account;
+use crate::modules::trae::credential_sync::{self, SnapshotCredentialState};
 use crate::modules::trae::icube;
 use crate::modules::trae::jwt;
 use crate::modules::trae::paths;
@@ -890,6 +891,12 @@ pub struct SwitchOptions {
     /// 用 `#[derive(Default)]` 的零值即可得 `TraeWork`（枚举的 `Default` 实现），
     /// 因此既有的 `SwitchOptions { ..Default::default() }` 调用点不需要显式写这一项。
     pub variant: TraeVariant,
+    /// 用户已确认「快照凭据比账号库旧，仍然切换」。
+    ///
+    /// 默认 `false`：切换前会把目标快照与账号库的 JWT 到期时间比一次，
+    /// 快照更旧就**在关闭客户端之前**拒绝，避免把失效令牌写回客户端
+    /// （2026-12-05 真机事故的防线见 [`crate::modules::trae::credential_sync`]）。
+    pub allow_stale_snapshot: bool,
 }
 
 /// 切换结果。
@@ -1730,6 +1737,66 @@ where
         SwitchStep::new("precheck", "ok", "目标账号快照已就绪"),
     );
 
+    // 1b. 凭据代次检查（**必须在关闭客户端之前**）。
+    //
+    // 账号库与快照是两份独立维护的凭据：OAuth 重登 / JWT 续期只更新账号库，
+    // 「保存登录态」只更新快照。快照更旧时直接恢复 = 把失效令牌写回客户端，
+    // 客户端会弹「登录已失效」—— 2026-12-05 的真机事故。
+    // 这里默认拒绝；前端在用户确认后带 `allowStaleSnapshot: true` 再调一次。
+    match credential_sync::inspect_for(variant, &target).state {
+        SnapshotCredentialState::Stale {
+            snapshot_exp,
+            account_exp,
+        } => {
+            if !options.allow_stale_snapshot {
+                let message =
+                    credential_sync::stale_switch_message(&target, snapshot_exp, account_exp);
+                emit(
+                    &mut outcome,
+                    SwitchStep::new("credential", "fail", message.clone()),
+                );
+                outcome.error = Some(message);
+                return outcome;
+            }
+            emit(
+                &mut outcome,
+                SwitchStep::new(
+                    "credential",
+                    "skip",
+                    "快照凭据比账号库旧（已按用户确认强制切换）",
+                ),
+            );
+        }
+        SnapshotCredentialState::Newer { .. } => {
+            match credential_sync::adopt_newer_tokens_for(variant, &target) {
+                Ok(true) => emit(
+                    &mut outcome,
+                    SwitchStep::new("credential", "ok", "已把快照里更新的凭据采纳进账号库"),
+                ),
+                Ok(false) => emit(
+                    &mut outcome,
+                    SwitchStep::new("credential", "skip", "快照凭据不落后于账号库"),
+                ),
+                Err(error) => emit(
+                    &mut outcome,
+                    SwitchStep::new(
+                        "credential",
+                        "skip",
+                        format!("采纳快照凭据失败（不阻断切换）: {error}"),
+                    ),
+                ),
+            }
+        }
+        SnapshotCredentialState::Current => emit(
+            &mut outcome,
+            SwitchStep::new("credential", "ok", "快照与账号库是同一代凭据"),
+        ),
+        SnapshotCredentialState::Missing | SnapshotCredentialState::Unverifiable => emit(
+            &mut outcome,
+            SwitchStep::new("credential", "skip", "无法比对快照与账号库的凭据代次，跳过"),
+        ),
+    }
+
     // 2. 设备标识重置（可选）。
     if options.reset_device {
         match crate::modules::trae::platform::reset_device_identity_for(variant) {
@@ -2313,6 +2380,16 @@ pub fn save_current_login_for(variant: TraeVariant, user_id: &str) -> Result<u64
     restart?;
 
     let _ = set_current_account_for(variant, user_id);
+    /* 快照刚保存的是客户端此刻的凭据：客户端自己刷新过时它会比账号库新。
+    顺手把较新的一代采纳进账号库（只写账号库），避免后续自动续期拿旧令牌失败。 */
+    match credential_sync::adopt_newer_tokens_for(variant, user_id) {
+        Ok(true) => store::append_log(
+            &paths::switcher_log_file_for(variant),
+            &format!("已同步客户端更新的登录凭据到账号库: user={user_id}"),
+        ),
+        Ok(false) => {}
+        Err(error) => credential_sync::log_adoption_error(variant, user_id, &error),
+    }
     store::append_log(
         &paths::switcher_log_file_for(variant),
         &format!("保存登录态: user={user_id} 文件数={count}（已先关闭客户端再备份）"),
@@ -2372,6 +2449,15 @@ fn autosave_login_if_missing_locked(variant: TraeVariant) -> Result<Option<(Stri
     }
     let count = backup_to_slot_for(variant, &user_id)?;
     let _ = set_current_account_for(variant, &user_id);
+    /* 与「保存登录态」同一条同步规则：客户端可能比账号库新。 */
+    match credential_sync::adopt_newer_tokens_for(variant, &user_id) {
+        Ok(true) => store::append_log(
+            &paths::switcher_log_file_for(variant),
+            &format!("自动保存后已同步较新凭据到账号库: user={user_id}"),
+        ),
+        Ok(false) => {}
+        Err(error) => credential_sync::log_adoption_error(variant, &user_id, &error),
+    }
     store::append_log(
         &paths::switcher_log_file_for(variant),
         &format!("自动保存登录态: user={user_id} 文件数={count}（客户端未运行）"),
@@ -3273,6 +3359,66 @@ mod tests {
         assert!(!stages.contains(&"restore"));
     }
 
+    /// ★ 2026-12-05 真机事故的守卫：快照比账号库旧 ⇒ 在**关闭客户端之前**拒绝。
+    ///
+    /// 快照里的 refresh token 已被上游作废；若照旧恢复，客户端会弹「登录已失效」。
+    /// 变异：删掉 `allow_stale_snapshot` 判断 ⇒ 本用例会继续走到 `stop`/`restore`（变红）。
+    #[test]
+    fn switch_refuses_stale_snapshot_before_touching_the_client() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "u-stale-switch";
+        account::save_accounts_for(
+            variant,
+            &crate::modules::trae::account::AccountsFile {
+                accounts: vec![crate::modules::trae::account::RawAccount {
+                    name: "newer".into(),
+                    user_id: Some(uid.into()),
+                    jwt: icube::test_support::bare_jwt(uid, 2000),
+                    refresh_token: Some("rt-new".into()),
+                    added_at: None,
+                    updated_at: Some("2026-12-03T22:48:49".into()),
+                    remark: None,
+                }],
+                device_bindings: Default::default(),
+            },
+        )
+        .expect("账号库应能写入");
+
+        let dir = paths::profile_dir_for(variant, uid).expect("安全 uid 应有快照目录");
+        std::fs::create_dir_all(dir.join("User").join("globalStorage")).expect("目录应能创建");
+        let storage = serde_json::json!({
+            icube::CLOUDIDE_KEY: icube::test_support::synthetic_cloudide_envelope(uid, 1000),
+        });
+        std::fs::write(
+            icube::storage_path_in_dir(&dir),
+            serde_json::to_vec(&storage).unwrap(),
+        )
+        .expect("快照应能写入");
+
+        let options = SwitchOptions {
+            user_id: uid.into(),
+            launch: false,
+            variant,
+            allow_stale_snapshot: false,
+            ..Default::default()
+        };
+        let outcome = switch_account(&options, |_| {});
+        assert!(!outcome.success);
+        let error = outcome.error.unwrap_or_default();
+        assert!(
+            error.contains("快照已过期"),
+            "拒绝原因必须讲清「快照过期」而不是泛泛失败：{error}"
+        );
+        let stages: Vec<&str> = outcome.steps.iter().map(|step| step.stage).collect();
+        assert!(
+            stages.contains(&"credential"),
+            "缺少凭据检查步骤: {stages:?}"
+        );
+        assert!(!stages.contains(&"stop"), "不应关闭客户端: {stages:?}");
+        assert!(!stages.contains(&"restore"), "不应恢复旧快照: {stages:?}");
+    }
+
     #[test]
     fn switch_reports_missing_snapshot_as_fatal() {
         let options = SwitchOptions {
@@ -3281,6 +3427,7 @@ mod tests {
             proxy_port: None,
             reset_device: false,
             variant: TraeVariant::default(),
+            allow_stale_snapshot: false,
         };
         let outcome = switch_account(&options, |_| {});
         assert!(!outcome.success);

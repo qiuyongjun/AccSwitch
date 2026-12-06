@@ -530,7 +530,7 @@ pub fn list_account_views_for(variant: TraeVariant) -> Vec<Value> {
                     },
                 )
                 .map(|record| record.credits);
-            Some(account_view(
+            let mut view = account_view(
                 account,
                 &uid,
                 groups.membership.get(&uid).cloned(),
@@ -540,7 +540,26 @@ pub fn list_account_views_for(variant: TraeVariant) -> Vec<Value> {
                 cooldowns.cooldowns.get(&uid),
                 checked_user_ids.contains(&uid),
                 latest_credits,
-            ))
+            );
+            /* 快照与账号库的代次关系：前端据此显示「快照过期」，
+            切换前另有一次权威预检（`credential_sync`）。 */
+            let snapshot = crate::modules::trae::credential_sync::inspect_with_account(
+                variant,
+                &uid,
+                Some(account),
+            );
+            if let Some(object) = view.as_object_mut() {
+                object.insert("snapshotState".to_string(), json!(snapshot.state.as_str()));
+                object.insert(
+                    "snapshotExpiredAt".to_string(),
+                    json!(snapshot.snapshot_exp),
+                );
+                object.insert(
+                    "snapshotSavedAt".to_string(),
+                    json!(snapshot.snapshot_saved_at),
+                );
+            }
+            Some(view)
         })
         .collect()
 }
@@ -805,24 +824,36 @@ pub fn trash_for_region(region: TraeRegion, user_id: &str) -> Result<(), String>
 fn trash_inner_for_region(region: TraeRegion, user_id: &str) -> Result<(), String> {
     // ★ 写路径：库损坏 ⇒ 报错，绝不拿空库去覆盖（那等于把账号全删了）。
     let mut accounts = load_accounts_checked_for_region(region)?;
+    // 分组关系同样移入回收站（恢复时还原），并从 live 分组文件移除（避免「孤儿成员」复活）。
+    let groups_path = paths::groups_file_for_region(region);
+    let mut groups: GroupsFile = store::read_json(&groups_path);
+    let mut trash = load_trash_for_region(region);
+    let now = chrono::Local::now().timestamp_millis();
+
     let Some(index) = accounts
         .accounts
         .iter()
         .position(|account| resolve_user_id(account) == user_id)
     else {
+        // 幂等重试：上一次可能已删完 live，只差分组清理（或已完成）。
+        if trash
+            .iter()
+            .any(|entry| resolve_user_id(&entry.account) == user_id)
+        {
+            if groups.membership.remove(user_id).is_some() {
+                store::write_json(&groups_path, &groups)?;
+            }
+            return Ok(());
+        }
         return Err("账号不存在".into());
     };
     let account = accounts.accounts.remove(index);
     // I-2：删账号一并摘下设备绑定 —— 但**移入回收站**（而非丢弃），恢复时还原。
     let device_id = accounts.device_bindings.remove(user_id);
-
-    // 分组关系同样移入回收站（恢复时还原），并从 live 分组文件移除（避免「孤儿成员」复活）。
-    let groups_path = paths::groups_file_for_region(region);
-    let mut groups: GroupsFile = store::read_json(&groups_path);
     let group_id = groups.membership.remove(user_id);
 
-    let now = chrono::Local::now().timestamp_millis();
-    let mut trash = load_trash_for_region(region);
+    // 幂等：先清同 key 的旧条目，避免「trash 写成功、live 写失败」的重试留下双份。
+    trash.retain(|entry| resolve_user_id(&entry.account) != user_id);
     trash.push(TrashEntry {
         account,
         deleted_at: now,
@@ -833,15 +864,20 @@ fn trash_inner_for_region(region: TraeRegion, user_id: &str) -> Result<(), Strin
     });
     sweep_trash_entries(&mut trash, now);
 
-    save_accounts_for_region(region, &accounts)?;
+    // ★ 新增侧（回收站）先落，删除侧（live）后落：中途失败 / 进程退出时凭据
+    //   至少保留在一侧，不会两边都没有（2026-12-05 安全审计 P1）。
     store::write_json(&paths::accounts_trash_file_for_region(region), &trash)?;
+    save_accounts_for_region(region, &accounts)?;
     store::write_json(&groups_path, &groups)?;
     Ok(())
 }
 
 /// 恢复（按区域）：把账号记录 + 设备绑定 + 分组关系从回收站移回 live。
 ///
-/// live 已存在同 uid ⇒ `Err`（**不覆盖**，避免把现有账号冲掉而丢数据）。
+/// live 已存在同 uid ⇒ 分两种情形：
+/// - 与回收站里这份**逐字段相同**：上次恢复已把 live 落盘、只差收尾（两次写不原子）
+///   ⇒ **幂等补齐**（绑定 / 分组 / 回收站条目），返回 `Ok`；
+/// - 不同：是另一份账号 ⇒ `Err`（**不覆盖**，避免把现有账号冲掉而丢数据）。
 pub fn restore_for_region(region: TraeRegion, user_id: &str) -> Result<(), String> {
     accounts_txn_region(region, || restore_inner_for_region(region, user_id))
 }
@@ -855,12 +891,42 @@ fn restore_inner_for_region(region: TraeRegion, user_id: &str) -> Result<(), Str
         return Err("回收站中没有该账号".into());
     };
     let mut accounts = load_accounts_checked_for_region(region)?;
-    if accounts
+    if let Some(live_index) = accounts
         .accounts
         .iter()
-        .any(|account| resolve_user_id(account) == user_id)
+        .position(|account| resolve_user_id(account) == user_id)
     {
-        return Err("账号库中已存在该账号，无法恢复".into());
+        let same = match (
+            serde_json::to_value(&accounts.accounts[live_index]),
+            serde_json::to_value(&trash[index].account),
+        ) {
+            (Ok(live), Ok(entry_account)) => live == entry_account,
+            _ => false,
+        };
+        if !same {
+            return Err("账号库中已存在该账号，无法恢复".into());
+        }
+        // ★ 幂等补齐：上次恢复的 live 已落、后续步骤失败（写盘失败 / 进程退出）
+        //   ⇒ 直接收尾，否则这条恢复永远卡在「账号库中已存在」。
+        let entry = trash.remove(index);
+        if let Some(device_id) = entry.device_id.clone() {
+            if !accounts.device_bindings.contains_key(user_id) {
+                accounts
+                    .device_bindings
+                    .insert(user_id.to_string(), device_id);
+                save_accounts_for_region(region, &accounts)?;
+            }
+        }
+        if let Some(group_id) = entry.group_id.clone() {
+            let groups_path = paths::groups_file_for_region(region);
+            let mut groups: GroupsFile = store::read_json(&groups_path);
+            if !groups.membership.contains_key(user_id) {
+                groups.membership.insert(user_id.to_string(), group_id);
+                store::write_json(&groups_path, &groups)?;
+            }
+        }
+        store::write_json(&paths::accounts_trash_file_for_region(region), &trash)?;
+        return Ok(());
     }
     let entry = trash.remove(index);
     // 还原设备绑定（I-2 的逆操作）。
@@ -894,6 +960,12 @@ fn restore_inner_for_region(region: TraeRegion, user_id: &str) -> Result<(), Str
 /// 快照池也不再被写入 ⇒ **真正的合并版池一个都没删到**，症状是
 /// 「永久删除了账号，它的登录态快照还躺在磁盘上」。
 pub fn purge_for_region(region: TraeRegion, user_id: &str) -> Result<(), String> {
+    // ★ 与软删除 / 恢复共用**同一把**（账号库的）锁：只改回收站文件时，
+    //   并发软删除会把旧快照里的条目整份写回，刚永久删除的凭据就此复活。
+    accounts_txn_region(region, || purge_inner_for_region(region, user_id))
+}
+
+fn purge_inner_for_region(region: TraeRegion, user_id: &str) -> Result<(), String> {
     let mut trash = load_trash_for_region(region);
     let Some(index) = trash
         .iter()
@@ -911,23 +983,35 @@ pub fn purge_for_region(region: TraeRegion, user_id: &str) -> Result<(), String>
 
 /// 清空某区域回收站，返回删除条数（**不可逆**）。
 pub fn clear_trash_for_region(region: TraeRegion) -> usize {
-    let before = load_trash_for_region(region).len();
-    if before > 0 {
-        let _ = store::write_json(
-            &paths::accounts_trash_file_for_region(region),
-            &Vec::<TrashEntry>::new(),
-        );
-    }
-    before
+    let mut cleared = 0usize;
+    // 与软删除 / 恢复 / 永久删除共用同一把锁（见 `purge_for_region` 的注释）。
+    let _ = accounts_txn_region(region, || {
+        let before = load_trash_for_region(region).len();
+        if before > 0 {
+            store::write_json(
+                &paths::accounts_trash_file_for_region(region),
+                &Vec::<TrashEntry>::new(),
+            )?;
+        }
+        cleared = before;
+        Ok(())
+    });
+    cleared
 }
 
 /// 留存清理（单区域）：清过期 + 裁上限。返回清理条数。
 pub fn sweep_trash_for_region(region: TraeRegion, now: i64) -> usize {
-    let mut trash = load_trash_for_region(region);
-    let removed = sweep_trash_entries(&mut trash, now);
-    if removed > 0 {
-        let _ = store::write_json(&paths::accounts_trash_file_for_region(region), &trash);
-    }
+    let mut removed = 0usize;
+    // 与软删除 / 恢复 / 永久删除共用同一把锁（见 `purge_for_region` 的注释）。
+    let _ = accounts_txn_region(region, || {
+        let mut trash = load_trash_for_region(region);
+        let count = sweep_trash_entries(&mut trash, now);
+        if count > 0 {
+            store::write_json(&paths::accounts_trash_file_for_region(region), &trash)?;
+        }
+        removed = count;
+        Ok(())
+    });
     removed
 }
 
@@ -2149,6 +2233,14 @@ pub async fn refresh_jwt_for(variant: TraeVariant, user_id: &str) -> Result<Stri
 }
 
 async fn refresh_jwt_inner(variant: TraeVariant, user_id: &str) -> Result<String, String> {
+    /* 刷新前先采纳快照里更新的一代：客户端可能自己刷新并轮换了 refresh token，
+    拿账号库里的旧 token 去换会被上游判「轮换重用」并直接失败（2026-12-05 事故）。
+    采纳只写账号库、不碰客户端；失败不影响本次刷新（继续用现有令牌）。 */
+    if let Err(error) =
+        crate::modules::trae::credential_sync::adopt_newer_tokens_for(variant, user_id)
+    {
+        crate::modules::trae::credential_sync::log_adoption_error(variant, user_id, &error);
+    }
     let account = find_for(variant, user_id).ok_or("账号不存在")?;
     let refresh_token = account
         .refresh_token
@@ -2281,6 +2373,49 @@ fn apply_refreshed_tokens_inner(
     }
     target.updated_at = Some(store::now_iso());
     save_accounts_for(variant, &accounts)
+}
+
+/// 把**客户端快照里更新的一代**令牌写回账号库（只写账号库，不碰客户端）。
+///
+/// 判据的第一次比较由 [`crate::modules::trae::credential_sync`] 在事务外完成；
+/// 本函数在写事务内**再比一次**：检查与落盘之间后台续期可能写入更新的一代，
+/// 无条件覆盖会把新令牌换回旧令牌（轮换链断裂）。
+///
+/// 返回 `Ok(true)` = 真的写了；`Ok(false)` = 事务内复核发现快照已不再更新 / 无法比较代次。
+pub(crate) fn adopt_snapshot_tokens_for(
+    variant: TraeVariant,
+    user_id: &str,
+    new_jwt: &str,
+    refresh_token: &str,
+    // 快照侧代次（JWT exp；`None` = 无法比较 ⇒ 拒绝采纳）。
+    snapshot_exp: Option<i64>,
+) -> Result<bool, String> {
+    accounts_txn(variant, || {
+        let mut accounts = load_accounts_checked_for(variant)?;
+        let target = accounts
+            .accounts
+            .iter_mut()
+            .find(|account| resolve_user_id(account) == user_id)
+            .ok_or("账号不存在")?;
+        // ★ 事务内复核代次（2026-12-05 安全审计 P1）：外层判据读到「快照更新」之后、
+        //   本事务拿到锁之前，后台续期可能已把账号库推进到更新的一代。
+        //   此时快照不再是「更新的一代」，写入就是回滚 —— 放弃。
+        let current_exp = crate::modules::trae::jwt::parse(&target.jwt).exp_timestamp;
+        let still_newer = matches!(
+            (snapshot_exp, current_exp),
+            (Some(snapshot), Some(current)) if snapshot > current
+        );
+        if !still_newer {
+            return Ok(false);
+        }
+        target.jwt = new_jwt.to_string();
+        if !refresh_token.trim().is_empty() {
+            target.refresh_token = Some(refresh_token.to_string());
+        }
+        target.updated_at = Some(store::now_iso());
+        save_accounts_for(variant, &accounts)?;
+        Ok(true)
+    })
 }
 
 /// 上游签到/积分接口的完整 URL 构造（集中一处，便于测试与替换上游）。
@@ -3768,6 +3903,60 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
         });
     }
 
+    /// ★ 采纳快照令牌必须在**写事务内复核代次**（2026-12-05 安全审计 P1）。
+    ///
+    /// 外层判据读到「快照 200 比账号库 100 新」之后、写事务拿到锁之前，后台续期可能
+    /// 已把账号库推进到 300；此时无条件覆盖会把新令牌换回旧令牌（轮换链断裂）。
+    /// 可证伪：删掉事务内的 `still_newer` 复核 ⇒ 第一条断言变红（令牌被回滚）。
+    #[test]
+    fn adopt_snapshot_tokens_refuses_to_regress_newer_account_tokens() {
+        with_temp_home(|| {
+            let variant = TraeVariant::TraeWork;
+            let uid = "4444444444444444";
+            let mut file = load_accounts_for(variant);
+            let mut account = raw(uid, "竞争");
+            account.jwt = jwt_with_exp(uid, 300);
+            account.refresh_token = Some("rt-account".into());
+            file.accounts.push(account);
+            save_accounts_for(variant, &file).expect("造账号");
+
+            // 竞争窗口：拿到锁时账号库已是 exp=300，快照只有 exp=200 ⇒ 必须放弃。
+            let wrote = adopt_snapshot_tokens_for(
+                variant,
+                uid,
+                &jwt_with_exp(uid, 200),
+                "rt-snapshot",
+                Some(200),
+            )
+            .expect("采纳不应报错");
+            assert!(!wrote, "快照已不再更新时必须放弃写入");
+            let stored = find_for(variant, uid).expect("账号应还在");
+            assert_eq!(
+                crate::modules::trae::jwt::parse(&stored.jwt).exp_timestamp,
+                Some(300),
+                "不得把续期写入的新令牌换回旧令牌"
+            );
+            assert_eq!(stored.refresh_token.as_deref(), Some("rt-account"));
+
+            // 快照确实更新（exp=400）⇒ 正常采纳。
+            let wrote = adopt_snapshot_tokens_for(
+                variant,
+                uid,
+                &jwt_with_exp(uid, 400),
+                "rt-snapshot-new",
+                Some(400),
+            )
+            .expect("采纳不应报错");
+            assert!(wrote, "快照更新时必须采纳");
+            let stored = find_for(variant, uid).expect("账号应还在");
+            assert_eq!(
+                crate::modules::trae::jwt::parse(&stored.jwt).exp_timestamp,
+                Some(400)
+            );
+            assert_eq!(stored.refresh_token.as_deref(), Some("rt-snapshot-new"));
+        });
+    }
+
     /// 取 `source` 里每个 `callee(` 调用点的**顶层实参**（已 `trim`）。
     ///
     /// 只做括号配平（`()` / `[]` / `{}`），并跳过**注释行**（行首非空白以 `//` 开头）。
@@ -4491,6 +4680,48 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             assert!(
                 !legacy_snap.exists(),
                 "历史池的快照也必须被销毁（issue #28：按区域枚举全部池）"
+            );
+        });
+    }
+
+    /// ★ 恢复中途失败（live 已落、trash 未落）必须**可重试补齐**。
+    ///
+    /// 可证伪：删掉 `restore_inner_for_region` 里「live 与回收站条目逐字段相同」的
+    /// 补齐分支 ⇒ 本用例第一条断言变红（恢复永远卡在「账号库中已存在」）。
+    /// 另一份账号（字段不同）仍必须被拒 —— 补齐不得变成「覆盖现有账号」的后门。
+    #[test]
+    fn restore_completes_an_interrupted_move_but_keeps_refusing_other_accounts() {
+        with_temp_home(|| {
+            let variant = TraeVariant::default();
+            let region = variant.region();
+            let uid = "5555555555555555";
+            let mut file = load_accounts_for_region(region);
+            file.accounts.push(raw(uid, "一号"));
+            save_accounts_for_region(region, &file).expect("造账号");
+            trash_for_region(region, uid).expect("软删除");
+
+            // 模拟上一次恢复的中间态：live 已写入回收站里那一份，只差收尾。
+            let mut trash = load_trash_for_region(region);
+            let entry = trash.remove(0);
+            let mut live = load_accounts_for_region(region);
+            live.accounts.push(entry.account.clone());
+            save_accounts_for_region(region, &live).expect("模拟半恢复");
+
+            restore_for_region(region, uid).expect("半恢复必须能重试补齐");
+            assert!(
+                load_trash_for_region(region).is_empty(),
+                "补齐后回收站应收尾"
+            );
+            assert_eq!(load_accounts_for_region(region).accounts.len(), 1);
+
+            // 另一份（字段不同）账号仍必须拒绝恢复（不覆盖、不丢数据）。
+            trash_for_region(region, uid).expect("再次软删除");
+            let mut live = load_accounts_for_region(region);
+            live.accounts.push(raw(uid, "别的记录"));
+            save_accounts_for_region(region, &live).expect("占位");
+            assert!(
+                restore_for_region(region, uid).is_err(),
+                "不同的账号不得被当成半恢复而覆盖"
             );
         });
     }

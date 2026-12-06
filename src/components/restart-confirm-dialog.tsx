@@ -23,6 +23,7 @@
  */
 
 import { useEffect, useState } from "react";
+import type { ReactNode } from "react";
 import { TriangleAlert } from "lucide-react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -88,6 +89,12 @@ export interface RestartConfirmDialogProps {
   /** CLI 例外：`true` ⇒ 不渲染「自动重开」、文案如实写「当前 CLI 会话会中断」。 */
   isCli: boolean;
   /**
+   * 调用方补充的警示内容（如「目标账号的登录快照已过期」）。
+   *
+   * 只负责渲染位置与顺序：文案与样式由调用方决定，本组件不猜业务。
+   */
+  notice?: ReactNode;
+  /**
    * 用户确认。`restart` 为最终选择（**CLI 恒 `false`**）。
    *
    * 调用方拿到后**先关闭本框**再执行切换 —— 切换进行中的进度由调用方自己的遮罩承担。
@@ -110,6 +117,7 @@ export function RestartConfirmDialog({
   onOpenChange,
   clientLabel,
   isCli,
+  notice,
   onConfirm,
 }: RestartConfirmDialogProps) {
   const t = useT();
@@ -139,6 +147,8 @@ export function RestartConfirmDialog({
             <AlertDescription>{t(copy.warningKey, { client: clientLabel })}</AlertDescription>
           </Alert>
         ) : null}
+
+        {notice}
 
         {/* ★ CLI 分支**不渲染**勾选（`copy.autoReopen === false`）—— 出现即暗示「可自动重开」。 */}
         {copy.autoReopen ? (

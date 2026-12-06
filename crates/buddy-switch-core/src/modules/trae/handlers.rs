@@ -22,6 +22,7 @@ use crate::modules::client_settings::variant_for_program;
 use crate::modules::config::RunFlagGuard;
 use crate::modules::trae::account::{self, Scope};
 use crate::modules::trae::checkin::{self, CheckinOptions};
+use crate::modules::trae::credential_sync;
 use crate::modules::trae::credits;
 use crate::modules::trae::paths;
 use crate::modules::trae::platform;
@@ -877,10 +878,30 @@ pub fn parse_switch_options(params: &Value) -> Result<SwitchOptions, String> {
             .get("resetDevice")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        // 用户在「快照过期」警示里明确确认后才带这个键；缺省 = 拒绝旧快照。
+        allow_stale_snapshot: params
+            .get("allowStaleSnapshot")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         // 变体与其他 handler 走同一个解析器：老请求没有这个键时回落默认变体，
         // 而默认变体沿用旧路径，故老调用点行为完全不变。
         variant: parse_variant_param(params),
     })
+}
+
+/// 切换前预检：快照凭据与账号库的**代次对照**（不关客户端、不写任何文件）。
+///
+/// 前端在弹出切换确认之前调一次；返回 `state === "stale"` 时把「快照过期」
+/// 的警示与日期一起展示给用户，并默认不切换。
+pub fn switch_preflight_for(variant: TraeVariant, user_id: &str) -> Result<Value, String> {
+    let uid = user_id.trim();
+    if uid.is_empty() {
+        return Err("缺少 userId".into());
+    }
+    if !paths::safe_slot_name(uid) {
+        return Err("非法的账号 ID".into());
+    }
+    Ok(credential_sync::inspect_for(variant, uid).to_json())
 }
 
 /// 重置 Trae 客户端设备标识（6 层；默认变体，兼容壳）。

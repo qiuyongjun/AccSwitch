@@ -2232,6 +2232,12 @@ pub async fn refresh_account_token(
             );
         }
     }
+    // ★ 上游轮换成功但本地落盘失败：必须让界面看见，不能仍报「已续期」。
+    if let Some(error) = fresh.get("refresh_save_error").and_then(Value::as_str) {
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("refreshSaveError".to_string(), json!(error));
+        }
+    }
     Ok(meta)
 }
 
@@ -3598,6 +3604,23 @@ pub fn trae_clear_cooldown(
 
 /// 进度事件名（前端订阅用，集中定义避免拼写漂移）。
 const TRAE_SWITCH_PROGRESS_EVENT: &str = "trae-switch-progress";
+
+/// POST /api/trae/switch/preflight —— 切换前检查「快照凭据 vs 账号库」的代次。
+///
+/// 纯本地读：不关客户端、不写任何文件；前端据此在确认框里展示
+/// 「该账号快照过期，切换后可能需要重新登录」。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn trae_switch_preflight(
+    user_id: String,
+    variant: Option<String>,
+) -> Result<Value, String> {
+    let variant = parse_trae_variant(variant.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        trae::handlers::switch_preflight_for(variant, &user_id)
+    })
+    .await
+    .map_err(|error| format!("切换预检失败: {error}"))?
+}
 
 /// POST /api/trae/switch —— 切换账号（含「先保存当前」的兜底）。
 ///

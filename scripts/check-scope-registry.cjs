@@ -4329,12 +4329,14 @@ check("★ P6 T04 独立⑤：键一致性（Trae）—— 删除键 `target.use
   if (!/api\.accountRestore\(scope,\s*key\)/.test(block)) {
     throw new Error("Trae 撤销未调 `api.accountRestore(scope, key)`");
   }
-  /* 后端谓词：软删除 / 恢复**共用** `resolve_user_id`（Trae 的稳定键 = userId）。 */
+  /* 后端谓词：软删除 / 恢复**共用** `resolve_user_id`（Trae 的稳定键 = userId）。
+     ⚠️ 窗口 500 → 900：`trash_inner_for_region` 现在先做分组/回收站的幂等准备，
+     谓词被推到更后面；判据本身不变，只是别让重构把它挤出切片。 */
   const core = readCode("crates/buddy-switch-core/src/modules/trae/account.rs");
-  if (!/fn trash_for_region[\s\S]{0,500}resolve_user_id\(account\)\s*==\s*user_id/.test(core)) {
+  if (!/fn trash_for_region[\s\S]{0,900}resolve_user_id\(account\)\s*==\s*user_id/.test(core)) {
     throw new Error("Trae 软删除未用 `resolve_user_id == user_id`（与恢复谓词可能不一致）");
   }
-  if (!/fn restore_for_region[\s\S]{0,500}resolve_user_id\(&entry\.account\)\s*==\s*user_id/.test(core)) {
+  if (!/fn restore_for_region[\s\S]{0,900}resolve_user_id\(&entry\.account\)\s*==\s*user_id/.test(core)) {
     throw new Error("Trae 恢复未用 `resolve_user_id == user_id`（与软删除谓词可能不一致）");
   }
   /* 区域同源：删除把变体折叠成 `variant.region()`，恢复把 scope 解析成 region —— 两者必须同 region。 */
@@ -9380,6 +9382,85 @@ check("★ Qoder 签到展示态：不可签到独立成态，区域级未开放
     throw new Error("徽章词条不是「不可签到」—— 又回到了模糊的旧说法");
   }
   return "区域结论优先于读取失败 · 账号级判据顺序钉死 · 批量跳过已知无效 · 一键入口保留可恢复档 · 原因按全量判定";
+});
+
+check("★ Trae 切换前凭据代次检查：旧快照不得写回客户端（2026-12-05 事故防线）", () => {
+  /* 事故：OAuth 重登只更新账号库，客户端快照还是上一代；切换把旧 refresh token
+     写回客户端 ⇒ 客户端弹「登录已失效」，而账号页只看账号库、显示正常。
+     变异：删掉 `credential_sync::inspect_for` / 把它挪到 `kill_client_for` 之后
+     ⇒ 本条变红。 */
+  const sync = stripComments(
+    readCode("crates/buddy-switch-core/src/modules/trae/credential_sync.rs"),
+  );
+  for (const anchor of [
+    "fn classify(",
+    "pub fn inspect_for(",
+    "pub(crate) fn adopt_newer_tokens_for(",
+    "fn normalize_epoch_seconds(",
+  ]) {
+    if (!sync.includes(anchor)) {
+      throw new Error(`凭据代次模块缺 \`${anchor}\` —— 预检/采纳链路不完整`);
+    }
+  }
+  if (!/snapshot < account/.test(sync) || !/snapshot > account/.test(sync)) {
+    throw new Error("代次判据没有同时覆盖「快照更旧」与「快照更新」两个方向");
+  }
+
+  const profile = stripComments(
+    readCode("crates/buddy-switch-core/src/modules/trae/profile.rs"),
+  );
+  const switchStart = profile.indexOf("pub fn switch_account<F>");
+  const switchEnd = profile.indexOf("\npub fn ", switchStart + 10);
+  if (switchStart < 0 || switchEnd <= switchStart) {
+    throw new Error("找不到 `switch_account` 的实现块");
+  }
+  const switchBody = profile.slice(switchStart, switchEnd);
+  const guardAt = switchBody.indexOf("credential_sync::inspect_for(");
+  const killAt = switchBody.indexOf("platform::kill_client_for(");
+  if (guardAt < 0) {
+    throw new Error("切换没有做凭据代次检查 —— 旧快照会被写回客户端");
+  }
+  if (killAt < 0 || guardAt > killAt) {
+    throw new Error("凭据代次检查必须**在关闭客户端之前**执行（否则拦不住且已造成中间态）");
+  }
+  if (!/stale_switch_message\(/.test(switchBody) || !/allow_stale_snapshot/.test(switchBody)) {
+    throw new Error("旧快照分支没有「默认拒绝 + 用户确认后放行」的两条路");
+  }
+  if (!/adopt_newer_tokens_for\(/.test(profile)) {
+    throw new Error("快照更新时没有把较新令牌采纳进账号库");
+  }
+  /* ⚠️ 这里用**原文**而不是 `readCode`：`stripComments` 会把字符串里的 `/*`
+     （如 HTTP 头的 `accept: *\/*`）误当注释起点，吞掉后面的函数名 —— 那不是本断言要防的事。 */
+  const traeAccount = fs.readFileSync(
+    path.join(ROOT, "crates/buddy-switch-core/src/modules/trae/account.rs"),
+    "utf8",
+  );
+  if (!/fn refresh_jwt_inner[\s\S]{0,900}adopt_newer_tokens_for/.test(traeAccount)) {
+    throw new Error("续期前没有先采纳快照里更新的一代 —— 会拿被轮换掉的旧 refresh token 去换");
+  }
+
+  const page = readCode("src/pages/TraeAccountsPage.tsx");
+  if (!/api\.traeSwitchPreflight\(/.test(page)) {
+    throw new Error("切换前没有调用预检命令（前端拿不到「快照过期」结论）");
+  }
+  if (!/allowStaleSnapshot/.test(page)) {
+    throw new Error("用户确认后没有把 `allowStaleSnapshot` 传给后端（会永远被拒）");
+  }
+  if (!/snapshotStaleNotice/.test(page)) {
+    throw new Error("确认框没有展示「快照过期」的警示与日期");
+  }
+
+  const card = readCode("src/components/trae-account-card.tsx");
+  if (!/account\.snapshotState === "stale"/.test(card)) {
+    throw new Error("账号卡片/表格没有「快照过期」标签 —— 用户只能等到切换后才发现");
+  }
+  for (const locale of ["zh", "en"]) {
+    const text = readCode(`src/locales/domains/traeComponents.${locale}.ts`);
+    if (!text.includes("trae.comp.card.chip.snapshotStale")) {
+      throw new Error(`traeComponents.${locale} 缺少「快照过期」词条`);
+    }
+  }
+  return "预检在关客户端之前 · 旧快照默认拒绝 · 新快照采纳进账号库 · 卡片有标签";
 });
 
 console.log(`\n${passed} passed / ${failures.length} failed\n`);

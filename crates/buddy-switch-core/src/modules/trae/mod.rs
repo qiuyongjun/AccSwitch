@@ -92,6 +92,7 @@
 pub mod account;
 pub mod carrier;
 pub mod checkin;
+pub mod credential_sync;
 pub mod credits;
 pub mod device;
 pub mod export_import;
