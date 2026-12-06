@@ -1030,7 +1030,10 @@ async fn api_account_trash_clear(Json(body): Json<Value>) -> Response {
             Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
         },
         Product::Trae => match require_trae_region(scope) {
-            Ok(region) => trae::account::clear_trash_for_region(region),
+            Ok(region) => match trae::account::clear_trash_for_region(region) {
+                Ok(removed) => removed,
+                Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+            },
             Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
         },
         Product::Qoder => match require_qoder_region(scope) {

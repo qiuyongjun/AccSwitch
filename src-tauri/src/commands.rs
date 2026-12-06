@@ -399,7 +399,7 @@ pub fn account_trash_clear(scope: String) -> Result<Value, String> {
     let scope = resolve_scope_param(Some(&scope))?;
     let removed = match scope.product() {
         Product::Workbuddy => account::clear_trash_for(require_wb_region(scope)?),
-        Product::Trae => trae::account::clear_trash_for_region(require_trae_region(scope)?),
+        Product::Trae => trae::account::clear_trash_for_region(require_trae_region(scope)?)?,
         Product::Qoder => qoder::trash::clear_trash_for(require_qoder_region(scope)?),
     };
     Ok(json!({ "ok": true, "removed": removed }))

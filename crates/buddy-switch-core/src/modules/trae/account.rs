@@ -965,6 +965,24 @@ pub fn purge_for_region(region: TraeRegion, user_id: &str) -> Result<(), String>
     accounts_txn_region(region, || purge_inner_for_region(region, user_id))
 }
 
+/// 删除该账号在各历史快照池里的登录态目录。
+///
+/// - 目录**不存在**视为已满足（`remove_dir_all` 的 `NotFound` 是幂等重试的正常形态）；
+/// - 其余失败必须上报：静默吞掉会留下「台账已删、登录态还在磁盘上」的安全缺口，
+///   而条目保留在回收站里意味着用户可以重试。
+fn remove_profile_dirs_for_region(region: TraeRegion, user_id: &str) -> Result<(), String> {
+    for dir in paths::profile_dirs_for_region(region, user_id) {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("删除登录态快照失败（{}）：{error}", dir.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn purge_inner_for_region(region: TraeRegion, user_id: &str) -> Result<(), String> {
     let mut trash = load_trash_for_region(region);
     let Some(index) = trash
@@ -974,29 +992,35 @@ fn purge_inner_for_region(region: TraeRegion, user_id: &str) -> Result<(), Strin
         return Err("回收站中没有该账号".into());
     };
     trash.remove(index);
-    for dir in paths::profile_dirs_for_region(region, user_id) {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    // ★ 先销毁快照、后落盘台账：快照删不掉时条目留在回收站（可重试），
+    //   反过来会留下「记录已永久删除、登录态仍在磁盘上」的残留。
+    remove_profile_dirs_for_region(region, user_id)?;
     store::write_json(&paths::accounts_trash_file_for_region(region), &trash)?;
     Ok(())
 }
 
 /// 清空某区域回收站，返回删除条数（**不可逆**）。
-pub fn clear_trash_for_region(region: TraeRegion) -> usize {
+///
+/// ★ 每条都要像 [`purge_for_region`] 一样**销毁登录态快照**；任一快照删不掉则整批中止、
+/// 台账保持原样（条目还在，用户可重试）—— 只清台账会留下已删账号的登录态。
+pub fn clear_trash_for_region(region: TraeRegion) -> Result<usize, String> {
     let mut cleared = 0usize;
     // 与软删除 / 恢复 / 永久删除共用同一把锁（见 `purge_for_region` 的注释）。
-    let _ = accounts_txn_region(region, || {
-        let before = load_trash_for_region(region).len();
-        if before > 0 {
+    accounts_txn_region(region, || {
+        let trash = load_trash_for_region(region);
+        for entry in &trash {
+            remove_profile_dirs_for_region(region, &resolve_user_id(&entry.account))?;
+        }
+        if !trash.is_empty() {
             store::write_json(
                 &paths::accounts_trash_file_for_region(region),
                 &Vec::<TrashEntry>::new(),
             )?;
         }
-        cleared = before;
+        cleared = trash.len();
         Ok(())
-    });
-    cleared
+    })
+    .map(|()| cleared)
 }
 
 /// 留存清理（单区域）：清过期 + 裁上限。返回清理条数。
@@ -4680,6 +4704,43 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             assert!(
                 !legacy_snap.exists(),
                 "历史池的快照也必须被销毁（issue #28：按区域枚举全部池）"
+            );
+        });
+    }
+
+    /// ★ 清空回收站也必须**逐条销毁快照**（2026-12-06 审查 P1）。
+    ///
+    /// 只清台账会留下已删账号的登录态；与 purge 同一套顺序：先删快照、后落台账。
+    ///
+    /// 可证伪：把 `clear_trash_for_region` 改回「只写空回收站文件」⇒ 两条快照断言红。
+    #[test]
+    fn clear_trash_removes_entries_and_all_program_snapshots() {
+        with_temp_home(|| {
+            let region = TraeRegion::Cn;
+            let mut file = load_accounts_for_region(region);
+            file.accounts.push(raw("u1", "一号"));
+            file.accounts.push(raw("u2", "二号"));
+            save_accounts_for_region(region, &file).expect("造账号");
+            trash_for_region(region, "u1").expect("软删除 u1");
+            trash_for_region(region, "u2").expect("软删除 u2");
+
+            // 一条在合并版池、一条在历史池 —— 两个池都必须被枚举到。
+            let merged_snap = paths::profiles_dir_for_program(region, TraeProgram::Trae).join("u1");
+            let legacy_snap =
+                paths::profiles_dir_for_program(region, TraeProgram::TraeWork).join("u2");
+            std::fs::create_dir_all(&merged_snap).expect("造合并版快照");
+            std::fs::create_dir_all(&legacy_snap).expect("造历史池快照");
+
+            let removed = clear_trash_for_region(region).expect("清空应成功");
+            assert_eq!(removed, 2, "应报告销毁的条数");
+            assert!(
+                load_trash_for_region(region).is_empty(),
+                "回收站条目必须被销毁"
+            );
+            assert!(!merged_snap.exists(), "合并版池的快照必须被销毁");
+            assert!(
+                !legacy_snap.exists(),
+                "历史池的快照也必须被销毁（按区域枚举全部池）"
             );
         });
     }

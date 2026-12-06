@@ -2040,11 +2040,31 @@ where
             ),
         ),
         Err(error) => {
+            // ★ 中途失败**必须回滚**：`restore_from_slot_in_dir` 先清「清单外的凭据来源」、
+            //   再逐项覆盖，失败时客户端可能已被清掉一半或写入了一部分 —— 直接返回会把
+            //   用户留在一个「部分覆盖」的登录态里（正是 Ok(0) 分支回滚要避免的形态）。
             emit(
                 &mut outcome,
-                SwitchStep::new("fatal", "fail", format!("恢复失败: {error}")),
+                SwitchStep::new("restore", "fail", format!("恢复失败: {error}")),
             );
-            outcome.error = Some(error);
+            let (steps, rollback_error) = rollback_after_failed_switch(&restore_dir, variant, true);
+            for step in steps {
+                emit(&mut outcome, step);
+            }
+            let message = match rollback_error {
+                None => format!(
+                    "恢复 {target} 的登录态失败: {error}，已回滚到切换前状态。\
+                     请在 Trae 客户端里确认当前登录状态后再试。"
+                ),
+                Some(reason) => format!(
+                    "恢复 {target} 的登录态失败: {error}，且{reason}。请在客户端里确认当前登录状态。"
+                ),
+            };
+            emit(
+                &mut outcome,
+                SwitchStep::new("fatal", "fail", message.clone()),
+            );
+            outcome.error = Some(message);
             return outcome;
         }
     }
