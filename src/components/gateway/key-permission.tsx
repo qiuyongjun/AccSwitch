@@ -445,7 +445,13 @@ export function KeyPermissionDrawer({
                   <Button variant="outline" size="xs" onClick={() => patch({ scopeAccounts: accounts.map((a) => a.id) })}>
                     {t("wbStats.keyPerm.selectAll")}
                   </Button>
-                  <Button variant="outline" size="xs" onClick={() => patch({ scopeAccounts: [] })}>
+                  {/* ★ 2026-12-06 审查：「清空」必须**同时清分组授权** ——
+                      只清白名单时 `scopeGroups` 仍然生效，用户会看到「清空了却还能用」。 */}
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => patch({ scopeAccounts: [], scopeGroups: [] })}
+                  >
                     {t("wbStats.keyPerm.clear")}
                   </Button>
                 </div>

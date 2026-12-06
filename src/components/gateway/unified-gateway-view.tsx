@@ -220,19 +220,45 @@ export function UnifiedGatewayView({
     [],
   );
 
-  /* ★ 统一网关是**跨作用域**的：账号 uid 空间按**目标产品线**解读，
-     而这里只能给出「当前作用域」的账号库 —— 抽屉文案里如实说明这一点
-     （给一个空列表更糟：用户会以为「没有账号可选」）。 */
+  /* ★ 统一网关是**跨作用域 / 跨区域**的：白名单 uid 按**目标产品线**展开，
+     这里给出当前能看到的账号（WB 的 CN + Global 两个切片）。
+     ★ 2026-12-06 审查修正：
+       - 只读 `accounts`（CN）会让国际账号永远选不到 ⇒ 两个切片合并、按 uid 去重；
+       - 网关按 **uid** 匹配（本地 `id` 是导入时生成的 UUID，匹配不上）；
+       - 冷启动时 store 可能为空 ⇒ 打开抽屉时补拉两个区域。 */
+  const wbAccountsCn = useAccountsStore((s) => s.accounts);
+  const wbAccountsGlobal = useAccountsStore((s) => s.global.accounts);
+  useEffect(() => {
+    if (!permTarget) return;
+    const store = useAccountsStore.getState();
+    void Promise.allSettled([
+      store.reconcileAccounts("cn"),
+      store.reconcileAccounts("global"),
+    ]);
+  }, [permTarget]);
   const unifiedAccounts: KeyPermissionAccount[] = useMemo(() => {
-    const rows = useAccountsStore.getState().accounts;
-    return rows
-      .map((account) => ({
-        id: account.id ?? account.uid ?? "",
+    const byUid = new Map<string, KeyPermissionAccount>();
+    for (const account of [...wbAccountsCn, ...wbAccountsGlobal]) {
+      const uid = account.uid;
+      if (!uid || byUid.has(uid)) continue;
+      byUid.set(uid, {
+        id: uid,
         name: accountDisplayName(account),
         group: typeof account.groupName === "string" ? account.groupName : undefined,
-      }))
-      .filter((account) => account.id);
-  }, [permTarget]);
+      });
+    }
+    return [...byUid.values()];
+  }, [wbAccountsCn, wbAccountsGlobal]);
+  /** 老策略可能存的是本地 `id`：展示名解析两套键都认，避免显示裸 UUID。 */
+  const unifiedNameOf = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const account of [...wbAccountsCn, ...wbAccountsGlobal]) {
+      const name = accountDisplayName(account);
+      if (account.uid) map.set(account.uid, name);
+      if (account.id) map.set(account.id, name);
+    }
+    return map;
+  }, [wbAccountsCn, wbAccountsGlobal]);
 
   /* 用量：**批量拉全部**（含不限额的 Key —— 分给同事的 key 即使不限额，
      你也想知道它被用了多少次）。一次请求而非 N 次往返。 */
@@ -999,7 +1025,7 @@ export function UnifiedGatewayView({
                     const policy = policyOf(key);
                     const expanded = expandedKeyId === key.id;
                     const scopeNames = policy.scopeAccounts.map(
-                      (id) => unifiedAccounts.find((a) => a.id === id)?.name ?? id,
+                      (id) => unifiedNameOf.get(id) ?? id,
                     );
                     return (
                     <>

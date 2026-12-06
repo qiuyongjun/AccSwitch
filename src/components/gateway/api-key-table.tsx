@@ -159,20 +159,41 @@ export function ApiKeyTable({ className }: { className?: string }) {
     [],
   );
 
-  /* 账号选择器的数据源：本作用域账号库（`id` 优先、`uid` 兜底 —— 与账号页同口径）。
-     分组（`groupName`）用于「按分组整组选取」。 */
+  /* 账号选择器的数据源：**该 Key 归属区域**的账号库。
+     ★ 2026-12-06 审查修正：
+       1. 白名单必须存 **uid** —— 网关按 uid 匹配账号（`scope_allows`），而 `id` 是导入时
+          生成的本地 UUID；存 id 等于指定了谁都匹配不上，指定账号后网关会「无号可用」；
+       2. 必须按 `permTarget.region` 选切片（国际版在 `global`，不在 `accounts`）；
+       3. 冷启动时 store 可能还没拉过账号（网关页不经过账号页）⇒ 打开抽屉时补一次。 */
+  const permRegion: Region = permTarget?.region ?? "cn";
+  const permSource = useAccountsStore((s) =>
+    permRegion === "global" ? s.global.accounts : s.accounts,
+  );
+  useEffect(() => {
+    if (!permTarget) return;
+    void useAccountsStore.getState().reconcileAccounts(permTarget.region).catch(() => {});
+  }, [permTarget]);
+  /* 老策略可能存的是本地 `id`（修复前保存的）：展示名解析两套键都认，避免显示裸 UUID。 */
+  const permNameOf = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const account of permSource) {
+      const name = accountDisplayName(account);
+      if (account.uid) map.set(account.uid, name);
+      if (account.id) map.set(account.id, name);
+    }
+    return map;
+  }, [permSource]);
   const permAccounts = useMemo<KeyPermissionAccount[]>(() => {
-    const accounts = useAccountsStore.getState().accounts;
-    return accounts
+    return permSource
       .map((account) => ({
-        id: account.id ?? account.uid ?? "",
+        id: account.uid ?? "",
         // ★ B2：展示名**必须走 `accountDisplayName`**（昵称 → 脱敏邮箱 → UID ·x）。
         //   裸回落 `nickname || email` 会在昵称为空时泄露完整邮箱 —— 门禁当场抓过。
         name: accountDisplayName(account),
         group: typeof account.groupName === "string" ? account.groupName : undefined,
       }))
       .filter((account) => account.id);
-  }, [permTarget]);
+  }, [permSource]);
 
   async function onSavePolicy(next: KeyPolicy) {
     if (!permTarget) return;
@@ -317,8 +338,9 @@ export function ApiKeyTable({ className }: { className?: string }) {
                 const revoked = key.revoked;
                 const policy = policyOf(key);
                 const expanded = expandedId === key.id;
-                const scopeNames = policy.scopeAccounts
-                  .map((id) => permAccounts.find((a) => a.id === id)?.name ?? id);
+                const scopeNames = policy.scopeAccounts.map(
+                  (id) => permNameOf.get(id) ?? id,
+                );
                 return (
                   <>
                   <tr
