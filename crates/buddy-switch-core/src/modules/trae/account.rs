@@ -541,7 +541,7 @@ pub fn list_account_views_for(variant: TraeVariant) -> Vec<Value> {
                 checked_user_ids.contains(&uid),
                 latest_credits,
             );
-            /* 快照与账号库的代次关系：前端据此显示「快照过期」，
+            /* 快照与账号库的代次关系：前端据此显示「快照较旧」，
             切换前另有一次权威预检（`credential_sync`）。 */
             let snapshot = crate::modules::trae::credential_sync::inspect_with_account(
                 variant,
@@ -965,7 +965,7 @@ pub fn purge_for_region(region: TraeRegion, user_id: &str) -> Result<(), String>
     accounts_txn_region(region, || purge_inner_for_region(region, user_id))
 }
 
-/// 删除该账号在各历史快照池里的登录态目录。
+/// 删除该账号在各历史快照池里的登录态目录 + **工作副本**（`.prev` / 残留暂存）。
 ///
 /// - 目录**不存在**视为已满足（`remove_dir_all` 的 `NotFound` 是幂等重试的正常形态）；
 /// - 其余失败必须上报：静默吞掉会留下「台账已删、登录态还在磁盘上」的安全缺口，
@@ -980,7 +980,10 @@ fn remove_profile_dirs_for_region(region: TraeRegion, user_id: &str) -> Result<(
             }
         }
     }
-    Ok(())
+    // `.snapshot-work-<region>/<uid>.prev` 是保存两次后留下的完整旧登录态副本
+    // （令牌 / 设备私钥 / Cookie），不属于任何快照池 —— 不显式清理会随账号删除残留
+    //（2026-12-07 评审 P2）。
+    crate::modules::trae::profile::remove_snapshot_work_copies_for_region(region, user_id)
 }
 
 fn purge_inner_for_region(region: TraeRegion, user_id: &str) -> Result<(), String> {
@@ -1092,6 +1095,11 @@ pub fn delete_for(variant: TraeVariant, user_id: &str, delete_profile: bool) -> 
         for dir in paths::profile_dirs_for_region(variant.region(), user_id) {
             let _ = std::fs::remove_dir_all(dir);
         }
+        // 工作副本（`.prev` / 残留暂存）同样是登录态材料；软删带删快照时一并尽力清理。
+        let _ = crate::modules::trae::profile::remove_snapshot_work_copies_for_region(
+            variant.region(),
+            user_id,
+        );
     }
     Ok(())
 }
@@ -1393,6 +1401,12 @@ pub(crate) struct ExchangedToken {
     pub(crate) jwt: String,
     /// 上游若轮换了 refresh_token 则带上；否则 `None`（沿用旧的）。
     pub(crate) refresh_token: Option<String>,
+    /// 本次 exchange **实际使用**的设备身份（`None` = 没有可用的 `icube-dc` 凭证）。
+    ///
+    /// 设备身份与 refresh token 是**一套**：新 refresh token 只能用签发它的那台设备
+    /// 的私钥续期。调用方写回令牌时必须把它一并写回账号绑定，否则下一次续期会拿
+    /// 旧设备签名，被上游判 `20403/20405`。
+    pub(crate) device_id: Option<String>,
 }
 
 /// refresh 交换的失败详情。
@@ -1417,6 +1431,11 @@ pub(crate) struct RefreshExchangeError {
     pub(crate) server_rejected: bool,
     /// 是否属于「上游判定请求参数无效」（协议/形状问题，不是凭据问题）。
     pub(crate) invalid_param: bool,
+    /// 是否属于「设备身份不匹配」（`20403` / `20405`）。
+    ///
+    /// 这类失败**只说明这份材料配错了设备**，不代表 RT 失效：穷尽恢复应换下一个
+    /// 带正确设备的候选，而不是当成暂时失败整轮放弃（评审 P2，2026-12-07）。
+    pub(crate) device_mismatch: bool,
 }
 
 impl RefreshExchangeError {
@@ -1425,6 +1444,7 @@ impl RefreshExchangeError {
             message: message.into(),
             server_rejected: false,
             invalid_param: false,
+            device_mismatch: false,
         }
     }
 
@@ -1446,6 +1466,11 @@ impl RefreshExchangeError {
         code == "20101" || standard == "040012"
     }
 
+    /// 设备身份不匹配的两种码（`20403` Device not match / `20405` Device proof required）。
+    fn device_identity_error(code: &str, standard: &str) -> bool {
+        code == "20403" || code == "20405" || standard == "040005"
+    }
+
     /// 火山信封错误 → 三态分类（纯函数，便于单测）。
     ///
     /// 此前这里把 `20101/040012`（refresh token 失效）也归成「短暂失败」，
@@ -1455,6 +1480,7 @@ impl RefreshExchangeError {
             message: format!("code={code}/{standard}: {message}"),
             server_rejected: Self::refresh_token_invalid(code, standard),
             invalid_param: Self::params_invalid(code, standard),
+            device_mismatch: Self::device_identity_error(code, standard),
         }
     }
 }
@@ -1744,8 +1770,52 @@ pub(crate) async fn exchange_token_for(
         .as_ref()
         .err()
         .map(|error| format!("{}（kind={}）", error.user_message(variant), error.kind()));
-    let secret = secret.ok();
+    exchange_token_with_secret(variant, refresh_token, secret.ok(), secret_note).await
+}
 
+/// 与 [`exchange_token_for`] 相同，但**优先从候选来源目录**取设备私钥。
+///
+/// 快照里保存的设备凭证可能已不在客户端实时目录（客户端换过设备身份）：
+/// 此时只有来源目录能解出正确的那把私钥（评审 P2，2026-12-07）。来源目录取不到
+/// 时回落全局查找，并留痕说明这次是回落的。
+pub(crate) async fn exchange_token_from_dir(
+    variant: TraeVariant,
+    refresh_token: &str,
+    device_id: Option<&str>,
+    source_dir: &std::path::Path,
+) -> Result<ExchangedToken, RefreshExchangeError> {
+    let mut secret = icube::device_secret_in_dir(source_dir, variant, device_id);
+    if let Err(source_error) = &secret {
+        let fallback = resolve_refresh_secret(variant, device_id);
+        store::append_log(
+            &paths::checkin_log_file_for(variant),
+            &format!(
+                "设备凭证未从候选来源目录取得{}: dir={} 原因={}",
+                if fallback.is_ok() {
+                    "，已回落实时目录"
+                } else {
+                    "，实时目录也不可用"
+                },
+                source_dir.display(),
+                source_error.user_message(variant)
+            ),
+        );
+        secret = fallback;
+    }
+    let secret_note = secret
+        .as_ref()
+        .err()
+        .map(|error| format!("{}（kind={}）", error.user_message(variant), error.kind()));
+    exchange_token_with_secret(variant, refresh_token, secret.ok(), secret_note).await
+}
+
+/// ExchangeToken 的公共实现：设备身份/私钥由调用方先解析好。
+async fn exchange_token_with_secret(
+    variant: TraeVariant,
+    refresh_token: &str,
+    secret: Option<icube::DeviceSecret>,
+    secret_note: Option<String>,
+) -> Result<ExchangedToken, RefreshExchangeError> {
     // `x-device-id`：有设备凭证时与 DeviceProof 的 DeviceID 同源（参考
     // `load_or_create_oauth_device` 正是把 oauth 设备 id 覆盖成 icube 的 deviceId）。
     //
@@ -1774,6 +1844,9 @@ pub(crate) async fn exchange_token_for(
                 return Ok(ExchangedToken {
                     jwt: jwt::authorization_header(&access_token),
                     refresh_token,
+                    device_id: secret
+                        .as_ref()
+                        .map(|secret| secret.credential.device_id.clone()),
                 });
             }
             Err(error) => {
@@ -1807,7 +1880,13 @@ pub(crate) async fn exchange_token_for(
             .as_ref()
             .map(|error| error.server_rejected)
             .unwrap_or(false),
-        invalid_param: last_error.map(|error| error.invalid_param).unwrap_or(false),
+        invalid_param: last_error
+            .as_ref()
+            .map(|error| error.invalid_param)
+            .unwrap_or(false),
+        device_mismatch: last_error
+            .map(|error| error.device_mismatch)
+            .unwrap_or(false),
     })
 }
 
@@ -1899,6 +1978,7 @@ async fn try_refresh_variant(
                 message: format!("code={code}: {message}"),
                 server_rejected: true,
                 invalid_param: false,
+                device_mismatch: false,
             });
         }
     }
@@ -2199,12 +2279,79 @@ impl EnsureJwtError {
     }
 }
 
+/// 一次成功续期的来源（排程日志据此区分「真换新」与「采纳 / 客户端持有」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JwtRefreshSource {
+    /// 真的向上游 exchange 换了一代。
+    Exchanged,
+    /// 采纳了客户端 / 快照里更新的一代，没有联网轮换。
+    Adopted,
+    /// 客户端此刻登录着该账号：续期权归客户端，本工具只读不写。
+    ClientOwned,
+}
+
+/// 一次成功续期的结果。
+#[derive(Debug, Clone)]
+pub struct RefreshedJwt {
+    pub jwt: String,
+    pub source: JwtRefreshSource,
+}
+
+/// 续期失败的分类（调用方据此决定要不要落永久 `SessionDead`）。
+///
+/// 与 [`EnsureJwtError`] 的分工：那个服务「请求前要不要续期」，
+/// 本类型服务「续期失败后该不该判死」——两者语义不同，不得混用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JwtRefreshFailure {
+    /// 没有续期材料 / 上游明确拒绝 refresh token / 刷新后账号不符：确实需要重新登录。
+    Unrecoverable(String),
+    /// 网络、协议或落盘等暂时性问题：**不得**据此判死。
+    Transient(String),
+}
+
+impl JwtRefreshFailure {
+    /// 面向用户的文案（与改造前的 `refresh_jwt_for` 错误串逐字一致）。
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Unrecoverable(message) | Self::Transient(message) => message,
+        }
+    }
+
+    pub fn is_unrecoverable(&self) -> bool {
+        matches!(self, Self::Unrecoverable(_))
+    }
+}
+
+impl std::fmt::Display for JwtRefreshFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unrecoverable(message) | Self::Transient(message) => f.write_str(message),
+        }
+    }
+}
+
 /// 取一份**当前可用**的 Trae JWT；接近到期且可续期时自动换新。
 ///
 /// 与后台 `run_jwt_refresh_cycle` 的分工：那个按排程批量续期，本函数服务
 /// **真实请求前的兜底** —— 用户点一次看积分 / 签到，不应该因为「后台还没跑到」
 /// 就拿到 401。
+///
+/// ★ 请求前先做一次**本地同步**：客户端自己刷新过令牌时，实时目录里的一代比
+/// 账号库新；不先采纳就会拿旧令牌打上游（401 → 误判「需重新登录」）。
 pub async fn ensure_jwt_for(variant: TraeVariant, user_id: &str) -> Result<String, EnsureJwtError> {
+    match crate::modules::trae::credential_sync::adopt_newest_available_for(variant, user_id) {
+        Ok(Some(source)) => store::append_log(
+            &paths::checkin_log_file_for(variant),
+            &format!(
+                "已同步较新登录凭据到账号库: user={user_id} source={}",
+                source.as_str()
+            ),
+        ),
+        Ok(None) => {}
+        Err(error) => {
+            crate::modules::trae::credential_sync::log_adoption_error(variant, user_id, &error)
+        }
+    }
     let account = find_for(variant, user_id)
         .ok_or_else(|| EnsureJwtError::NoRefreshToken("账号不存在".to_string()))?;
     // 还没进续期窗口 ⇒ 直接用它，不做无谓的 exchange。
@@ -2217,9 +2364,14 @@ pub async fn ensure_jwt_for(variant: TraeVariant, user_id: &str) -> Result<Strin
             "该账号没有 refresh_token，无法自动续期；请重新登录或重新获取 JWT".to_string(),
         ));
     }
-    refresh_jwt_for(variant, user_id)
-        .await
-        .map_err(EnsureJwtError::RefreshFailed)
+    match refresh_jwt_typed_for(variant, user_id).await {
+        Ok(outcome) => Ok(outcome.jwt),
+        // 类型化失败按「确定无法续期 / 暂时失败」分流，调用方据此决定是否判死。
+        Err(JwtRefreshFailure::Unrecoverable(message)) => {
+            Err(EnsureJwtError::NoRefreshToken(message))
+        }
+        Err(JwtRefreshFailure::Transient(message)) => Err(EnsureJwtError::RefreshFailed(message)),
+    }
 }
 
 /// 用 `refresh_token` 换新 JWT（ExchangeToken）；默认变体，兼容壳。
@@ -2238,7 +2390,45 @@ pub async fn refresh_jwt(user_id: &str) -> Result<String, String> {
 /// **设备身份取自账号绑定**（[`AccountsFile::device_bindings`]，G-b）：
 /// 续期必须用「这个账号当初登录 / 导入时那台设备」的私钥签名。旧账号没有绑定 ⇒
 /// 透传 `None`，由 [`exchange_token_for`] 回落当前目录并**留痕**。
+///
+/// **强制模式**：调用方（手动刷新 / 401 恢复）要求真的换一代时，即使采纳到的
+/// JWT 尚未临期也继续 exchange —— 见 [`refresh_jwt_forced_for`]。
 pub async fn refresh_jwt_for(variant: TraeVariant, user_id: &str) -> Result<String, String> {
+    refresh_jwt_forced_for(variant, user_id)
+        .await
+        .map(|outcome| outcome.jwt)
+        .map_err(JwtRefreshFailure::into_message)
+}
+
+/// 与 [`refresh_jwt_for`] 同一条链路，但失败**分类型**返回：
+/// 调用方（积分 / 签到）需要据此区分「确定要重新登录」与「暂时失败不得判死」。
+///
+/// 非强制模式：采纳到更新一代且它已不在续期窗口时直接采用，不再联网轮换
+/// （避免无谓轮换把客户端副本弄失效）。
+pub async fn refresh_jwt_typed_for(
+    variant: TraeVariant,
+    user_id: &str,
+) -> Result<RefreshedJwt, JwtRefreshFailure> {
+    refresh_jwt_typed_with(variant, user_id, false).await
+}
+
+/// **强制续期**：收到 401 后的恢复路径。即使新采纳的 JWT 尚未临期，也继续用
+/// refresh_token 换一代 —— 上游拒绝一份「看起来没过期」的令牌时，只有真 exchange
+/// 才能证明 refresh 材料是否还能救回这个账号（评审 P2，2026-12-07）。
+///
+/// 客户端持有登录态时仍然只采纳不轮换（单方续期纪律优先）。
+pub async fn refresh_jwt_forced_for(
+    variant: TraeVariant,
+    user_id: &str,
+) -> Result<RefreshedJwt, JwtRefreshFailure> {
+    refresh_jwt_typed_with(variant, user_id, true).await
+}
+
+async fn refresh_jwt_typed_with(
+    variant: TraeVariant,
+    user_id: &str,
+    force: bool,
+) -> Result<RefreshedJwt, JwtRefreshFailure> {
     // ★ 同一条账号的续期必须串行。
     //
     // 为什么不能只靠「写事务」：续期的危险动作在**网络那一段**——两个并发调用会拿
@@ -2250,39 +2440,730 @@ pub async fn refresh_jwt_for(variant: TraeVariant, user_id: &str) -> Result<Stri
     let gate = refresh_gate_for(variant, user_id);
     let outcome = {
         let _permit = gate.lock().await;
-        refresh_jwt_inner(variant, user_id).await
+        refresh_jwt_inner(variant, user_id, force).await
     };
     release_refresh_gate(variant, user_id, &gate);
     outcome
 }
 
-async fn refresh_jwt_inner(variant: TraeVariant, user_id: &str) -> Result<String, String> {
-    /* 刷新前先采纳快照里更新的一代：客户端可能自己刷新并轮换了 refresh token，
-    拿账号库里的旧 token 去换会被上游判「轮换重用」并直接失败（2026-12-05 事故）。
-    采纳只写账号库、不碰客户端；失败不影响本次刷新（继续用现有令牌）。 */
-    if let Err(error) =
-        crate::modules::trae::credential_sync::adopt_newer_tokens_for(variant, user_id)
-    {
-        crate::modules::trae::credential_sync::log_adoption_error(variant, user_id, &error);
+/// 同机可用的一份登录材料（账号库 / 快照 / 客户端实时目录）。
+#[derive(Debug, Clone)]
+pub(crate) struct CredentialCandidate {
+    pub jwt: String,
+    pub refresh_token: Option<String>,
+    /// 与 `refresh_token` **成套**的来源设备身份（`None` = 该来源没有可读的设备凭证）。
+    ///
+    /// 绝不能拿账号库的旧绑定去配别的来源的 refresh token：新 refresh token 只认
+    /// 签发它的那台设备，配错签到时会拿到 `20403/20405`。
+    pub device_id: Option<String>,
+    /// 续期材料所在目录（快照 / 实时目录；账号库来源为 `None`）。
+    ///
+    /// 快照里的设备私钥可能已不在客户端实时目录 —— 续期必须能从**这个目录**
+    /// 取钥，否则只有完整材料却签不出 DeviceProof（评审 P2，2026-12-07）。
+    pub source_dir: Option<std::path::PathBuf>,
+    /// 日志用来源标签：`account` / `snapshot` / `live`。
+    pub source: &'static str,
+    /// 是否允许用它的 refresh token 主动 exchange（客户端持有登录态时为 false）。
+    pub allow_exchange: bool,
+}
+
+/// 枚举该账号在本机的**全部**登录材料（账号库 → 快照 → 客户端实时目录）。
+///
+/// 去重按「JWT + 续期材料组」：
+/// - 同一 JWT 且**没有** RT 的候选，会被后续同 JWT 的完整组**原位补齐**；
+/// - 同一 JWT + 同一份 RT + 同一设备身份 ⇒ 同一组（只补来源目录）；
+/// - 同一 JWT 下 RT 或设备身份不同 ⇒ 保留为**独立候选** —— 它们是不同的可续期
+///   组合，不能因为 JWT 相同就丢掉唯一能救回账号的那组材料（评审 P2，2026-12-07）。
+///
+/// 客户端持有登录态时所有候选都**禁止 exchange**（单方续期纪律）。
+pub(crate) fn credential_candidates_for(
+    variant: TraeVariant,
+    user_id: &str,
+) -> Vec<CredentialCandidate> {
+    fn key(raw: &str) -> String {
+        raw.trim()
+            .trim_start_matches("Cloud-IDE-JWT ")
+            .trim()
+            .to_string()
     }
-    let account = find_for(variant, user_id).ok_or("账号不存在")?;
+    /// `(JWT, refresh token, 设备身份)`；空串代表「该项缺失」。
+    type GroupKey = (String, String, String);
+    let mut groups: std::collections::HashMap<GroupKey, usize> = std::collections::HashMap::new();
+    let mut bare: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out: Vec<CredentialCandidate> = Vec::new();
+    let mut push = |jwt: String,
+                    refresh_token: Option<String>,
+                    device_id: Option<String>,
+                    source_dir: Option<std::path::PathBuf>,
+                    source: &'static str| {
+        let normalized = key(&jwt);
+        if normalized.is_empty() {
+            return;
+        }
+        let refresh_token = refresh_token.filter(|token| !token.trim().is_empty());
+        let Some(refresh_token) = refresh_token else {
+            // 裸 JWT：同一 JWT 已有带 RT 的候选时，再探一次没有新能力。
+            if groups.keys().any(|(jwt_key, _, _)| jwt_key == &normalized)
+                || bare.contains_key(&normalized)
+            {
+                return;
+            }
+            bare.insert(normalized.clone(), out.len());
+            groups.insert((normalized, String::new(), String::new()), out.len());
+            out.push(CredentialCandidate {
+                jwt,
+                refresh_token: None,
+                device_id,
+                source_dir,
+                source,
+                allow_exchange: true,
+            });
+            return;
+        };
+        let group = (
+            normalized.clone(),
+            refresh_token.clone(),
+            device_id.clone().unwrap_or_default(),
+        );
+        if let Some(&index) = groups.get(&group) {
+            // 完全相同的一组材料：只补齐缺失的取钥目录（私钥可能只在快照里）。
+            let existing = &mut out[index];
+            if existing.source_dir.is_none() && source_dir.is_some() {
+                existing.source_dir = source_dir;
+            }
+            return;
+        }
+        if let Some(index) = bare.remove(&normalized) {
+            // 原先是裸令牌：**原位升级**为这套完整材料，避免丢掉可续期来源。
+            groups.remove(&(normalized.clone(), String::new(), String::new()));
+            let existing = &mut out[index];
+            existing.refresh_token = Some(refresh_token.clone());
+            existing.device_id = device_id;
+            existing.source_dir = source_dir;
+            groups.insert(group, index);
+            return;
+        }
+        groups.insert(group, out.len());
+        out.push(CredentialCandidate {
+            jwt,
+            refresh_token: Some(refresh_token),
+            device_id,
+            source_dir,
+            source,
+            allow_exchange: true,
+        });
+    };
+    if let Some(account) = find_for(variant, user_id) {
+        push(
+            account.jwt,
+            account.refresh_token,
+            bound_device_id(variant, user_id),
+            None,
+            "account",
+        );
+    }
+    for (source, dir) in [
+        (
+            "snapshot",
+            crate::modules::trae::paths::profile_dir_for(variant, user_id),
+        ),
+        (
+            "live",
+            crate::modules::trae::icube::login_state_dir_for(variant),
+        ),
+    ] {
+        let Some(dir) = dir else { continue };
+        let Ok(info) = crate::modules::trae::icube::cloudide_auth_info_from_dir(&dir, variant)
+        else {
+            continue;
+        };
+        let uid = info
+            .user_id
+            .clone()
+            .filter(|uid| !uid.is_empty())
+            .or_else(|| jwt::parse(&info.token).user_id);
+        if uid.as_deref() != Some(user_id) {
+            continue;
+        }
+        // 设备身份取自**该来源目录**，与它的 refresh token 成套。
+        let device_id = crate::modules::trae::icube::device_identity_from_dir(&dir, variant)
+            .ok()
+            .map(|identity| identity.device_id)
+            .filter(|device_id| !device_id.is_empty());
+        push(
+            info.token,
+            Some(info.refresh_token),
+            device_id,
+            Some(dir),
+            source,
+        );
+    }
+    if crate::modules::trae::credential_sync::live_credential_for(variant)
+        .map(|live| live.user_id == user_id)
+        .unwrap_or(false)
+    {
+        for candidate in &mut out {
+            candidate.allow_exchange = false;
+        }
+    }
+    out
+}
+
+/// 把一份**已被探针证明可用**的令牌写回账号库（强制，不再比较代次）。
+///
+/// 设备绑定只在「refresh token 与设备身份成套给出」时更新：裸 JWT 不携带设备
+/// 归属，改了绑定反而会让既有的正确配对失效。
+///
+/// `expected_store` 是**读取候选时**账号库的凭据指纹（`(jwt, refresh_token)`）。
+/// 探针等待期间，闸门外的 `ensure_jwt_for` 仍可能采纳客户端更新的凭据；写事务内
+/// 指纹不一致时放弃覆盖并返回 `Ok(false)`，避免把旧候选重新写回已经轮换失效的
+/// 材料（评审 P2，2026-12-07）。
+fn force_adopt_credentials_for(
+    variant: TraeVariant,
+    user_id: &str,
+    jwt_value: &str,
+    refresh_token: Option<&str>,
+    device_id: Option<&str>,
+    expected_store: Option<&(String, Option<String>)>,
+) -> Result<bool, String> {
+    accounts_txn(variant, || {
+        let mut accounts = load_accounts_checked_for(variant)?;
+        let refresh_token = refresh_token.filter(|token| !token.trim().is_empty());
+        {
+            let target = accounts
+                .accounts
+                .iter_mut()
+                .find(|account| resolve_user_id(account) == user_id)
+                .ok_or("账号不存在")?;
+            if let Some((expected_jwt, expected_refresh)) = expected_store {
+                if &target.jwt != expected_jwt || &target.refresh_token != expected_refresh {
+                    return Ok(false);
+                }
+            }
+            target.jwt = jwt_value.to_string();
+            if let Some(refresh_token) = refresh_token {
+                target.refresh_token = Some(refresh_token.to_string());
+            }
+            target.updated_at = Some(store::now_iso());
+        }
+        if let (Some(_), Some(device_id)) = (
+            refresh_token,
+            device_id
+                .map(str::trim)
+                .filter(|device_id| !device_id.is_empty()),
+        ) {
+            accounts
+                .device_bindings
+                .insert(user_id.to_string(), device_id.to_string());
+        }
+        save_accounts_for(variant, &accounts)?;
+        Ok(true)
+    })
+}
+
+/// 候选 exchange 失败的分流：决定「换下一个候选」还是「整轮暂时失败」。
+enum CandidateExchangeFailure {
+    /// 这份材料的 RT 被上游明确拒绝 / 换出来的账号不符：换下一个候选。
+    Rejected(String),
+    /// 设备身份与材料不匹配（20403/20405）：换下一个带正确设备的候选。
+    DeviceMismatch(String),
+    /// 网络 / 参数协议 / 落盘等暂时问题：整轮按暂时失败返回（不判死）。
+    Transient(String),
+}
+
+/// 续期写回要用哪一份 refresh token。
+///
+/// 上游允许「只发新 access token、不轮换 refresh token」；此时**不能**沿用账号库
+/// 里的旧值 —— 恢复链路正是因为旧值被拒绝才走到这里，旧值配新 JWT 会让恢复后的
+/// 凭据配对失效。上游未返回新 RT 时回落到**本次成功使用的候选** RT
+/// （评审 P2，2026-12-07）。
+fn refresh_token_for_write(exchanged: Option<String>, candidate: Option<&str>) -> Option<String> {
+    exchanged.or_else(|| candidate.map(str::to_string))
+}
+
+/// 用**候选来源自己的** refresh token + 设备私钥换一代（纯网络 + 失败分流）。
+///
+/// 设备私钥优先从候选的 `source_dir` 取（快照里的私钥可能已不在客户端实时目录），
+/// 失败按「能否换下一个候选」分流：RT 被拒 / 设备不匹配继续尝试下一组材料，
+/// 只有网络等暂时失败才终止整轮。写回见 [`commit_candidate_exchange`]。
+async fn exchange_candidate_network(
+    variant: TraeVariant,
+    candidate: &CredentialCandidate,
+) -> Result<ExchangedToken, CandidateExchangeFailure> {
+    let Some(refresh_token) = candidate.refresh_token.as_deref() else {
+        return Err(CandidateExchangeFailure::Rejected(
+            "候选没有可用的 refresh token".into(),
+        ));
+    };
+    let exchanged = match candidate.source_dir.as_deref() {
+        // 快照 / 实时目录来源：从**该目录**取与材料配套的设备私钥。
+        Some(source_dir) => {
+            exchange_token_from_dir(
+                variant,
+                refresh_token,
+                candidate.device_id.as_deref(),
+                source_dir,
+            )
+            .await
+        }
+        None => exchange_token_for(variant, refresh_token, candidate.device_id.as_deref()).await,
+    };
+    match exchanged {
+        Ok(exchanged) => Ok(exchanged),
+        Err(error) if error.server_rejected => Err(CandidateExchangeFailure::Rejected(
+            refresh_error_message(&error),
+        )),
+        Err(error) if error.device_mismatch => Err(CandidateExchangeFailure::DeviceMismatch(
+            format!("设备身份不匹配: {}", error.message),
+        )),
+        Err(error) => Err(CandidateExchangeFailure::Transient(
+            classify_refresh_exchange_failure(&error).into_message(),
+        )),
+    }
+}
+
+/// 一次候选续期完成后的结果：新 JWT + **写回后**的账号库一代。
+///
+/// `store` 是后续候选的校验基准：本轮自己的写入必须先推进基准，否则下一个候选
+/// 会被误判成「并发冲突」、新令牌被丢弃（评审 P1，2026-12-07）。
+struct ExchangedCandidate {
+    jwt: String,
+    store: (String, Option<String>),
+}
+
+/// 把候选的续期结果校验并写回账号库。
+///
+/// `expected_store` 与 [`force_adopt_credentials_for`] 同义：等待期间账号库若被
+/// 并发采纳推进（客户端同步 / OAuth 重登），写回被拒时**放弃旧响应并重读**当前
+/// 一代（评审 P1，2026-12-07）。
+fn commit_candidate_exchange(
+    variant: TraeVariant,
+    user_id: &str,
+    candidate: &CredentialCandidate,
+    exchanged: ExchangedToken,
+    expected_store: Option<&(String, Option<String>)>,
+) -> Result<ExchangedCandidate, CandidateExchangeFailure> {
+    let info = jwt::parse(&exchanged.jwt);
+    if ensure_refreshed_uid_matches(user_id, info.user_id.as_deref()).is_err() {
+        return Err(CandidateExchangeFailure::Rejected(
+            "续期后的账号与目标不一致".into(),
+        ));
+    }
+    let refresh_to_write =
+        refresh_token_for_write(exchanged.refresh_token, candidate.refresh_token.as_deref());
+    let wrote = apply_refreshed_tokens_for(
+        variant,
+        user_id,
+        &exchanged.jwt,
+        refresh_to_write.clone(),
+        exchanged.device_id.as_deref(),
+        expected_store,
+    )
+    .map_err(CandidateExchangeFailure::Transient)?;
+    if !wrote {
+        /* 等待期间账号库被并发采纳推进：旧响应作废，以库里**当前一代**为准交给
+        调用方复核；同时把它作为后续候选的校验基准。 */
+        let latest = find_for(variant, user_id).ok_or_else(|| {
+            CandidateExchangeFailure::Transient(
+                "账号库在续期期间被其他来源推进，已放弃旧响应".into(),
+            )
+        })?;
+        store::append_log(
+            &paths::checkin_log_file_for(variant),
+            &format!(
+                "续期写回放弃（账号库已被并发推进）: user={user_id} source={}",
+                candidate.source
+            ),
+        );
+        return Ok(ExchangedCandidate {
+            store: (latest.jwt.clone(), latest.refresh_token),
+            jwt: latest.jwt,
+        });
+    }
+    // 未轮换 RT 时账号库保留旧值 —— 基准里的 RT 必须跟着写回后的真实值走。
+    let store_refresh =
+        refresh_to_write.or_else(|| expected_store.and_then(|(_, refresh)| refresh.clone()));
+    Ok(ExchangedCandidate {
+        store: (exchanged.jwt.clone(), store_refresh),
+        jwt: exchanged.jwt,
+    })
+}
+
+/// **穷尽恢复**：逐个探针账号库 / 快照 / 客户端实时目录里的令牌；
+/// 被拒且允许 exchange 时，用**该来源自己的** refresh token 再换一代。
+///
+/// 判定按**候选**聚合（[`RecoveryTally`]）：只有**所有候选的恢复材料都确认失效**
+/// （JWT 被拒且无可续期材料，或 refresh token 被上游明确拒绝）才返回
+/// `Unrecoverable`（调用方据此要求重新登录）。某份 JWT 被拒、但它的续期只因
+/// **设备不匹配**没成功时，材料并未被作废 —— 这类「无法确认」会把结论钉在
+/// `Transient`，不写永久冷却（2026-12-07 评审 P2）。客户端持有登录态时全部来源
+/// 都只读（失败按 `Transient` 返回，不判死）。
+///
+/// ## 与后台续期共用同一把闸门（评审 P1，2026-12-07）
+///
+/// 恢复同样会消费 refresh token。若它与后台续期 / 另一个 401 并发，「候选读取 +
+/// exchange」两段都可能拿同一份材料各换一次 —— 上游轮换后后手必然失败，甚至把
+/// 刚恢复的会话再作废。故**候选读取与整个恢复过程**都放在
+/// [`refresh_jwt_typed_with`] 的同一把按键闸门内。
+pub async fn recover_jwt_exhaustive_for(
+    variant: TraeVariant,
+    user_id: &str,
+) -> Result<RefreshedJwt, JwtRefreshFailure> {
+    let gate = refresh_gate_for(variant, user_id);
+    let outcome = {
+        let _permit = gate.lock().await;
+        recover_jwt_exhaustive_locked(variant, user_id).await
+    };
+    release_refresh_gate(variant, user_id, &gate);
+    outcome
+}
+
+/// [`recover_jwt_exhaustive_for`] 的**无锁实现**：调用方必须已持有该账号的续期闸门。
+async fn recover_jwt_exhaustive_locked(
+    variant: TraeVariant,
+    user_id: &str,
+) -> Result<RefreshedJwt, JwtRefreshFailure> {
+    use crate::modules::trae::credits::calc_remaining_credits_for;
+    // 探针 / 换取是测试接缝：生产路径分别用真实积分探针与真实 exchange。
+    recover_jwt_exhaustive_with(
+        variant,
+        user_id,
+        move |jwt: String| async move {
+            calc_remaining_credits_for(variant, &jwt).await.map(|_| ())
+        },
+        move |candidate: CredentialCandidate| async move {
+            exchange_candidate_network(variant, &candidate).await
+        },
+    )
+    .await
+}
+
+/// [`recover_jwt_exhaustive_locked`] 的可注入实现（网络副作用由调用方提供）。
+async fn recover_jwt_exhaustive_with<P, PF, X, XF>(
+    variant: TraeVariant,
+    user_id: &str,
+    probe: P,
+    exchange: X,
+) -> Result<RefreshedJwt, JwtRefreshFailure>
+where
+    P: Fn(String) -> PF,
+    PF: std::future::Future<Output = Result<(), crate::modules::trae::credits::CalcCreditsError>>,
+    X: Fn(CredentialCandidate) -> XF,
+    XF: std::future::Future<Output = Result<ExchangedToken, CandidateExchangeFailure>>,
+{
+    use crate::modules::trae::credits::CalcCreditsError;
+    /* 账号库当前一代：必须在**读取候选之前**抓取。探针等待期间，闸门外的
+    `ensure_jwt_for` 仍可能采纳客户端更新的凭据；写回前在事务内比对指纹，
+    避免旧候选覆盖新一代（评审 P2，2026-12-07）。
+    ⇒ 本轮自己写回成功后必须**同步推进**这份基准（见提交分支），否则下一个候选
+    会被自己的写入判成并发冲突，新令牌被丢弃（评审 P1，2026-12-07）。 */
+    let mut store_fingerprint =
+        find_for(variant, user_id).map(|account| (account.jwt, account.refresh_token));
+    let candidates = credential_candidates_for(variant, user_id);
+    if candidates.is_empty() {
+        return Err(JwtRefreshFailure::Unrecoverable(
+            "本机没有该账号可用的登录材料，请重新登录".into(),
+        ));
+    }
+    let client_owned = candidates.iter().all(|candidate| !candidate.allow_exchange);
+    let mut tally = RecoveryTally::default();
+    for candidate in candidates {
+        match probe(candidate.jwt.clone()).await {
+            Ok(()) => {
+                /* refresh token 与设备身份必须**成套**采纳：只知道 refresh token、
+                不知道它属于哪台设备时（快照缺 `icube-dc`），只采纳 JWT，
+                不把续期材料配到账号库的旧绑定上（评审 P2，2026-12-07）。 */
+                let adopt_refresh = candidate
+                    .refresh_token
+                    .as_deref()
+                    .filter(|_| candidate.device_id.is_some());
+                let wrote = force_adopt_credentials_for(
+                    variant,
+                    user_id,
+                    &candidate.jwt,
+                    adopt_refresh,
+                    candidate.device_id.as_deref(),
+                    store_fingerprint.as_ref(),
+                )
+                .map_err(JwtRefreshFailure::Transient)?;
+                if !wrote {
+                    store::append_log(
+                        &paths::checkin_log_file_for(variant),
+                        &format!(
+                            "穷尽恢复成功但账号库已被并发采纳推进，跳过写回: user={user_id} source={}",
+                            candidate.source
+                        ),
+                    );
+                }
+                let _ = crate::modules::trae::credits::clear_cooldown_for(variant, user_id);
+                store::append_log(
+                    &paths::checkin_log_file_for(variant),
+                    &format!("穷尽恢复成功: user={user_id} source={}", candidate.source),
+                );
+                return Ok(RefreshedJwt {
+                    jwt: candidate.jwt,
+                    source: JwtRefreshSource::Adopted,
+                });
+            }
+            Err(CalcCreditsError::Transient(message)) => {
+                return Err(JwtRefreshFailure::Transient(message));
+            }
+            // 非 JSON 防护页 / 缺字段等：**不是**明确的凭据拒绝，不能据此判死。
+            Err(CalcCreditsError::Other(message)) => tally.note_unconfirmed(message),
+            Err(CalcCreditsError::CredentialRejected(message)) => {
+                // JWT 本身被拒 = 这份令牌确认失效；能否救回取决于续期材料。
+                tally.note_dead(message);
+                if candidate.refresh_token.is_none() {
+                    continue;
+                }
+                if !candidate.allow_exchange {
+                    continue;
+                }
+                match exchange(candidate.clone()).await {
+                    Ok(exchanged) => {
+                        match commit_candidate_exchange(
+                            variant,
+                            user_id,
+                            &candidate,
+                            exchanged,
+                            store_fingerprint.as_ref(),
+                        ) {
+                            Ok(outcome) => {
+                                /* ★ 推进校验基准：这份写回是本轮自己做的，下一个候选
+                                必须与**写回后**的一代比较（评审 P1，2026-12-07）。 */
+                                store_fingerprint = Some(outcome.store);
+                                match probe(outcome.jwt.clone()).await {
+                                    Ok(()) => {
+                                        let _ = crate::modules::trae::credits::clear_cooldown_for(
+                                            variant, user_id,
+                                        );
+                                        store::append_log(
+                                            &paths::checkin_log_file_for(variant),
+                                            &format!(
+                                                "穷尽恢复成功（续期）: user={user_id} source={}",
+                                                candidate.source
+                                            ),
+                                        );
+                                        return Ok(RefreshedJwt {
+                                            jwt: outcome.jwt,
+                                            source: JwtRefreshSource::Exchanged,
+                                        });
+                                    }
+                                    Err(CalcCreditsError::Transient(message)) => {
+                                        return Err(JwtRefreshFailure::Transient(message));
+                                    }
+                                    Err(CalcCreditsError::CredentialRejected(message)) => {
+                                        tally.note_dead(message);
+                                    }
+                                    Err(CalcCreditsError::Other(message)) => {
+                                        tally.note_unconfirmed(message)
+                                    }
+                                }
+                            }
+                            Err(CandidateExchangeFailure::Transient(message)) => {
+                                return Err(JwtRefreshFailure::Transient(message));
+                            }
+                            Err(CandidateExchangeFailure::Rejected(message)) => {
+                                tally.note_dead(message);
+                            }
+                            Err(CandidateExchangeFailure::DeviceMismatch(message)) => {
+                                tally.note_unconfirmed(message);
+                            }
+                        }
+                    }
+                    Err(CandidateExchangeFailure::Transient(message)) => {
+                        return Err(JwtRefreshFailure::Transient(message));
+                    }
+                    Err(CandidateExchangeFailure::Rejected(message)) => {
+                        // refresh token 被上游**明确拒绝** ⇒ 该候选的材料确认作废。
+                        tally.note_dead(message);
+                    }
+                    Err(CandidateExchangeFailure::DeviceMismatch(message)) => {
+                        /* 设备 / 私钥问题不是「凭据被作废」：材料还在，只是这次签不出
+                        DeviceProof。它**不能**参与永久失效判定 —— 否则「某份 JWT 被拒
+                        + 续期仅因设备不匹配失败」会被判成 SessionDead（评审 P2，2026-12-07）。 */
+                        tally.note_unconfirmed(message);
+                    }
+                }
+            }
+        }
+    }
+    if client_owned {
+        return Err(JwtRefreshFailure::Transient(
+            "本机凭据均被上游拒绝（登录态由 Trae 客户端维护，等待客户端刷新）".into(),
+        ));
+    }
+    Err(tally.verdict())
+}
+
+/// 穷尽恢复的判定聚合：区分「材料**确认失效**」与「**暂时无法确认**」。
+///
+/// 规则：**只有全部候选都确认失效**才允许 [`JwtRefreshFailure::Unrecoverable`]
+/// （调用方据此写 `SessionDead` 永久冷却）。设备不匹配 / 防护页 / 非 JSON 等
+/// 只能证明「这次没救回来」，不能证明材料已作废 —— 只要出现一个这样的候选，
+/// 最终结论就保持 `Transient`，让下一次重试或客户端刷新还有机会自愈。
+#[derive(Debug, Default)]
+struct RecoveryTally {
+    /// 至少一个候选的恢复材料被上游**明确拒绝**。
+    saw_rejection: bool,
+    /// 至少一个候选的材料**无法确认失效**（会把最终结论钉在 Transient）。
+    saw_unconfirmed: bool,
+    last_reason: String,
+}
+
+impl RecoveryTally {
+    /// 候选的恢复材料确认失效（JWT 被拒且无可续期材料 / refresh token 被明确拒绝）。
+    fn note_dead(&mut self, reason: impl Into<String>) {
+        self.saw_rejection = true;
+        self.last_reason = reason.into();
+    }
+
+    /// 候选暂时无法确认（设备不匹配 / 未知响应）—— 不得参与永久失效判定。
+    fn note_unconfirmed(&mut self, reason: impl Into<String>) {
+        self.saw_unconfirmed = true;
+        self.last_reason = reason.into();
+    }
+
+    fn verdict(&self) -> JwtRefreshFailure {
+        if self.saw_unconfirmed || !self.saw_rejection {
+            /* 有材料无法确认失效，或根本没收到明确拒绝：不能要求用户重新登录。 */
+            return JwtRefreshFailure::Transient(if self.last_reason.is_empty() {
+                "所有恢复来源暂时无法确认（未收到明确的凭据拒绝），稍后重试".into()
+            } else {
+                self.last_reason.clone()
+            });
+        }
+        JwtRefreshFailure::Unrecoverable(if self.last_reason.is_empty() {
+            "所有恢复来源均不可用，请重新登录".into()
+        } else {
+            self.last_reason.clone()
+        })
+    }
+}
+
+async fn refresh_jwt_inner(
+    variant: TraeVariant,
+    user_id: &str,
+    force: bool,
+) -> Result<RefreshedJwt, JwtRefreshFailure> {
+    // 联网 exchange 是测试接缝：生产路径用真实 `exchange_token_for`。
+    refresh_jwt_inner_with(
+        variant,
+        user_id,
+        force,
+        move |refresh_token, device_id| async move {
+            exchange_token_for(variant, &refresh_token, device_id.as_deref()).await
+        },
+    )
+    .await
+}
+
+/// [`refresh_jwt_inner`] 的可注入实现（网络副作用由调用方提供）。
+async fn refresh_jwt_inner_with<F, Fut>(
+    variant: TraeVariant,
+    user_id: &str,
+    force: bool,
+    exchange: F,
+) -> Result<RefreshedJwt, JwtRefreshFailure>
+where
+    F: FnOnce(String, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<ExchangedToken, RefreshExchangeError>>,
+{
+    /* 刷新前先做**本地同步**：客户端可能自己刷新并轮换了令牌，账号库拿旧一代
+    去 exchange 会被上游判「轮换重用」并直接失败（2026-12-05 事故）。
+    同步只写账号库、不碰客户端；失败不影响本次刷新（继续用现有令牌）。 */
+    let mut adopted = None;
+    match crate::modules::trae::credential_sync::adopt_newest_available_for(variant, user_id) {
+        Ok(source) => adopted = source,
+        Err(error) => {
+            crate::modules::trae::credential_sync::log_adoption_error(variant, user_id, &error)
+        }
+    }
+    let account = find_for(variant, user_id)
+        .ok_or_else(|| JwtRefreshFailure::Unrecoverable("账号不存在".into()))?;
+
+    /* ★ 同一份登录凭据**只由一方续期**（与 WorkBuddy 的 D57 同一条纪律）：
+    客户端此刻登录着这个账号 ⇒ 续期权归客户端，本工具只读不写（不联网 exchange、
+    不写回登录态）。两边同时轮换 refresh token 会让后手的那个被判「已轮换」，
+    整条会话一起掉（2026-12-04 现场）。 */
+    if let Some(live) = crate::modules::trae::credential_sync::live_credential_for(variant) {
+        if live.user_id == user_id {
+            store::append_log(
+                &paths::checkin_log_file_for(variant),
+                &format!("跳过联网续期: user={user_id}（客户端持有该账号登录态，只采纳不轮换）"),
+            );
+            return Ok(RefreshedJwt {
+                jwt: account.jwt,
+                source: JwtRefreshSource::ClientOwned,
+            });
+        }
+    }
+
+    /* 采纳到的一代若已经不在续期窗口，且**不是强制恢复**，直接用它 —— 再跑一次
+    exchange 只会白白轮换一份本来还能用的凭据，并把客户端的副本弄失效。
+    强制恢复（401 之后）必须继续 exchange：上游拒绝了这份「看起来没过期」的令牌时，
+    只有真刷新才能证明 refresh 材料是否还能救回账号。 */
+    if adopted.is_some() && !force && !jwt_in_refresh_window(&account) {
+        store::append_log(
+            &paths::checkin_log_file_for(variant),
+            &format!("采纳较新登录凭据后无需续期: user={user_id}"),
+        );
+        return Ok(RefreshedJwt {
+            jwt: account.jwt,
+            source: JwtRefreshSource::Adopted,
+        });
+    }
+
+    /* 发起 exchange 时的账号库一代：网络等待期间客户端同步 / OAuth 重登可能写入
+    新会话，写回必须在事务内比对它、不一致就放弃旧响应（评审 P1，2026-12-07）。 */
+    let store_fingerprint = (account.jwt.clone(), account.refresh_token.clone());
     let refresh_token = account
         .refresh_token
         .as_ref()
         .filter(|token| !token.is_empty())
-        .ok_or("该账号无 refresh_token（抓取得到的账号不支持自动刷新），请重新获取 JWT")?
+        .ok_or_else(|| {
+            JwtRefreshFailure::Unrecoverable(
+                "该账号无 refresh_token（抓取得到的账号不支持自动刷新），请重新获取 JWT".into(),
+            )
+        })?
         .clone();
     // 绑定可能不存在（旧账号 / 刚换过 uid）—— 那正是回落分支存在的意义，不是错误。
     let device_binding = bound_device_id(variant, user_id);
 
-    let exchanged = exchange_token_for(variant, &refresh_token, device_binding.as_deref())
+    let exchanged = exchange(refresh_token, device_binding)
         .await
-        .map_err(|error| refresh_error_message(&error))?;
+        .map_err(|error| classify_refresh_exchange_failure(&error))?;
     let new_jwt = exchanged.jwt;
     let info = jwt::parse(&new_jwt);
-    ensure_refreshed_uid_matches(user_id, info.user_id.as_deref())?;
+    ensure_refreshed_uid_matches(user_id, info.user_id.as_deref())
+        .map_err(JwtRefreshFailure::Unrecoverable)?;
 
-    apply_refreshed_tokens_for(variant, user_id, &new_jwt, exchanged.refresh_token)?;
+    let wrote = apply_refreshed_tokens_for(
+        variant,
+        user_id,
+        &new_jwt,
+        exchanged.refresh_token,
+        exchanged.device_id.as_deref(),
+        Some(&store_fingerprint),
+    )
+    .map_err(JwtRefreshFailure::Transient)?;
+    if !wrote {
+        /* 旧响应作废：等待期间账号库已被并发推进（客户端同步 / OAuth 重登写入
+        新会话）⇒ 以库里当前一代为准，绝不覆盖（评审 P1，2026-12-07）。 */
+        let latest = find_for(variant, user_id).ok_or_else(|| {
+            JwtRefreshFailure::Transient("账号库在续期期间被其他来源推进，已放弃旧响应".into())
+        })?;
+        store::append_log(
+            &paths::checkin_log_file_for(variant),
+            &format!("续期写回放弃（账号库已被并发推进）: user={user_id}"),
+        );
+        // 新会话已由其他来源写入 ⇒ 上一份凭据触发的永久冷却同样要解除。
+        let _ = crate::modules::trae::credits::clear_cooldown_for(variant, user_id);
+        return Ok(RefreshedJwt {
+            jwt: latest.jwt,
+            source: JwtRefreshSource::Adopted,
+        });
+    }
 
     // 换到新 JWT 即恢复会话：上一份凭据触发的永久冷却要一并解除。
     let _ = crate::modules::trae::credits::clear_cooldown_for(variant, user_id);
@@ -2297,7 +3178,20 @@ async fn refresh_jwt_inner(variant: TraeVariant, user_id: &str) -> Result<String
         ),
     );
 
-    Ok(new_jwt)
+    Ok(RefreshedJwt {
+        jwt: new_jwt,
+        source: JwtRefreshSource::Exchanged,
+    })
+}
+
+/// exchange 失败 → 类型化失败：
+/// 上游明确拒绝 refresh token ⇒ 确定不可续期；其余（网络 / 参数协议 / 未知信封）⇒ 暂时失败。
+fn classify_refresh_exchange_failure(error: &RefreshExchangeError) -> JwtRefreshFailure {
+    if error.server_rejected {
+        JwtRefreshFailure::Unrecoverable(refresh_error_message(error))
+    } else {
+        JwtRefreshFailure::Transient(refresh_error_message(error))
+    }
 }
 
 /// 续期闸门表（键 `variant:uid`）。
@@ -2365,17 +3259,34 @@ fn release_refresh_gate(
 ///    会把 Trae CN 的续期结果写进 Trae Work 的库（静默串号）。
 ///
 /// 重新读文件而不是复用调用方的快照：刷新期间用户可能在前端改过这个账号。
+///
+/// `device_id` 是本次 exchange **实际使用**的设备身份：refresh token 已随本次
+/// 轮换归属到这台设备，绑定必须一起更新（否则下次续期会用旧私钥签名）。
+///
+/// `expected_store` 是**读取恢复候选时**账号库的凭据指纹（`(jwt, refresh_token)`）：
+/// 探针 / 网络等待期间闸门外的采纳（客户端同步、OAuth 重登）可能已写入新会话，
+/// 事务内指纹不一致时**不覆盖**并返回 `Ok(false)`，由调用方放弃旧响应重读
+/// （评审 P1，2026-12-07）。普通续期传 `None`（无条件写回）。
 fn apply_refreshed_tokens_for(
     variant: TraeVariant,
     user_id: &str,
     new_jwt: &str,
     rotated_refresh_token: Option<String>,
-) -> Result<(), String> {
+    device_id: Option<&str>,
+    expected_store: Option<&(String, Option<String>)>,
+) -> Result<bool, String> {
     // ★ 续期回写是**最容易丢数据**的一处：批量续期并发 3 条，每条都在网络回来之后
     //   整份读改写。没有事务时后写者会把前一条刚轮换的 refresh_token 顶回旧值，
     //   下一次续期必然失败，而两边都报成功。
     accounts_txn(variant, || {
-        apply_refreshed_tokens_inner(variant, user_id, new_jwt, rotated_refresh_token.as_deref())
+        apply_refreshed_tokens_inner(
+            variant,
+            user_id,
+            new_jwt,
+            rotated_refresh_token.as_deref(),
+            device_id,
+            expected_store,
+        )
     })
 }
 
@@ -2384,19 +3295,37 @@ fn apply_refreshed_tokens_inner(
     user_id: &str,
     new_jwt: &str,
     rotated_refresh_token: Option<&str>,
-) -> Result<(), String> {
+    device_id: Option<&str>,
+    expected_store: Option<&(String, Option<String>)>,
+) -> Result<bool, String> {
     let mut accounts = load_accounts_checked_for(variant)?;
     let target = accounts
         .accounts
         .iter_mut()
         .find(|account| resolve_user_id(account) == user_id)
         .ok_or("账号不存在")?;
+    // 指纹必须与读取候选时一致：期间账号库被其他来源推进 ⇒ 旧响应作废。
+    if let Some((expected_jwt, expected_refresh)) = expected_store {
+        if &target.jwt != expected_jwt || &target.refresh_token != expected_refresh {
+            return Ok(false);
+        }
+    }
     target.jwt = new_jwt.to_string();
     if let Some(refresh_token) = rotated_refresh_token {
         target.refresh_token = Some(refresh_token.to_string());
     }
     target.updated_at = Some(store::now_iso());
-    save_accounts_for(variant, &accounts)
+    // 绑定与 refresh token 成套：无设备凭证时保留既有绑定（不要用一个空值清掉它）。
+    if let Some(device_id) = device_id
+        .map(str::trim)
+        .filter(|device_id| !device_id.is_empty())
+    {
+        accounts
+            .device_bindings
+            .insert(user_id.to_string(), device_id.to_string());
+    }
+    save_accounts_for(variant, &accounts)?;
+    Ok(true)
 }
 
 /// 把**客户端快照里更新的一代**令牌写回账号库（只写账号库，不碰客户端）。
@@ -3704,6 +4633,7 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             message: "code=1001: invalid refresh token".into(),
             server_rejected: true,
             invalid_param: false,
+            device_mismatch: false,
         };
         let transport = RefreshExchangeError::transport("请求失败: connection reset");
         assert!(rejected.server_rejected);
@@ -3779,6 +4709,7 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             message: "code=1001: invalid".into(),
             server_rejected: true,
             invalid_param: false,
+            device_mismatch: false,
         };
         let message = refresh_error_message(&rejected);
         assert!(message.contains("凭据已失效"), "{message}");
@@ -3788,6 +4719,7 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             message: "code=10101/040004: 无效参数".into(),
             server_rejected: false,
             invalid_param: true,
+            device_mismatch: false,
         };
         let message = refresh_error_message(&invalid);
         assert!(message.contains("拒绝续期请求的参数"), "{message}");
@@ -3904,8 +4836,15 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             .expect("造账号不应失败");
 
             // 上游轮换了 refresh token ⇒ 必须覆盖。
-            apply_refreshed_tokens_for(variant, uid, &make_jwt(uid), Some("rt-new".into()))
-                .expect("写回不应失败");
+            apply_refreshed_tokens_for(
+                variant,
+                uid,
+                &make_jwt(uid),
+                Some("rt-new".into()),
+                None,
+                None,
+            )
+            .expect("写回不应失败");
             let stored = find_for(variant, uid).expect("账号应还在");
             assert_eq!(
                 stored.refresh_token.as_deref(),
@@ -3914,7 +4853,8 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             );
 
             // 上游没轮换（None）⇒ **保留**旧值，不得清空。
-            apply_refreshed_tokens_for(variant, uid, &make_jwt(uid), None).expect("写回不应失败");
+            apply_refreshed_tokens_for(variant, uid, &make_jwt(uid), None, None, None)
+                .expect("写回不应失败");
             let stored = find_for(variant, uid).expect("账号应还在");
             assert_eq!(
                 stored.refresh_token.as_deref(),
@@ -3924,6 +4864,510 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
 
             // 变体隔离：另一条产品线不得出现这条账号。
             assert!(find_for(TraeVariant::Global, uid).is_none());
+        });
+    }
+
+    /// ★ 设备身份随续期结果成套写回（评审 P2，2026-12-07）：
+    /// 用哪台设备换出新 refresh token，绑定就必须更新为那台；
+    /// 没有设备信息时保留既有绑定（不得清空）。
+    #[test]
+    fn refreshed_tokens_update_the_device_binding_from_the_exchange() {
+        with_temp_home(|| {
+            let variant = TraeVariant::TraeWork;
+            let uid = "5555555555555555";
+            login_with_exchanged_tokens_for(
+                variant,
+                make_jwt(uid),
+                Some("rt-old".into()),
+                None,
+                Some("dev-old"),
+            )
+            .expect("造账号不应失败");
+            assert_eq!(bound_device_id(variant, uid).as_deref(), Some("dev-old"));
+
+            apply_refreshed_tokens_for(
+                variant,
+                uid,
+                &make_jwt(uid),
+                Some("rt-new".into()),
+                Some("dev-new"),
+                None,
+            )
+            .expect("写回不应失败");
+            assert_eq!(
+                bound_device_id(variant, uid).as_deref(),
+                Some("dev-new"),
+                "新 refresh token 属于 dev-new，绑定必须成套更新"
+            );
+
+            apply_refreshed_tokens_for(variant, uid, &make_jwt(uid), None, None, None)
+                .expect("写回不应失败");
+            assert_eq!(
+                bound_device_id(variant, uid).as_deref(),
+                Some("dev-new"),
+                "没有设备信息时不得清空既有绑定"
+            );
+        });
+    }
+
+    /// 铺一份带**设备身份**的账号快照（cloudide 信封的 RT 固定为 `rt-{uid}`）。
+    fn seed_snapshot_with_device(variant: TraeVariant, uid: &str, exp: i64) -> std::path::PathBuf {
+        let snapshot =
+            crate::modules::trae::paths::profile_dir_for(variant, uid).expect("快照目录");
+        std::fs::create_dir_all(snapshot.join("User").join("globalStorage")).unwrap();
+        let mut storage = serde_json::Map::new();
+        storage.insert(
+            crate::modules::trae::icube::CLOUDIDE_KEY.to_string(),
+            json!(crate::modules::trae::icube::test_support::synthetic_cloudide_envelope(uid, exp)),
+        );
+        storage.insert(
+            format!("{}dev-test-1", crate::modules::trae::icube::ICUBE_DC_PREFIX),
+            json!(crate::modules::trae::icube::test_support::synthetic_device_envelope()),
+        );
+        std::fs::write(
+            crate::modules::trae::icube::storage_path_in_dir(&snapshot),
+            serde_json::to_vec(&Value::Object(storage)).unwrap(),
+        )
+        .unwrap();
+        snapshot
+    }
+
+    /// ★ 写回前必须在事务内比对「读取候选时」的账号库指纹：探针等待期间被
+    /// 闸门外的采纳推进过就不覆盖（评审 P2，2026-12-07）。
+    #[test]
+    fn force_adopt_skips_when_the_account_store_advanced_during_recovery() {
+        with_temp_home(|| {
+            let variant = TraeVariant::TraeWork;
+            let uid = "9000000000000004";
+            login_with_exchanged_tokens_for(
+                variant,
+                make_jwt(uid),
+                Some("rt-old".into()),
+                None,
+                None,
+            )
+            .expect("造账号");
+            let fingerprint = find_for(variant, uid)
+                .map(|account| (account.jwt, account.refresh_token))
+                .expect("账号应存在");
+
+            // 模拟并发采纳：账号库已被推进到新一代。
+            let concurrent_jwt = "Cloud-IDE-JWT concurrent.header.sig";
+            apply_refreshed_tokens_for(
+                variant,
+                uid,
+                concurrent_jwt,
+                Some("rt-concurrent".into()),
+                None,
+                None,
+            )
+            .expect("并发写回");
+
+            let stale = force_adopt_credentials_for(
+                variant,
+                uid,
+                "Cloud-IDE-JWT stale.header.sig",
+                Some("rt-stale"),
+                None,
+                Some(&fingerprint),
+            )
+            .expect("事务不应失败");
+            assert!(!stale, "账号库已推进时不得覆盖");
+            let stored = find_for(variant, uid).expect("账号应存在");
+            assert_eq!(stored.jwt, concurrent_jwt);
+            assert_eq!(stored.refresh_token.as_deref(), Some("rt-concurrent"));
+
+            // 指纹匹配（重新取当前一代）⇒ 正常采纳。
+            let current =
+                find_for(variant, uid).map(|account| (account.jwt, account.refresh_token));
+            let wrote = force_adopt_credentials_for(
+                variant,
+                uid,
+                "Cloud-IDE-JWT adopted.header.sig",
+                Some("rt-adopted"),
+                None,
+                current.as_ref(),
+            )
+            .expect("事务不应失败");
+            assert!(wrote);
+            let stored = find_for(variant, uid).expect("账号应存在");
+            assert_eq!(stored.jwt, "Cloud-IDE-JWT adopted.header.sig");
+            assert_eq!(stored.refresh_token.as_deref(), Some("rt-adopted"));
+        });
+    }
+
+    /// ★ exchange 写回同样必须尊重「读取候选时」的账号库指纹（评审 P1，2026-12-07）：
+    /// 网络等待期间客户端同步 / OAuth 重登写入新会话 ⇒ 旧响应不得覆盖，返回 `Ok(false)`
+    /// 让调用方重读。
+    ///
+    /// 可证伪：删掉 `apply_refreshed_tokens_inner` 的指纹比对 ⇒ 断言红（旧 JWT 覆盖新会话）。
+    #[test]
+    fn exchange_writeback_is_skipped_when_the_store_advanced() {
+        with_temp_home(|| {
+            let variant = TraeVariant::TraeWork;
+            let uid = "9000000000000010";
+            login_with_exchanged_tokens_for(
+                variant,
+                make_jwt(uid),
+                Some("rt-old".into()),
+                None,
+                None,
+            )
+            .expect("造账号");
+            let fingerprint = find_for(variant, uid)
+                .map(|account| (account.jwt, account.refresh_token))
+                .expect("账号应存在");
+
+            // 模拟等待期间客户端同步 / OAuth 重登：账号库被推进到新一代。
+            let fresher_jwt = "Cloud-IDE-JWT fresher.header.sig";
+            apply_refreshed_tokens_for(
+                variant,
+                uid,
+                fresher_jwt,
+                Some("rt-fresher".into()),
+                None,
+                None,
+            )
+            .expect("并发写回");
+
+            // 旧 exchange 响应带着旧指纹回来 ⇒ 放弃写回。
+            let wrote = apply_refreshed_tokens_for(
+                variant,
+                uid,
+                "Cloud-IDE-JWT stale.header.sig",
+                Some("rt-stale".into()),
+                None,
+                Some(&fingerprint),
+            )
+            .expect("事务不应失败");
+            assert!(!wrote, "账号库已推进时旧响应不得覆盖");
+            let stored = find_for(variant, uid).expect("账号应存在");
+            assert_eq!(stored.jwt, fresher_jwt);
+            assert_eq!(stored.refresh_token.as_deref(), Some("rt-fresher"));
+        });
+    }
+
+    /// ★【评审 P1，2026-12-07】多候选恢复：候选 A 续期写回后**验证失败**，后续候选 B
+    /// 的写回必须与「写回后」的账号库比较 —— 否则 B 会被本轮自己的写入判成并发冲突，
+    /// 新令牌被丢弃，本可恢复的账号恢复失败。
+    ///
+    /// 可证伪：删掉提交分支里的 `store_fingerprint = Some(outcome.store)` ⇒
+    /// B 的写回被跳过、恢复以 `Unrecoverable` 结束，本用例红。
+    #[tokio::test]
+    async fn recovery_advances_the_store_baseline_after_its_own_write() {
+        use crate::modules::trae::credits::CalcCreditsError;
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "9000000000000021";
+        let now = chrono::Utc::now().timestamp();
+        // 候选 A：账号库（裸 JWT + RT）；候选 B：快照（不同 JWT + RT + 设备）。
+        login_with_exchanged_tokens_for(variant, make_jwt(uid), Some("rt-a".into()), None, None)
+            .expect("造账号");
+        let snapshot = seed_snapshot_with_device(variant, uid, now + 3600);
+        assert!(snapshot.is_dir(), "快照候选应存在");
+        let fresh_a = crate::modules::trae::icube::test_support::bare_jwt(uid, now + 7200);
+        let fresh_b = crate::modules::trae::icube::test_support::bare_jwt(uid, now + 10800);
+
+        // A / A 续期后 / B 的 JWT 都被上游拒绝；只有 B 续期后的新令牌通过。
+        let probe = {
+            let fresh_b = fresh_b.clone();
+            move |jwt: String| {
+                let fresh_b = fresh_b.clone();
+                async move {
+                    if jwt == fresh_b {
+                        Ok(())
+                    } else {
+                        Err(CalcCreditsError::CredentialRejected("凭据已失效".into()))
+                    }
+                }
+            }
+        };
+        let exchange = {
+            let fresh_a = fresh_a.clone();
+            let fresh_b = fresh_b.clone();
+            move |candidate: CredentialCandidate| {
+                let jwt = match candidate.source {
+                    "account" => fresh_a.clone(),
+                    "snapshot" => fresh_b.clone(),
+                    other => panic!("意外的候选来源: {other}"),
+                };
+                async move {
+                    Ok(ExchangedToken {
+                        jwt,
+                        refresh_token: Some("rt-fresh".into()),
+                        device_id: None,
+                    })
+                }
+            }
+        };
+
+        let refreshed = recover_jwt_exhaustive_with(variant, uid, probe, exchange)
+            .await
+            .expect("候选 B 的续期应成功");
+        assert_eq!(refreshed.jwt, fresh_b, "应返回 B 的新令牌");
+        assert_eq!(refreshed.source, JwtRefreshSource::Exchanged);
+        let stored = find_for(variant, uid).expect("账号应存在");
+        assert_eq!(stored.jwt, fresh_b, "B 的新令牌必须写回账号库");
+        assert_eq!(stored.refresh_token.as_deref(), Some("rt-fresh"));
+    }
+
+    /// ★【评审 P1，2026-12-07】普通续期：exchange 挂起期间客户端同步 / OAuth 重登
+    /// 写入新会话，旧响应返回时不得覆盖它的 JWT、refresh token 与设备绑定。
+    ///
+    /// 可证伪：把 `refresh_jwt_inner_with` 的写回参数改回 `None` ⇒ 旧响应覆盖新会话，
+    /// 第一条断言红。
+    #[tokio::test]
+    async fn refresh_discards_the_old_response_when_a_new_session_arrives() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "9000000000000022";
+        login_with_exchanged_tokens_for(variant, make_jwt(uid), Some("rt-old".into()), None, None)
+            .expect("造账号");
+
+        let (started_tx, mut started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let exchanged_jwt = make_jwt(uid);
+        let mut refresh = Box::pin(refresh_jwt_inner_with(
+            variant,
+            uid,
+            true,
+            move |_refresh_token: String, _device_id: Option<String>| async move {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                Ok(ExchangedToken {
+                    jwt: exchanged_jwt,
+                    refresh_token: Some("rt-exchanged".into()),
+                    device_id: None,
+                })
+            },
+        ));
+
+        tokio::select! {
+            started = &mut started_rx => assert!(started.is_ok(), "exchange 应已开始"),
+            _ = &mut refresh => panic!("exchange 挂起期间续期不应完成"),
+        }
+
+        // 模拟客户端同步 / OAuth 重登：写入新一代会话。
+        let fresher_jwt = "Cloud-IDE-JWT fresher.header.sig";
+        apply_refreshed_tokens_for(
+            variant,
+            uid,
+            fresher_jwt,
+            Some("rt-fresher".into()),
+            None,
+            None,
+        )
+        .expect("并发写回");
+        release_tx.send(()).expect("释放 exchange");
+
+        let refreshed = refresh.await.expect("应返回库里的新会话");
+        assert_eq!(refreshed.jwt, fresher_jwt, "旧响应不得覆盖新会话");
+        assert_eq!(refreshed.source, JwtRefreshSource::Adopted);
+        let stored = find_for(variant, uid).expect("账号应存在");
+        assert_eq!(stored.jwt, fresher_jwt);
+        assert_eq!(stored.refresh_token.as_deref(), Some("rt-fresher"));
+    }
+
+    /// ★★ 设备不匹配不得把账号判死（2026-12-07 评审 P2）。
+    ///
+    /// 现场：某份 JWT 被上游明确拒绝（`note_dead`），但它的续期只因**设备不匹配**
+    /// 没成功 —— refresh token 并未被作废。旧实现只看 `saw_rejection` 就返回
+    /// `Unrecoverable`，账号被写入永久 `SessionDead`，用户被迫重新登录。
+    ///
+    /// 可证伪：把 `verdict()` 改回「`saw_rejection` 即 Unrecoverable」（忽略
+    /// `saw_unconfirmed`）⇒ 第一条断言红。
+    #[test]
+    fn recovery_verdict_never_buries_an_account_on_device_mismatch_alone() {
+        let mut tally = RecoveryTally::default();
+        tally.note_dead("JWT 被上游拒绝");
+        tally.note_unconfirmed("设备身份不匹配: device id mismatch");
+
+        let failure = tally.verdict();
+        assert!(
+            !failure.is_unrecoverable(),
+            "仍有材料无法确认失效时不得判死: {failure:?}"
+        );
+        assert!(
+            failure.to_string().contains("设备身份不匹配"),
+            "应保留设备不匹配的原因: {failure}"
+        );
+    }
+
+    /// 只有**所有候选都确认失效**才允许 Unrecoverable（调用方据此落 SessionDead）。
+    #[test]
+    fn recovery_verdict_is_unrecoverable_only_when_every_candidate_is_dead() {
+        let mut all_dead = RecoveryTally::default();
+        all_dead.note_dead("JWT 被拒");
+        all_dead.note_dead("refresh token 已被上游作废");
+        assert!(all_dead.verdict().is_unrecoverable());
+
+        // 混合：一份确认失效 + 一份无法确认 ⇒ 仍是暂时失败。
+        let mut mixed = RecoveryTally::default();
+        mixed.note_dead("refresh token 已被上游作废");
+        mixed.note_unconfirmed("防护页（非 JSON @ 200）");
+        assert!(!mixed.verdict().is_unrecoverable(), "mixed: {:?}", mixed);
+    }
+
+    /// 完全没有明确拒绝（未知失败 / 防御性的空结论）同样不得判死。
+    #[test]
+    fn recovery_verdict_without_rejection_stays_transient() {
+        let mut unknown = RecoveryTally::default();
+        unknown.note_unconfirmed("防护页（非 JSON @ 200）");
+        assert!(!unknown.verdict().is_unrecoverable());
+
+        assert!(
+            !RecoveryTally::default().verdict().is_unrecoverable(),
+            "零结论不得判死"
+        );
+    }
+
+    /// ★ 上游未轮换 refresh token 时，写回必须回落到**本次成功使用的候选** RT，
+    /// 而不是账号库里的旧值（评审 P2，2026-12-07）。
+    #[test]
+    fn exchange_write_falls_back_to_the_candidate_refresh_token() {
+        assert_eq!(
+            refresh_token_for_write(Some("rt-rotated".into()), Some("rt-candidate")).as_deref(),
+            Some("rt-rotated")
+        );
+        assert_eq!(
+            refresh_token_for_write(None, Some("rt-candidate")).as_deref(),
+            Some("rt-candidate"),
+            "未轮换时应保留候选自己的 RT"
+        );
+        assert_eq!(refresh_token_for_write(None, None), None);
+    }
+
+    /// ★ 同一 JWT：账号库只有裸令牌、快照持有 refresh token + 设备身份 ⇒
+    /// 候选去重必须**补齐材料**，而不是把快照当重复项丢弃（评审 P2，2026-12-07）。
+    #[test]
+    fn credential_candidates_fill_refresh_material_from_a_snapshot() {
+        with_temp_home(|| {
+            let variant = TraeVariant::TraeWork;
+            let uid = "9000000000000001";
+            let exp = chrono::Utc::now().timestamp() + 3600;
+            let bare = crate::modules::trae::icube::test_support::bare_jwt(uid, exp);
+            login_with_exchanged_tokens_for(
+                variant,
+                jwt::authorization_header(&bare),
+                None,
+                None,
+                None,
+            )
+            .expect("造账号不应失败");
+            let snapshot = seed_snapshot_with_device(variant, uid, exp);
+
+            let candidates = credential_candidates_for(variant, uid);
+            assert_eq!(
+                candidates.len(),
+                1,
+                "同一 JWT 应合并为一份候选: {candidates:?}"
+            );
+            let candidate = &candidates[0];
+            assert!(
+                candidate
+                    .refresh_token
+                    .as_deref()
+                    .is_some_and(|token| !token.trim().is_empty()),
+                "快照里的 refresh token 必须被补齐，否则穷尽恢复无法续期"
+            );
+            assert_eq!(candidate.device_id.as_deref(), Some("dev-test-1"));
+            assert_eq!(
+                candidate.source_dir.as_deref(),
+                Some(snapshot.as_path()),
+                "续期材料来自快照 ⇒ 取钥目录也必须是快照"
+            );
+        });
+    }
+
+    /// ★ 账号库已有 RT 但**缺设备绑定**、快照持有同 JWT 的完整材料 ⇒ 完整组必须
+    /// **保留**（不能因为 JWT 相同被丢弃），续期时才有正确的私钥可用
+    /// （评审 P2，2026-12-07）。
+    #[test]
+    fn credential_candidates_keep_the_complete_group_when_binding_is_missing() {
+        with_temp_home(|| {
+            let variant = TraeVariant::TraeWork;
+            let uid = "9000000000000002";
+            let exp = chrono::Utc::now().timestamp() + 3600;
+            let bare = crate::modules::trae::icube::test_support::bare_jwt(uid, exp);
+            // 账号库：同 JWT + 同 RT（快照信封里的 RT 就是 `rt-{uid}`），无设备绑定。
+            login_with_exchanged_tokens_for(
+                variant,
+                jwt::authorization_header(&bare),
+                Some(format!("rt-{uid}")),
+                None,
+                None,
+            )
+            .expect("造账号不应失败");
+            let snapshot = seed_snapshot_with_device(variant, uid, exp);
+
+            let candidates = credential_candidates_for(variant, uid);
+            assert_eq!(
+                candidates.len(),
+                2,
+                "缺绑定的组合与完整组必须都保留: {candidates:?}"
+            );
+            let expected_rt = format!("rt-{uid}");
+            let incomplete = candidates
+                .iter()
+                .find(|candidate| candidate.source == "account")
+                .expect("账号库组合应保留");
+            assert_eq!(
+                incomplete.refresh_token.as_deref(),
+                Some(expected_rt.as_str())
+            );
+            assert!(incomplete.device_id.is_none(), "账号库组合没有设备绑定");
+            let complete = candidates
+                .iter()
+                .find(|candidate| candidate.source == "snapshot")
+                .expect("完整组必须保留");
+            assert_eq!(complete.device_id.as_deref(), Some("dev-test-1"));
+            assert_eq!(
+                complete.source_dir.as_deref(),
+                Some(snapshot.as_path()),
+                "完整组的取钥目录必须是快照"
+            );
+        });
+    }
+
+    /// ★ 同一 JWT、**不同** RT 是不同代的材料：必须都保留，不能因为 JWT 相同
+    /// 丢掉快照里可能仍有效的续期材料（评审 P2，2026-12-07）。
+    #[test]
+    fn credential_candidates_keep_distinct_refresh_groups() {
+        with_temp_home(|| {
+            let variant = TraeVariant::TraeWork;
+            let uid = "9000000000000003";
+            let exp = chrono::Utc::now().timestamp() + 3600;
+            let bare = crate::modules::trae::icube::test_support::bare_jwt(uid, exp);
+            login_with_exchanged_tokens_for(
+                variant,
+                jwt::authorization_header(&bare),
+                Some("rt-account".into()),
+                None,
+                None,
+            )
+            .expect("造账号不应失败");
+            let snapshot = seed_snapshot_with_device(variant, uid, exp);
+
+            let candidates = credential_candidates_for(variant, uid);
+            assert_eq!(candidates.len(), 2, "不同 RT 组必须都保留: {candidates:?}");
+            assert!(candidates
+                .iter()
+                .any(|candidate| candidate.source == "account"
+                    && candidate.refresh_token.as_deref() == Some("rt-account")));
+            let snapshot_candidate = candidates
+                .iter()
+                .find(|candidate| candidate.source == "snapshot")
+                .expect("快照候选必须保留");
+            let expected_rt = format!("rt-{uid}");
+            assert_eq!(
+                snapshot_candidate.refresh_token.as_deref(),
+                Some(expected_rt.as_str())
+            );
+            assert_eq!(snapshot_candidate.device_id.as_deref(), Some("dev-test-1"));
+            assert_eq!(
+                snapshot_candidate.source_dir.as_deref(),
+                Some(snapshot.as_path())
+            );
         });
     }
 
@@ -4850,5 +6294,92 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
                 "永久删除不存在的条目必须报错"
             );
         });
+    }
+
+    /// 续期失败的分类：**上游明确拒绝 refresh token 才是「确定要重新登录」**；
+    /// 网络 / 参数协议问题只是暂时失败，不得据此落永久 `SessionDead`。
+    #[test]
+    fn refresh_exchange_failures_distinguish_dead_credentials_from_transient_errors() {
+        let rejected = RefreshExchangeError {
+            message: "code=20101/040012: Token 无效".into(),
+            server_rejected: true,
+            invalid_param: false,
+            device_mismatch: false,
+        };
+        let failure = classify_refresh_exchange_failure(&rejected);
+        assert!(failure.is_unrecoverable(), "refresh token 明确失效必须判死");
+        assert!(failure.into_message().contains("20101"));
+
+        let transport = RefreshExchangeError {
+            message: "网络超时".into(),
+            server_rejected: false,
+            invalid_param: false,
+            device_mismatch: false,
+        };
+        assert!(
+            !classify_refresh_exchange_failure(&transport).is_unrecoverable(),
+            "网络失败不得判死"
+        );
+
+        let invalid_params = RefreshExchangeError {
+            message: "code=10101/040004: 无效参数".into(),
+            server_rejected: false,
+            invalid_param: true,
+            device_mismatch: false,
+        };
+        assert!(
+            !classify_refresh_exchange_failure(&invalid_params).is_unrecoverable(),
+            "请求形状问题（工具需更新）不是凭据失效，不得逼用户重新登录"
+        );
+    }
+
+    /// 客户端此刻登录着该账号 ⇒ 续期权归客户端：**不联网、不轮换**，直接返回现有令牌。
+    ///
+    /// 可证伪：删掉 client-owned 分支 ⇒ 会走到 exchange（测试环境无网络）⇒ 失败，本用例变红。
+    #[tokio::test]
+    async fn refresh_returns_client_owned_without_network() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeMerged;
+        let uid = "u-client-owned";
+        let jwt = jwt_expiring_in_hours(uid, 1);
+        save_accounts_for(
+            variant,
+            &AccountsFile {
+                accounts: vec![RawAccount {
+                    name: "owned".into(),
+                    user_id: Some(uid.into()),
+                    jwt,
+                    refresh_token: Some("rt".into()),
+                    added_at: None,
+                    updated_at: None,
+                    remark: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("账号库写入");
+
+        // 客户端实时登录态：`<APPDATA>/Trae CN`（TempEnv 已把 APPDATA 指向临时目录）。
+        let appdata = std::env::var("APPDATA").expect("TempEnv 必须隔离 APPDATA");
+        let dir = std::path::PathBuf::from(appdata).join("Trae CN");
+        std::fs::create_dir_all(dir.join("User").join("globalStorage")).expect("目录应能创建");
+        let storage = serde_json::json!({
+            crate::modules::trae::icube::CLOUDIDE_KEY:
+                crate::modules::trae::icube::test_support::synthetic_cloudide_envelope(
+                    uid,
+                    chrono::Utc::now().timestamp() + 3600,
+                ),
+        });
+        std::fs::write(
+            crate::modules::trae::icube::storage_path_in_dir(&dir),
+            serde_json::to_vec(&storage).unwrap(),
+        )
+        .expect("客户端登录态应能写入");
+
+        let outcome = refresh_jwt_typed_for(variant, uid)
+            .await
+            .expect("客户端持有登录态时不得联网续期");
+        assert_eq!(outcome.source, JwtRefreshSource::ClientOwned);
+        assert!(!outcome.jwt.is_empty());
     }
 }

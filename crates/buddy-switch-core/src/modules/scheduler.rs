@@ -204,6 +204,8 @@ pub async fn run_startup_maintenance() {
     for task in startup_tasks(&cfg) {
         let _ = run_scheduled_task(task).await;
     }
+    // 自动反向恢复：客户端上次因会话过期登出、而本机仍有有效材料时，写回客户端文件。
+    let _ = super::auto_restore::maybe_run().await;
 }
 
 #[cfg(test)]

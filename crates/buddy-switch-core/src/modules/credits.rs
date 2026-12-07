@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 use crate::modules::account::{account_display_name, build_auth_headers, envelope_token_error};
-use crate::modules::config::{http_request, load_checkin_config, now_ms, WORKBUDDY_API_ENDPOINT};
+use crate::modules::config::{
+    http_request_with_status, load_checkin_config, now_ms, WORKBUDDY_API_ENDPOINT,
+};
 use crate::modules::credit_usage;
 use crate::modules::refresh::{ensure_fresh_token_for, refresh_account_token_for};
 use crate::modules::region::{region_spec, Region};
@@ -320,6 +322,11 @@ fn is_success(response: &Value) -> bool {
     if !response.is_object() {
         return false;
     }
+    // HTTP 非 2xx 一律不算成功：503 + 业务码 0 不能作为「凭据可用」的证据
+    // （评审 P2，2026-12-07）。没有状态标记的响应（测试 / 合成）保持业务判据。
+    if http_status_of(response).is_some_and(|status| !(200..300).contains(&status)) {
+        return false;
+    }
     match response_code(response) {
         Some(0) | Some(200) => true,
         Some(_) => false,
@@ -333,9 +340,15 @@ fn is_success(response: &Value) -> bool {
 
 fn is_unauthorized(response: &Value) -> bool {
     let code = response_code(response).unwrap_or(-1);
-    // 网关 WAF 10085 是客户端指纹拦截，不是 token 过期；刷新无效。
+    // 业务例外优先：网关 WAF 10085 是客户端指纹拦截，不是 token 过期；刷新无效。
+    // 网关可能用 401/403 包装它，所以这条判断必须排在最前面。
     if code == 10085 {
         return false;
+    }
+    // HTTP 401/403 一票认定：响应体哪怕没有任何可识别字段，也必须进入恢复
+    // （评审 P2，2026-12-07）。
+    if http_status_of(response).is_some_and(|status| status == 401 || status == 403) {
+        return true;
     }
     if code == 401 || code == 403 {
         return true;
@@ -353,12 +366,43 @@ fn is_unauthorized(response: &Value) -> bool {
         .any(|keyword| message.contains(keyword))
 }
 
+/// 内部标记：本次响应对应的 **HTTP 状态码**（仅由 [`post_with_account`] 注入）。
+///
+/// 失败分类必须把「HTTP 状态」与「业务码」分开（评审 P2，2026-12-07）：
+/// 业务码 `10085` / `12153` 的数值 ≥500 却与 5xx 无关；HTTP 503 的 JSON 响应体
+/// 又可能没有 `code`。只有把状态码随响应带下来，两组判据才不会互相污染。
+const HTTP_STATUS_KEY: &str = "__httpStatus";
+
+/// 本模块注入的 HTTP 状态码（非对象 / 无标记时为 `None`）。
+fn http_status_of(response: &Value) -> Option<u16> {
+    response
+        .get(HTTP_STATUS_KEY)
+        .and_then(Value::as_u64)
+        .and_then(|status| u16::try_from(status).ok())
+}
+
 fn is_transport_error(response: &Value) -> bool {
-    response_code(response) == Some(-1)
+    // 带 HTTP 状态的是服务端响应，不是网络层错误（哪怕响应体里写了 code=-1）。
+    response.get(HTTP_STATUS_KEY).is_none()
+        && response_code(response) == Some(-1)
         && response
             .get("message")
             .and_then(Value::as_str)
             .is_some_and(|message| !message.trim().is_empty())
+}
+
+/// 暂时性失败（断网 / 429 / 上游 5xx）：**不能**作为「凭据被上游拒绝」的证据。
+///
+/// 只认 **HTTP 状态**（或真正的网络错误 `code=-1`），**不看业务码** ——
+/// `10085`（WAF 指纹拦截）/ `12153`（refresh token revoked）等业务码与
+/// 「稍后重试」无关。兜底重试遇到暂时失败时必须传播失败本身，而不是退回账号库
+/// 那份 401 让界面误报「需重新登录」（评审 P2，2026-12-07）。
+fn is_transient_failure(response: &Value) -> bool {
+    match http_status_of(response) {
+        Some(status) => status == 429 || status >= 500,
+        // 没有 HTTP 状态 = 网络层错误（或非对象响应体）。
+        None => response_code(response) == Some(-1),
+    }
 }
 
 /// 发起需要账号身份的 JSON POST 请求（CN 薄包装）。
@@ -386,6 +430,17 @@ pub async fn authenticated_post_for(
     url: &str,
     body: Value,
 ) -> Value {
+    // `__httpStatus` 只用于本模块内的失败分类，不随返回值外泄（契约：只拿到上游 JSON）。
+    strip_http_status(authenticated_post_inner(region, account, url, body).await)
+}
+
+/// [`authenticated_post_for`] 的实现本体（返回值可携带内部状态标记）。
+async fn authenticated_post_inner(
+    region: Region,
+    account: &Value,
+    url: &str,
+    body: Value,
+) -> Value {
     // 加密信封凭据短路：不发空 Bearer，也不进入刷新重试链路（上游 PR #95 的同款处理）。
     // 放在 `ensure_fresh_token_for` **之前**：信封 `refresh_token` 本来就刷不动
     // （`as_str()` 取不到值 ⇒ 刷新链路会自己报「需重新登录」），先拦住能省一次无谓请求。
@@ -404,20 +459,100 @@ pub async fn authenticated_post_for(
             .is_empty()
     {
         working_account = refresh_account_token_for(region, working_account).await;
-        response = post_with_account(&working_account, url, body).await;
+        response = post_with_account(&working_account, url, body.clone()).await;
+    }
+
+    /* ★ 穷尽恢复来源（2026-12-07 评审）：账号库与续期都失败后，再直接用
+    **认证文件里的当前会话**试一次 —— 它可能属于另一代会话，账号库未必持有。
+    探针成功才采纳进账号库；失败保持原样，由调用方按「所有来源不可用」处理。 */
+    if is_unauthorized(&response) {
+        if let Some(file_account) = auth_file_fallback_account_for(region, &working_account) {
+            let retry = post_with_account(&file_account, url, body).await;
+            // ★ **非 401 ≠ 成功**：断网（code=-1）/ 429 / 5xx 都不能作为「凭据可用」
+            //   的证据。只有请求真的成功才采纳 —— 否则会把一份没被验证过的令牌
+            //   写回账号库，还顺手清掉失败标记（评审 P2，2026-12-07）。
+            if is_success(&retry) {
+                adopt_auth_file_credentials_for(
+                    region,
+                    &file_account,
+                    working_account.get("access_token"),
+                );
+            }
+            if !is_unauthorized(&retry) {
+                return retry;
+            }
+        }
     }
 
     response
 }
 
+/// 取认证文件里「同 uid、但属于另一代」的当前会话（401 兜底的唯一入口）。
+///
+/// 同 uid 是硬约束：文件里的会话可能属于另一个账号，拿它去顶这次请求等于替
+/// 用户切了号。同一份 `access_token` 也直接放弃 —— 重试只会再 401 一次。
+fn auth_file_fallback_account_for(region: Region, working_account: &Value) -> Option<Value> {
+    let file_account = crate::modules::auth_file::import_from_auth_file_for(region)?;
+    let same_uid = file_account.get("uid") == working_account.get("uid");
+    let different_token = file_account.get("access_token") != working_account.get("access_token");
+    (same_uid && different_token).then_some(file_account)
+}
+
+/// 已用真实请求证明认证文件会话可用 ⇒ 把**验证过的那一份**写回账号库。
+///
+/// - **不重新读认证文件**：等待请求期间文件可能已换代，重读会采纳一份没验证过的材料；
+/// - `expected_access_token` 是发起兜底时账号库里的那一代：等待期间若被并发刷新推进，
+///   写入会被放弃（见 [`crate::modules::refresh::adopt_verified_credentials_for`]）。
+///
+/// 调用方**必须**先确认请求成功：本函数不看响应，写回会清掉失败标记。
+fn adopt_auth_file_credentials_for(
+    region: Region,
+    file_account: &Value,
+    expected_access_token: Option<&Value>,
+) {
+    if let Some(uid) = file_account.get("uid").and_then(Value::as_str) {
+        let _ = crate::modules::refresh::adopt_verified_credentials_for(
+            region,
+            uid,
+            file_account,
+            expected_access_token,
+        );
+    }
+}
+
 async fn post_with_account(account: &Value, url: &str, body: Value) -> Value {
     let headers = resource_auth_headers(account, request_origin(url));
-    let response = http_request(url, "POST", Some(body.clone()), Some(&headers)).await;
+    let response = post_json_with_status(url, body.clone(), &headers).await;
     if is_transport_error(&response) {
-        http_request(url, "POST", Some(body), Some(&headers)).await
+        post_json_with_status(url, body, &headers).await
     } else {
         response
     }
+}
+
+/// 发一次请求并把 **HTTP 状态码**随响应带下来（见 [`HTTP_STATUS_KEY`]）。
+///
+/// 只有对象响应才注入标记；成功分支的 JSON 多一个内部键不影响现有解析
+/// （`normalized_new_resources` / `parse_page` 都按需取字段）。
+async fn post_json_with_status(
+    url: &str,
+    body: Value,
+    headers: &std::collections::HashMap<String, String>,
+) -> Value {
+    let (status, mut response) =
+        http_request_with_status(url, "POST", Some(body), Some(headers)).await;
+    if let (Some(status), Some(object)) = (status, response.as_object_mut()) {
+        object.insert(HTTP_STATUS_KEY.to_string(), json!(status));
+    }
+    response
+}
+
+/// 去掉内部 HTTP 状态标记，保持对调用方的返回值契约不变。
+fn strip_http_status(mut response: Value) -> Value {
+    if let Some(object) = response.as_object_mut() {
+        object.remove(HTTP_STATUS_KEY);
+    }
+    response
 }
 
 fn request_origin(url: &str) -> &'static str {
@@ -590,6 +725,21 @@ async fn fetch_new_resource_responses(region: Region, account: &Value) -> NewRes
         free,
         refresh_attempted: true,
     }
+}
+
+/// 用**给定账号原样**请求三路新资源接口（不刷新、不轮换、不写账号库）。
+///
+/// 401 兜底专用：认证文件里的会话可能是客户端正在用的那一份，任何刷新都会破坏
+/// 「同一账号只有一个续期者」的纪律。
+async fn fetch_new_responses_with(region: Region, account: &Value) -> (Value, Value, Value) {
+    let summary_url = new_resource_url_for(region, account, RESOURCE_SUMMARY_PATH);
+    let paid_url = new_resource_url_for(region, account, RESOURCE_PAID_PACKAGES_PATH);
+    let free_url = new_resource_url_for(region, account, RESOURCE_FREE_PACKAGES_PATH);
+    tokio::join!(
+        post_with_account(account, &summary_url, json!({})),
+        post_with_account(account, &paid_url, paid_packages_body()),
+        post_with_account(account, &free_url, free_packages_body()),
+    )
 }
 
 async fn fetch_legacy_user_resource_for(region: Region, account: &Value) -> Value {
@@ -793,6 +943,9 @@ pub async fn get_credit_expiry_for(region: Region, account: &Value) -> Value {
     let account_id = account.get("id").cloned().unwrap_or(Value::Null);
     let now = now_ms();
     let responses = fetch_new_resource_responses(region, account).await;
+    let new_api_unauthorized = is_unauthorized(&responses.summary)
+        && is_unauthorized(&responses.paid)
+        && is_unauthorized(&responses.free);
     if let Some(resources) =
         normalized_new_resources(&responses.summary, &responses.paid, &responses.free, now)
     {
@@ -823,6 +976,60 @@ pub async fn get_credit_expiry_for(region: Region, account: &Value) -> Value {
             .collect();
         return credit_result(account, resources, now);
     }
+
+    /* ★ 401 兜底（2026-12-07 评审）：账号库凭据失效、而**认证文件里的当前会话
+    仍然有效**时，积分页不能直接报 401。与 `authenticated_post_for` 同一条链路：
+    只在三路新接口 / 旧接口都判未授权时尝试；命中同 uid 的另一代会话才重试。
+    重试**不刷新、不轮换**（那是客户端的会话），且只有请求成功才采纳进账号库。 */
+    if is_unauthorized(&response) || new_api_unauthorized {
+        if let Some(file_account) = auth_file_fallback_account_for(region, &fallback_account) {
+            let (summary, paid, free) = fetch_new_responses_with(region, &file_account).await;
+            if let Some(resources) = normalized_new_resources(&summary, &paid, &free, now) {
+                adopt_auth_file_credentials_for(
+                    region,
+                    &file_account,
+                    fallback_account.get("access_token"),
+                );
+                return credit_result(account, resources, now);
+            }
+            let retry = fetch_legacy_user_resource_for(region, &file_account).await;
+            if is_success(&retry) && has_resource_accounts(&retry) {
+                adopt_auth_file_credentials_for(
+                    region,
+                    &file_account,
+                    fallback_account.get("access_token"),
+                );
+                let resources = resource_accounts(&retry)
+                    .into_iter()
+                    .map(|resource| resource_summary(resource, now))
+                    .collect();
+                return credit_result(account, resources, now);
+            }
+            /* ★ 备用会话**没有被证明失效**：它遇到的断网 / 429 / 5xx 必须原样传播，
+            不能吞掉后退回账号库那份 401（评审 P2，2026-12-07）。 */
+            if is_transient_failure(&retry) {
+                return json!({
+                    "ok": false,
+                    "accountId": account_id,
+                    "accountName": account_display_name(account),
+                    "error": format!("{}（暂时失败，可稍后重试）", response_error(&retry)),
+                });
+            }
+            let transient_new_api = [&summary, &paid, &free]
+                .into_iter()
+                .find(|candidate| is_transient_failure(candidate));
+            if let Some(transient) = transient_new_api {
+                // 新接口有暂时失败、旧接口又是 401：同样不能断言备用会话失效。
+                return json!({
+                    "ok": false,
+                    "accountId": account_id,
+                    "accountName": account_display_name(account),
+                    "error": format!("{}（暂时失败，可稍后重试）", response_error(transient)),
+                });
+            }
+        }
+    }
+
     json!({
         "ok": false,
         "accountId": account_id,
@@ -834,6 +1041,65 @@ pub async fn get_credit_expiry_for(region: Region, account: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ★ 成功 / 鉴权判据也必须结合 HTTP 状态（评审 P2，2026-12-07）：
+    /// HTTP 503 + 业务码 0 不得当成功（更不能据此采纳凭据）；HTTP 401 +
+    /// 无可识别字段的 JSON 必须进入恢复；10085 等业务例外保留。
+    #[test]
+    fn success_and_auth_checks_use_http_status_with_business_exceptions() {
+        // HTTP 503 + code=0（甚至带 data）：不是成功，也不是鉴权失败。
+        let unavailable = json!({HTTP_STATUS_KEY: 503, "code": 0, "data": {}});
+        assert!(!is_success(&unavailable));
+        assert!(!is_unauthorized(&unavailable));
+        assert!(is_transient_failure(&unavailable));
+
+        // HTTP 401 + 无任何可识别字段：必须进入恢复。
+        let unauthorized = json!({HTTP_STATUS_KEY: 401, "payload": "x"});
+        assert!(!is_success(&unauthorized));
+        assert!(is_unauthorized(&unauthorized));
+
+        // 业务例外：10085（WAF）即使被网关用 401/403 包装，也不是 token 失效。
+        let waf = json!({HTTP_STATUS_KEY: 401, "code": 10085});
+        assert!(!is_unauthorized(&waf));
+
+        // 正常 2xx + code=0 仍算成功；HTTP 200 + 业务码 401 仍判鉴权失败。
+        assert!(is_success(
+            &json!({HTTP_STATUS_KEY: 200, "code": 0, "data": {}})
+        ));
+        assert!(is_unauthorized(&json!({HTTP_STATUS_KEY: 200, "code": 401})));
+
+        // 无状态标记的合成响应保持业务判据（测试 / 旧路径）。
+        assert!(is_success(&json!({"code": 0})));
+    }
+
+    /// ★ 暂时性失败只认 **HTTP 状态** 或真正的网络错误；业务码 ≥500 不算
+    /// （评审 P2，2026-12-07）：`10085`（WAF）/ `12153`（RT revoked）不是 5xx；
+    /// HTTP 503 即使响应体没有 `code`，也必须判暂时失败。
+    #[test]
+    fn transient_failures_separate_http_status_from_business_codes() {
+        // HTTP 5xx / 429：无论业务码是什么，都是暂时失败。
+        assert!(is_transient_failure(
+            &json!({HTTP_STATUS_KEY: 503, "code": 10085})
+        ));
+        assert!(is_transient_failure(
+            &json!({HTTP_STATUS_KEY: 500, "message": "oops"})
+        ));
+        assert!(is_transient_failure(&json!({HTTP_STATUS_KEY: 429})));
+        // 网络层错误（没有 HTTP 状态）。
+        assert!(is_transient_failure(
+            &json!({"code": -1, "message": "connection reset"})
+        ));
+        // 业务码 ≥500 但 HTTP 正常 / 未授权：都不是暂时失败。
+        assert!(!is_transient_failure(
+            &json!({HTTP_STATUS_KEY: 200, "code": 12153})
+        ));
+        assert!(!is_transient_failure(
+            &json!({HTTP_STATUS_KEY: 401, "code": 12153})
+        ));
+        assert!(!is_transient_failure(&json!({"code": 503})));
+        assert!(!is_transient_failure(&json!({"code": 10085})));
+        assert!(!is_transient_failure(&json!({"code": 0, "data": {}})));
+    }
 
     /// 回归上游 issue #94：信封凭据在 `authenticated_post_for` **入口**短路，
     /// 不发空 `Bearer`，也不进入刷新重试链路。

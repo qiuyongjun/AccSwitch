@@ -50,6 +50,10 @@ mv dist dist.old.$$ && npm run build:fast
 构建脚本通过 `TAURI_SIGNING_PRIVATE_KEY` 注入。**正式发布走 CI**：先 `node scripts/stamp-version.mjs`
 盖戳并提交，再推 `v<版本>` tag（tag 是版本唯一真相）；下面是本地验证/手工打包步骤：
 
+> ⚠️ **发布前提**：只给 `pr-check` 已通过的提交打 tag。`pr-check.yml` 现在监听
+> `push` 到 `main` / `dev`，但 **tag 不会触发它** —— 给一个从未推送、或校验未过的
+> 提交打 tag，`build.yml` 仍会照常出包。打 tag 前先确认该提交的 pr-check 为绿。
+
 1. `npm run build:app:release` 生成 `.app.tar.gz` + `.sig`（Windows NSIS 构建会额外生成当前版本的 `*_x64-setup.exe` + `.exe.sig`）。CI 会先清掉 `target/**/release/bundle`，避免 cargo cache 把旧安装包带进 Release。
 2. macOS：`UPDATE_OS=macos UPDATE_ARCH=aarch64 sh scripts/gen-update-json.sh` 生成 `latest-macos-aarch64.json`；Intel 用 `UPDATE_ARCH=x86_64`
 3. Windows：`UPDATE_OS=windows UPDATE_ARCH=x86_64 sh scripts/gen-update-json.sh` 生成 `latest-windows-x86_64.json`

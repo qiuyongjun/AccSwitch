@@ -12,13 +12,19 @@
 //!
 //! ## 两条**零回归**前提（改动这里前务必先读）
 //!
-//! 1. **旧文件升级**：本文件缺失 / 为空 / 解析失败时，[`TraeApiKeyStore::load`] 会回落
+//! 1. **旧文件升级**：本文件**缺失**（首次升级）时，[`TraeApiKeyStore::load`] 会回落
 //!    读取 `settings.json` 的 `apiKey`（字符串），合成一条 legacy 记录
 //!    （`id = "legacy"`，`name = "旧版 Key（升级迁移）"`）。
 //!    **`variant` 必须是 [`TraeVariant::default`]（= TraeWork）**：升级前的网关只从
 //!    TraeWork 池选号（`account::entries()` = `entries_for(TraeWork)`），legacy Key 归
 //!    TraeWork 才能让升级前后路由到同一个池、行为逐字节一致。若归到别的变体，
 //!    老用户升级后所有调用会撞上「另一个池为空」。
+//!
+//!    ⚠️ 回落**只认「文件不存在」**：文件存在时（哪怕是空数组 `[]`，哪怕解析失败）
+//!    一律以文件为准。否则「吊销并删除最后一把 legacy Key」会把台账写成 `[]`，
+//!    下一次 `load()` 又从 `settings.json` 合成一把**未吊销**的旧 Key —— 已删除的
+//!    密钥复活（2026-12-07 评审 P1）。解析失败同样不回落：损坏的台账不能变成
+//!    「旧 Key 有效」，必须让鉴权失败。
 //! 2. **不改写用户文件**：兼容读 `settings.json` 的 `apiKey`，但**绝不**删除或改写它
 //!    （[`super::super::trae::settings`] 的 `apiKey` 字段保留为兼容读）。
 //!    惰性物化（create / revoke / delete 时连同 legacy 一并落盘）保证「新建一把 Key」
@@ -276,22 +282,36 @@ impl TraeApiKeyStore {
         })
     }
 
+    /// 读取台账文件的原始状态。
+    ///
+    /// - `Ok(Some(records))`：文件存在且解析成功 —— **空数组也是权威状态**（用户删光了 Key）。
+    /// - `Ok(None)`：文件不存在 —— 首次运行 / 升级迁移，可合成 legacy 记录。
+    /// - `Err`：文件存在但读不出 / 解析失败 —— 调用方必须拒绝鉴权，不得回落。
+    fn read_ledger(&self) -> Result<Option<Vec<TraeApiKeyRecord>>, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => serde_json::from_str::<Vec<TraeApiKeyRecord>>(&text)
+                .map(Some)
+                .map_err(|error| format!("解析 {} 失败: {error}", self.path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("读取 {} 失败: {error}", self.path.display())),
+        }
+    }
+
     /// 读取 Key 列表。
     ///
-    /// 先读 `api_gateway_keys.json`；**若文件缺失 / 为空 / 解析失败**，
-    /// 回落 `settings::load().api_key` 合成一条 legacy 记录（`variant = TraeWork`）。
-    /// 调用方无法绕过回落——这保证了多 Key 化不会让老用户升级后全量 401。
+    /// **只有台账文件不存在时**才回落 `settings::load().api_key` 合成一条 legacy 记录
+    /// （升级迁移），保证多 Key 化不会让老用户升级后全量 401。
+    ///
+    /// 文件存在时以文件为准：`[]` = 用户已删光（不得复活旧 Key）；解析失败 = 返回空列表，
+    /// 调用方（[`Self::verify`]）因此拒绝全部鉴权 —— 损坏的台账不能被当成「旧 Key 有效」。
     pub fn load(&self) -> Vec<TraeApiKeyRecord> {
-        let records: Vec<TraeApiKeyRecord> = match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str::<Vec<TraeApiKeyRecord>>(&text).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-        if !records.is_empty() {
-            return records;
-        }
-        match Self::legacy_record() {
-            Some(record) => vec![record],
-            None => Vec::new(),
+        match self.read_ledger() {
+            Ok(Some(records)) => records,
+            Ok(None) => Self::legacy_record().into_iter().collect(),
+            Err(error) => {
+                eprintln!("[trae-gateway] API Key 台账不可用，拒绝全部鉴权: {error}");
+                Vec::new()
+            }
         }
     }
 
@@ -435,7 +455,8 @@ impl TraeApiKeyStore {
     /// 与 WorkBuddy 侧 [`crate::apikey::ApiKeyStore::restore`] **同构同语义**：
     /// 只接受**已吊销**的 Key；不存在 / 未吊销一律 `Err`（静默成功会让用户误判状态）。
     ///
-    /// ⚠️ 与 `delete` 一样走 `load()`：若台账为空则拿到的是**合成的 legacy 记录**。
+    /// ⚠️ 与 `delete` 一样走 `load()`：若台账**文件缺失**则拿到的是**合成的 legacy 记录**
+    /// （文件存在时以文件为准，空数组就是空）。
     /// legacy 记录 `revoked_at == None` ⇒ 对它调 `restore` 必然落到「未吊销」，**不会**
     /// 顺手把 legacy 物化落盘（`save` 只在通过闸门之后才执行）—— 这是刻意的：
     /// 一次失败的读操作不该改写用户的文件。
@@ -702,6 +723,75 @@ mod tests {
             .list()
             .iter()
             .any(|record| record.id == "legacy" && record.is_revoked()));
+    }
+
+    /// ★★ 吊销并**删除**最后一把 legacy Key 后，旧 Key 不得复活（2026-12-07 评审 P1）。
+    ///
+    /// 复活路径：`delete` 把台账写成 `[]` → 旧 `load()` 见「空」回落 `settings.json` →
+    /// 又合成一把 `revoked_at = None` 的 legacy 记录 ⇒ 已删除的 Key 重新可用。
+    /// 修复后「空数组」是权威状态；同一实例与重启（新实例）都必须拒绝。
+    #[test]
+    fn deleting_the_last_legacy_key_does_not_resurrect_it() {
+        let (guard, store) = isolated("legacy-delete");
+        let legacy_key = "sk-trae-dddddddddddddddddddddddddddddddd";
+        write_settings_api_key(&guard.home, legacy_key);
+        assert!(
+            store.verify(legacy_key).is_some(),
+            "前置：legacy Key 应可用"
+        );
+
+        store.revoke("legacy").expect("吊销 legacy 记录");
+        store.delete("legacy").expect("删除 legacy 记录");
+        assert!(store.list().is_empty(), "台账应为空数组");
+        assert_eq!(
+            std::fs::read_to_string(store.path()).unwrap().trim(),
+            "[]",
+            "删除最后一把 Key 后落盘必须是空数组（不是文件缺失）"
+        );
+
+        assert!(
+            store.verify(legacy_key).is_none(),
+            "删除后旧 Key 必须失效（不得从 settings.apiKey 复活）"
+        );
+        // 模拟重启：新实例读同一份台账，结论必须一致。
+        let restarted = TraeApiKeyStore::new(store.path().to_path_buf());
+        assert!(
+            restarted.verify(legacy_key).is_none(),
+            "重启后旧 Key 仍必须失效"
+        );
+        assert!(restarted.list().is_empty(), "重启后台账仍应为空");
+    }
+
+    /// 空数组是权威状态：即使 `settings.apiKey` 还在，也不得回落。
+    #[test]
+    fn empty_ledger_file_is_authoritative_over_settings_api_key() {
+        let (guard, store) = isolated("legacy-empty-file");
+        let legacy_key = "sk-trae-ffffffffffffffffffffffffffffffff";
+        write_settings_api_key(&guard.home, legacy_key);
+        std::fs::write(store.path(), "[]").unwrap();
+
+        assert!(store.verify(legacy_key).is_none(), "空台账不得回落旧 Key");
+        assert!(store.list().is_empty());
+    }
+
+    /// 损坏的台账必须**拒绝鉴权**，而不是回落成「legacy 有效」。
+    #[test]
+    fn corrupt_ledger_rejects_auth_instead_of_falling_back() {
+        let (guard, store) = isolated("legacy-corrupt");
+        let legacy_key = "sk-trae-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        write_settings_api_key(&guard.home, legacy_key);
+        std::fs::write(store.path(), "{ not a key ledger").unwrap();
+
+        assert!(
+            store.verify(legacy_key).is_none(),
+            "损坏台账不得回落 legacy（否则损坏=旧 Key 有效）"
+        );
+        assert!(store.list().is_empty());
+        // 读路径不产生副作用：文件保持原样，便于用户手工修复。
+        assert_eq!(
+            std::fs::read_to_string(store.path()).unwrap(),
+            "{ not a key ledger"
+        );
     }
 
     #[test]

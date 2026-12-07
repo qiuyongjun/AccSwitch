@@ -522,7 +522,7 @@ export function traeMergeLegacyRegions(): Promise<TraeLegacyMergeReport> {
  * 切换前预检：目标快照的凭据与账号库是同一代吗（`trae_switch_preflight`）。
  *
  * 纯本地读，不关客户端、不写文件。`state === "stale"` 时说明快照比账号库旧，
- * 直接切换会把失效令牌写回客户端（客户端会弹「登录已失效」）；页面据此在
+ * 直接切换会恢复较旧凭据，可能需要重新登录；页面据此在
  * 统一重启确认框里给出警示，并把 `allowStaleSnapshot` 传给 {@link traeSwitchAccount}。
  */
 export function traeSwitchPreflight(
@@ -568,7 +568,7 @@ export async function traeSwitchAccount(options: {
   /**
    * 用户已确认「快照凭据比账号库旧，仍然切换」。
    *
-   * 缺省 `false`：后端在关闭客户端之前拒绝，避免把失效令牌写回客户端。
+   * 缺省 `false`：后端在关闭客户端之前拒绝，避免未经确认恢复较旧凭据。
    */
   allowStaleSnapshot?: boolean;
 }): Promise<TraeSwitchOutcome> {

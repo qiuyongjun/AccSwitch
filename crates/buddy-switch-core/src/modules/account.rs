@@ -505,6 +505,45 @@ fn has_unexpired_plain_token(acc: &Value) -> bool {
     }
 }
 
+/// 两个账号记录是否属于**同一凭据域**（缺省 / 空域视为可比，保持历史行为）。
+///
+/// 同一 uid 在 `www.codebuddy.cn` 与 `www.workbuddy.cn` 是**两套独立会话**：
+/// 域不同时，旧记录里的「未过期明文」并不代表用户刚完成的新登录更差。
+fn same_credential_domain(a: &Value, b: &Value) -> bool {
+    fn normalized(value: &Value) -> Option<String> {
+        get_str(value, "domain")
+            .map(|domain| domain.trim().to_ascii_lowercase())
+            .filter(|domain| !domain.is_empty())
+    }
+    match (normalized(a), normalized(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// 旧记录是否**已被上游判定失效**。
+///
+/// 判据分两层：
+/// - **结构化**：`needs_relogin` 为真 —— 新版本认证失败时一律写这个布尔标记
+///   （`refresh::mark_auth_failure`），这是首选判据；
+/// - **兼容旧数据**：2026-12-07 之前的记录可能只有 `last_refresh_error` 文案
+///   （当时的认证失败不写布尔标记），故仍按 12153 / revoked 文案兜底。
+///
+/// 「明文未过期」不等于「会话有效」：refresh token 被吊销后，access token 可能
+/// 仍在有效期内。这类记录不能压过新采集的凭据，否则导入会静默丢掉新登录。
+/// 文案兜底只服务旧记录：新记录走结构化判据，不依赖错误文案的措辞。
+fn record_is_known_dead(record: &Value) -> bool {
+    if record.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    record
+        .get("last_refresh_error")
+        .and_then(Value::as_str)
+        .is_some_and(|reason| {
+            reason.contains("12153") || reason.to_ascii_lowercase().contains("revoked")
+        })
+}
+
 /// 按稳定身份将采集结果合并到账号列表，并返回最终持久化的账号。
 ///
 /// 非空 UID 始终优先；仅当新账号没有 UID 时，才使用真实邮箱兜底。
@@ -538,7 +577,16 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
         //
         // 命中时**整体保留**已有记录、本次采集全部丢弃：本次采集只比它多了信封，
         // 而 id / createdAt / remark / 明文凭据都只在已有记录里。
-        if is_envelope(&collected, "access_token") && has_unexpired_plain_token(existing) {
+        //
+        // ★ 两条例外：旧记录**已知失效**（needs_relogin / 12153），或**凭据域不同**
+        //   （同一 uid 在 codebuddy.cn 与 workbuddy.cn 是两套独立会话）。这两种情况下
+        //   旧记录不能代表「更好的凭据」，继续整条保留会把用户刚完成的新登录静默丢弃
+        //   —— 2026-12-07 现场：客户端重登成功、导入被丢弃，卡片一直「需重新登录」。
+        if is_envelope(&collected, "access_token")
+            && same_credential_domain(&collected, existing)
+            && !record_is_known_dead(existing)
+            && has_unexpired_plain_token(existing)
+        {
             return existing.clone();
         }
         // 展示字段兜底：新采集是信封时保留已有记录的明文展示值 ——
@@ -1705,6 +1753,100 @@ mod tests {
         );
 
         assert!(is_envelope(&saved, "access_token"));
+    }
+
+    /// ★ 旧记录**已知失效**（needs_relogin）时，信封必须接管，哪怕明文还没过期。
+    ///
+    /// 现场（2026-12-07）：客户端重登成功，但账号库旧记录的 refresh token 已被
+    /// 上游吊销（12153），「未过期明文」保护把新登录整条丢弃 ⇒ 界面一直
+    /// 「需重新登录」。可证伪：删掉 `record_is_known_dead` 条件 ⇒ 本用例红。
+    #[test]
+    fn envelope_reimport_replaces_known_dead_plain_token() {
+        let mut accounts = vec![json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "domain": "www.codebuddy.cn",
+            "access_token": "revoked-but-unexpired",
+            "refresh_token": "revoked-refresh",
+            "expiresAt": in_a_day(),
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败(code=12153): refresh token revoked",
+        })];
+        let saved = upsert_collected_account(
+            &mut accounts,
+            json!({
+                "uid": "uid-1",
+                "domain": "www.codebuddy.cn",
+                "access_token": envelope("fresh"),
+                "refresh_token": envelope("fresh-r"),
+            }),
+        );
+
+        assert!(
+            is_envelope(&saved, "access_token"),
+            "已知失效的旧记录不得压过新登录"
+        );
+        assert!(
+            saved.get("needs_relogin").is_none(),
+            "换新凭据后红标必须消失"
+        );
+        assert_eq!(saved["id"], "a-1", "本地 id 必须保留");
+    }
+
+    /// ★ 同一 uid 换到另一个凭据域（codebuddy.cn → workbuddy.cn）时，旧记录不得挡住新登录。
+    #[test]
+    fn envelope_reimport_replaces_record_from_another_credential_domain() {
+        let mut accounts = vec![json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "domain": "www.codebuddy.cn",
+            "access_token": "old-domain-plain",
+            "expiresAt": in_a_day(),
+        })];
+        let saved = upsert_collected_account(
+            &mut accounts,
+            json!({
+                "uid": "uid-1",
+                "domain": "www.workbuddy.cn",
+                "access_token": envelope("new-domain"),
+            }),
+        );
+
+        assert_eq!(saved["domain"], "www.workbuddy.cn");
+        assert!(is_envelope(&saved, "access_token"));
+    }
+
+    /// 失效判据：`needs_relogin` 与 12153 / revoked 文案都算已知失效。
+    #[test]
+    fn known_dead_record_detection_covers_flag_and_revoked_reason() {
+        assert!(record_is_known_dead(&json!({"needs_relogin": true})));
+        assert!(record_is_known_dead(
+            &json!({"last_refresh_error": "刷新失败(code=12153): revoked"})
+        ));
+        assert!(record_is_known_dead(
+            &json!({"last_refresh_error": "refresh token revoked (http 401)"})
+        ));
+        assert!(!record_is_known_dead(
+            &json!({"last_refresh_error": "网络超时"})
+        ));
+        assert!(!record_is_known_dead(&json!({"access_token": "ok"})));
+    }
+
+    /// 域比较：缺省 / 空域按「可比」处理（历史数据没有 domain 键）。
+    #[test]
+    fn credential_domain_comparison_treats_missing_as_comparable() {
+        assert!(same_credential_domain(
+            &json!({"domain": "www.codebuddy.cn"}),
+            &json!({"domain": "WWW.CODEBUDDY.CN "})
+        ));
+        assert!(!same_credential_domain(
+            &json!({"domain": "www.codebuddy.cn"}),
+            &json!({"domain": "www.workbuddy.cn"})
+        ));
+        assert!(same_credential_domain(
+            &json!({}),
+            &json!({"domain": "www.workbuddy.cn"})
+        ));
     }
 
     /// 对照：重新扫码拿到**新的明文**时，应正常替换已有的信封记录。

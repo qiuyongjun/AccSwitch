@@ -222,11 +222,43 @@ pub(crate) fn is_self_image_name(name: &str) -> bool {
 /// 精确匹配该 region 的 WorkBuddy / CodeBuddy **映像**（禁止子串命中
 /// workbuddy-switch）。国际版同时覆盖无空格映像名（`WorkBuddyAI`）与有空格
 /// 旧形态（`WorkBuddy AI`）。
+///
+/// ⚠️ 本函数只认**启动入口**的映像名（根目录 `<stem>.exe`），用于 exe 路径校验；
+/// **不要**把版本化布局的 `<stem>-app.exe` 加进来 —— 那会让「运行中进程」被持久化成
+/// 启动路径，绕过启动器的激活 / 更新流程。进程识别请用
+/// [`is_workbuddy_process_image_for`]。
 pub(crate) fn is_workbuddy_image_name_for(region: Region, name: &str) -> bool {
     let stem = image_stem(image_name_from_path_str(name));
     region_image_stems(region)
         .iter()
         .any(|stem_name| stem.eq_ignore_ascii_case(stem_name))
+}
+
+/// 进程识别用映像名：启动入口 `<stem>.exe` **或**版本化布局的 `<stem>-app.exe`。
+///
+/// WorkBuddy 5.12+ 把真正的 Electron 主体放在 `versions/<版本>/<stem>-app.exe`，
+/// 运行时映像名是 `WorkBuddy-app.exe`。只按根启动器识别会让「关闭客户端 / 判断是否
+/// 在运行」全部漏掉真实进程（2026-12-07 现场：切换时写认证文件，运行中的 daemon
+/// 检测到存储变化后自行登出并删除文件）。
+pub(crate) fn is_workbuddy_process_image_for(region: Region, name: &str) -> bool {
+    let stem = image_stem(image_name_from_path_str(name));
+    let plain = strip_versioned_app_suffix(stem);
+    region_image_stems(region)
+        .iter()
+        .any(|stem_name| plain.eq_ignore_ascii_case(stem_name))
+}
+
+/// 去掉版本化布局的 `-app` 后缀（**大小写不敏感**：Windows 映像名不区分大小写）。
+///
+/// 后缀判定用字节比较而不是 `strip_suffix`：`-App` / `-APP` 同样是客户端主体；
+/// 后缀一旦命中即为 ASCII，切片点必然在 UTF-8 边界上（不会 panic）。
+fn strip_versioned_app_suffix(stem: &str) -> &str {
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b"-app") {
+        &stem[..stem.len() - 4]
+    } else {
+        stem
+    }
 }
 
 /// CN 精确匹配 WorkBuddy / CodeBuddy 映像（旧签名，仅供单测使用）。
@@ -813,7 +845,8 @@ fn keep_windows_workbuddy_row_for(region: Region, row: &WindowsProcessRow) -> bo
     if is_crashpad_helper_name(&row.name) || is_crashpad_helper_name(file_name) {
         return false;
     }
-    is_workbuddy_image_name_for(region, &row.name) || is_workbuddy_image_name_for(region, file_name)
+    is_workbuddy_process_image_for(region, &row.name)
+        || is_workbuddy_process_image_for(region, file_name)
 }
 
 fn filter_windows_workbuddy_rows_for(
@@ -961,7 +994,23 @@ fn windows_workbuddy_process_rows_for(region: Region) -> Vec<WindowsProcessRow> 
     filter_windows_workbuddy_rows_for(region, &rows)
         .into_iter()
         .filter(|r| r.pid != self_pid)
+        .filter(is_killable_client_row)
         .collect()
+}
+
+/// 只保留**属于当前用户、可结束**的客户端进程。
+///
+/// `WorkBuddyUpdateService`（SYSTEM）会拉起一个 `WorkBuddy.exe` 子进程（session 0，
+/// 受保护、普通权限无法结束）。它不持有用户登录态，却会让「关闭客户端」永远等不到
+/// 进程消失（2026-12-07 真机现场：切回账号时因此失败）。取不到映像路径 ⇒ 视为
+/// 服务进程，跳过。版本化布局的 `<stem>-app.exe` 是真正的客户端主体，总是保留。
+#[cfg(target_os = "windows")]
+fn is_killable_client_row(row: &WindowsProcessRow) -> bool {
+    let stem = image_stem(image_name_from_path_str(&row.name));
+    if strip_versioned_app_suffix(stem) != stem {
+        return true;
+    }
+    win_proc::image_path(row.pid).is_some()
 }
 
 /// Windows：**一次**全量原生枚举当前所有进程（PID + 映像名）。
@@ -2641,9 +2690,11 @@ pub fn focus_workbuddy_for(region: Region) -> Result<(), String> {
 fn focus_workbuddy_windows_for(region: Region) -> Result<(), String> {
     // 用**映像名**（[`region_image_stems`]，非产品名）匹配进程：国际版映像无空格
     // （`WorkBuddyAI`），拿产品名（`WorkBuddy AI`）会匹配不到。
+    // 版本化布局（5.12+）的 Electron 主体是 `<stem>-app.exe`，必须一并枚举，
+    // 否则窗口在 `WorkBuddy-app` 进程里、按启动器名一个也找不到。
     let names = region_image_stems(region)
         .iter()
-        .map(|stem| format!("'{stem}'"))
+        .flat_map(|stem| [format!("'{stem}'"), format!("'{stem}-app'")])
         .collect::<Vec<_>>()
         .join(",");
     let script = format!(
@@ -2755,6 +2806,49 @@ mod tests {
             Region::Global,
             "workbuddy-switch.exe"
         ));
+    }
+
+    /// 版本化布局（5.12+）：进程识别必须覆盖 `<stem>-app.exe`，但**启动路径**
+    /// 仍只认根入口（否则会把 Electron 主体持久化成启动 exe，绕过启动器）。
+    #[test]
+    fn versioned_app_image_is_process_matched_but_not_a_launch_exe() {
+        assert!(is_workbuddy_process_image_for(
+            Region::Cn,
+            "WorkBuddy-app.exe"
+        ));
+        assert!(is_workbuddy_process_image_for(Region::Cn, "CodeBuddy-app"));
+        assert!(is_workbuddy_process_image_for(
+            Region::Cn,
+            r"C:\Program Files\WorkBuddy\versions\5.12.3\WorkBuddy-app.exe"
+        ));
+        assert!(is_workbuddy_process_image_for(
+            Region::Global,
+            "WorkBuddyAI-app.exe"
+        ));
+        // Windows 映像名大小写不敏感：`-App` / `-APP` 同样识别为客户端主体。
+        assert!(is_workbuddy_process_image_for(
+            Region::Cn,
+            "WorkBuddy-App.exe"
+        ));
+        assert!(is_workbuddy_process_image_for(
+            Region::Cn,
+            "WorkBuddy-APP.exe"
+        ));
+        // 地区仍然严格：国内版 `-app` 不得被国际版匹配。
+        assert!(!is_workbuddy_process_image_for(
+            Region::Global,
+            "WorkBuddy-app.exe"
+        ));
+        assert!(!is_workbuddy_process_image_for(
+            Region::Cn,
+            "WorkBuddyUpdateService.exe"
+        ));
+        // 启动入口判据保持不变：`-app` 不能作为启动 exe 被选中。
+        assert!(!is_workbuddy_image_name_for(
+            Region::Cn,
+            "WorkBuddy-app.exe"
+        ));
+        assert!(is_workbuddy_image_name_for(Region::Cn, "WorkBuddy.exe"));
     }
 
     #[test]

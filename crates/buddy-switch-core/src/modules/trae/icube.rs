@@ -892,6 +892,77 @@ pub(crate) fn device_secret_for(variant: TraeVariant) -> Result<DeviceSecret, Ic
     )
 }
 
+/// 从**指定目录**（快照 / 实时目录）取设备身份 + 凭证（续期签名用）。
+///
+/// ## 为什么需要它（评审 P2，2026-12-07）
+///
+/// [`device_secret_by_device_id`] 只在**客户端实时目录**里找私钥。快照里保存的
+/// 设备凭证在客户端换过设备身份后，实时目录里可能**已经没有那一条**了：
+/// 此时续期材料完整（快照里 JWT + RT + 私钥齐全），却因为取不到私钥而失败。
+/// 候选来源明确是快照时，应当**从快照目录本身**取钥。
+///
+/// - `Some(id)`：目录里必须有绑定该 id 的条目，否则 [`IcubeError::DeviceIdentityMismatch`]
+///   （不拿同目录里别的设备顶替 —— 签名会被上游拒）；
+/// - `None`：取该目录里的第一条 `icube-dc`（来源目录自己的设备，比全局猜更可信）。
+pub(crate) fn device_secret_in_dir(
+    dir: &std::path::Path,
+    variant: TraeVariant,
+    device_id: Option<&str>,
+) -> Result<DeviceSecret, IcubeError> {
+    let snapshot = load_storage_from_dir(dir, variant)?;
+    let wanted = device_id.map(str::trim).filter(|id| !id.is_empty());
+    let mut first: Option<(String, String)> = None;
+    for (key, value) in &snapshot.object {
+        let Some(found_id) = key.strip_prefix(ICUBE_DC_PREFIX) else {
+            continue;
+        };
+        let Some(b64) = value.as_str() else {
+            continue;
+        };
+        match wanted {
+            Some(wanted) => {
+                if found_id == wanted {
+                    return secret_from_dir_entry(&snapshot, variant, found_id, b64);
+                }
+            }
+            None => {
+                if first.is_none() {
+                    first = Some((found_id.to_string(), b64.to_string()));
+                }
+            }
+        }
+    }
+    match first {
+        Some((found_id, b64)) => secret_from_dir_entry(&snapshot, variant, &found_id, &b64),
+        None => Err(match wanted {
+            // 列表里不能出现设备 id 原文（模块头脱敏红线）。
+            Some(wanted) => IcubeError::DeviceIdentityMismatch(format!(
+                "请求 {}，该目录内没有绑定它的设备凭证",
+                store::mask(wanted)
+            )),
+            None => IcubeError::DeviceIdentityMissing,
+        }),
+    }
+}
+
+/// 解一条 `icube-dc` 条目 → 同源的设备身份 + 凭证。
+fn secret_from_dir_entry(
+    snapshot: &StorageSnapshot,
+    variant: TraeVariant,
+    device_id: &str,
+    b64: &str,
+) -> Result<DeviceSecret, IcubeError> {
+    let plain = tc_decrypt(b64, TcMode::Aes)?;
+    secret_from_plain(
+        &plain,
+        variant,
+        device_id,
+        &snapshot.machine_id,
+        &snapshot.app_version,
+        &snapshot.source_app,
+    )
+}
+
 /// 该变体**哪个候选目录装着登录态**（凭据副本，供导入侧定位来源）。
 ///
 /// ## 为什么需要它
@@ -2037,6 +2108,45 @@ mod tests {
         let error = device_secret_by_device_id(variant, "99998888777766665")
             .expect_err("没有任何 icube-dc 条目时必须报缺失");
         assert_eq!(error.kind(), "deviceIdentityMissing");
+    }
+
+    /// ★ 快照私钥可能**只在快照目录**里：按来源目录取钥必须成功，
+    /// 而全局（实时候选目录）查找找不到它（评审 P2，2026-12-07）。
+    ///
+    /// 可证伪：把 `device_secret_in_dir` 改成走全局查找 ⇒ 第一条断言红；
+    /// 请求不存在的 id 时若拿同目录别的设备顶替 ⇒ 第三条断言红。
+    #[test]
+    fn device_secret_in_dir_reads_the_key_from_the_given_directory() {
+        let _env = TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let dir =
+            std::env::temp_dir().join(format!("trae-device-dir-{}", uuid::Uuid::new_v4().simple()));
+        let storage_dir = dir.join("User").join("globalStorage");
+        std::fs::create_dir_all(&storage_dir).expect("目录应能创建");
+        let mut storage = serde_json::Map::new();
+        storage.insert(
+            format!("{ICUBE_DC_PREFIX}dev-snapshot"),
+            serde_json::json!(synthetic_device_envelope()),
+        );
+        std::fs::write(
+            storage_dir.join("storage.json"),
+            serde_json::to_vec(&Value::Object(storage)).unwrap(),
+        )
+        .expect("storage.json 应能写入");
+
+        // 全局查找（只扫实时候选目录）找不到 —— 这正是需要按来源目录取钥的原因。
+        assert!(device_secret_by_device_id(variant, "dev-snapshot").is_err());
+        // 按来源目录精确取：成功，且身份 / 凭证同源。
+        let secret = device_secret_in_dir(&dir, variant, Some("dev-snapshot"))
+            .expect("来源目录里应能取到设备凭证");
+        assert_eq!(secret.credential.device_id, "dev-snapshot");
+        assert_eq!(secret.identity.device_id, "dev-snapshot");
+        // 请求别的设备 id ⇒ 必须报错，不拿同目录其它设备顶替。
+        assert!(device_secret_in_dir(&dir, variant, Some("dev-other")).is_err());
+        // 不指定 id ⇒ 用该目录里的那一条。
+        assert!(device_secret_in_dir(&dir, variant, None).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ★ issue #136：目录在、`storage.json` 不在 —— 必须报 `storageMissing`，

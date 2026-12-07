@@ -671,19 +671,23 @@ where
         }
 
         let mut result = claim_with_retry(&jwt_value, &device_entry, options.retry).await;
-        /* ★ 令牌被提前吊销（401 / 业务码 1001）⇒ 强制续期一次再试。
+        /* ★ 令牌被提前吊销（401 / 业务码 1001）⇒ **穷尽本机全部来源**后再判死。
         与 `ensure_jwt_for` 不同：这里不看 `exp` —— 上游可能因风控 / 会话作废，
-        让一个「还没到期」的 JWT 失效。续期失败才沿用原结果去分类（此时才提示重新登录）。 */
-        if !result.ok
-            && (result.http_status == 401 || result.code == Some(1001))
-            && account::find_for(variant, uid)
-                .and_then(|account| account.refresh_token)
-                .filter(|token| !token.is_empty())
-                .is_some()
-        {
-            if let Ok(fresh) = account::refresh_jwt_for(variant, uid).await {
-                jwt_value = fresh;
-                result = claim_with_retry(&jwt_value, &device_entry, options.retry).await;
+        让一个「还没到期」的 JWT 失效。恢复失败才沿用原结果去分类（此时才提示重新登录）。
+        ★ 恢复若因**暂时性**原因失败（断网 / 限频 / 上游 5xx），不得把原来的 401
+        继承成永久 `SessionDead` —— 那会把一次网络抖动写成「必须重新登录」。
+        评审 P2（2026-12-07）：显式保留暂时失败分类，交给下一次运行重试。 */
+        let mut recovery_transient: Option<String> = None;
+        if !result.ok && (result.http_status == 401 || result.code == Some(1001)) {
+            match account::recover_jwt_exhaustive_for(variant, uid).await {
+                Ok(outcome) => {
+                    jwt_value = outcome.jwt;
+                    result = claim_with_retry(&jwt_value, &device_entry, options.retry).await;
+                }
+                Err(account::JwtRefreshFailure::Transient(message)) => {
+                    recovery_transient = Some(message);
+                }
+                Err(account::JwtRefreshFailure::Unrecoverable(_)) => {}
             }
         }
 
@@ -713,6 +717,12 @@ where
                 let _ = credits::append_history_for(variant, uid, credits_value, credits_value);
             }
             report.total_ok += 1;
+        } else if let Some(message) = recovery_transient {
+            /* 恢复暂时失败（断网 / 限频 / 上游 5xx）：原 401 不能直接按永久失效
+            分类 —— 保留暂时性语义，不写 `SessionDead`，下一轮仍会重试。 */
+            result.message = format!("凭据暂时无法恢复（{message}）；本次不判定失效，稍后重试");
+            outcome.message = result.message.clone();
+            report.failed += 1;
         } else {
             // ★ issue #108：分类必须带 body（作废标记优先于状态码），
             //   并记下「这次判定所依据的 JWT `exp`」，让凭据更新后该记录自动失效。

@@ -75,6 +75,7 @@ import {
 import { displayText } from "@/lib/display-text";
 import { formatDate } from "@/lib/format";
 import { useT } from "@/lib/i18n";
+import { refreshCachesAfterImport } from "@/lib/refresh-after-import";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { SCOPES, type Scope } from "@/lib/scope";
 import type { AutoBackupEntry, ImportPreviewScopeRow } from "@/lib/types";
@@ -242,60 +243,67 @@ export function BackupSection() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /* ---- 各作用域条目数（驱动勾选旁的数字与预估；§3.10 第 1 条：不写死）---- */
-  useEffect(() => {
-    let cancelled = false;
+  /* ---- 各作用域条目数（驱动勾选旁的数字与预估；§3.10 第 1 条：不写死）----
+     导入 / 恢复写库后会再调一次：导出口径与勾选旁的数字必须立即反映新数据。
+     序号保证「卸载后迟到的响应」与「新一轮请求」都不会覆盖当前结果。 */
+  const statsSeq = useRef(0);
+  const loadStats = useCallback(async () => {
+    const seq = ++statsSeq.current;
     setStatsLoading(true);
-    void Promise.all([
-      api
-        .getAccounts("cn")
-        .then((r) => r.accounts.length)
-        .catch(() => 0),
-      api
-        .getAccounts("global")
-        .then((r) => r.accounts.length)
-        .catch(() => 0),
-      api
-        .getTraeAccounts("cn")
-        .then((r) => r.total)
-        .catch(() => 0),
-      api
-        .getTraeAccounts("global")
-        .then((r) => r.total)
-        .catch(() => 0),
-      api
-        .getQoderAccounts("qoder-cn")
-        .then((r) => r.accounts.length)
-        .catch(() => 0),
-      api
-        .getQoderAccounts("qoder-global")
-        .then((r) => r.accounts.length)
-        .catch(() => 0),
-    ])
-      .then(([wbCn, wbGlobal, traeCn, traeGlobal, qoderCn, qoderGlobal]) => {
-        if (cancelled) return;
-        setStats({
-          "wb-cn": { accounts: wbCn, config: CONFIG_SECTIONS_PER_SCOPE, gateway: 0 },
-          "wb-global": { accounts: wbGlobal, config: CONFIG_SECTIONS_PER_SCOPE, gateway: 0 },
-          "trae-cn": { accounts: traeCn, config: CONFIG_SECTIONS_PER_SCOPE, gateway: 0 },
-          "trae-global": { accounts: traeGlobal, config: CONFIG_SECTIONS_PER_SCOPE, gateway: 0 },
-          /* Qoder：账号数是**真实**读到的（账号库已落地）；配置与网关两个分区尚未落地
-             ⇒ 报 0 而不是编一个数。 */
-          "qoder-cn": { accounts: qoderCn, config: 0, gateway: 0 },
-          "qoder-global": { accounts: qoderGlobal, config: 0, gateway: 0 },
-        });
-        setStatsError("");
-        setStatsLoading(false);
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        setStatsError(api.asError(e));
-        setStatsLoading(false);
+    try {
+      const [wbCn, wbGlobal, traeCn, traeGlobal, qoderCn, qoderGlobal] = await Promise.all([
+        api
+          .getAccounts("cn")
+          .then((r) => r.accounts.length)
+          .catch(() => 0),
+        api
+          .getAccounts("global")
+          .then((r) => r.accounts.length)
+          .catch(() => 0),
+        api
+          .getTraeAccounts("cn")
+          .then((r) => r.total)
+          .catch(() => 0),
+        api
+          .getTraeAccounts("global")
+          .then((r) => r.total)
+          .catch(() => 0),
+        api
+          .getQoderAccounts("qoder-cn")
+          .then((r) => r.accounts.length)
+          .catch(() => 0),
+        api
+          .getQoderAccounts("qoder-global")
+          .then((r) => r.accounts.length)
+          .catch(() => 0),
+      ]);
+      if (seq !== statsSeq.current) return;
+      setStats({
+        "wb-cn": { accounts: wbCn, config: CONFIG_SECTIONS_PER_SCOPE, gateway: 0 },
+        "wb-global": { accounts: wbGlobal, config: CONFIG_SECTIONS_PER_SCOPE, gateway: 0 },
+        "trae-cn": { accounts: traeCn, config: CONFIG_SECTIONS_PER_SCOPE, gateway: 0 },
+        "trae-global": { accounts: traeGlobal, config: CONFIG_SECTIONS_PER_SCOPE, gateway: 0 },
+        /* Qoder：账号数是**真实**读到的（账号库已落地）；配置与网关两个分区尚未落地
+           ⇒ 报 0 而不是编一个数。 */
+        "qoder-cn": { accounts: qoderCn, config: 0, gateway: 0 },
+        "qoder-global": { accounts: qoderGlobal, config: 0, gateway: 0 },
       });
-    return () => {
-      cancelled = true;
-    };
+      setStatsError("");
+    } catch (e) {
+      if (seq !== statsSeq.current) return;
+      setStatsError(api.asError(e));
+    } finally {
+      if (seq === statsSeq.current) setStatsLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void loadStats();
+    return () => {
+      // 卸载（关弹框）后迟到的统计响应一律作废。
+      statsSeq.current += 1;
+    };
+  }, [loadStats]);
 
   /* ---- 自动备份配置 + 记录 ---- */
   const loadAuto = useCallback(async () => {
@@ -421,6 +429,9 @@ export function BackupSection() {
       // §7 #3：localStorage 段由前端回写（导入文件里带的应用设置）。
       applyImportedAppSettings(text);
       toast.success(t("backup.import.result.done"));
+      // 底层账号页 / 网关页一直挂载着：写库后必须主动刷新它们的缓存。
+      refreshCachesAfterImport(summary);
+      void loadStats();
       void loadAuto();
     } catch (e) {
       setImportError(api.asError(e));
@@ -457,6 +468,9 @@ export function BackupSection() {
         // 仍有失败 ⇒ 如实说明，不假装「重试成功」。
         toast.error(t("backup.import.result.retryPartial", { count: summary.failed }));
       }
+      // 重试也是真写库：成功的分区同样要反映到账号页。
+      refreshCachesAfterImport(summary);
+      void loadStats();
       void loadAuto();
     } catch (e) {
       setImportError(api.asError(e));
@@ -500,6 +514,8 @@ export function BackupSection() {
       setResult(summary);
       setPreview(null);
       toast.success(t("backup.auto.restored"));
+      refreshCachesAfterImport(summary);
+      void loadStats();
       void loadAuto();
     } catch (e) {
       toast.error(t("backup.auto.restoreFailed"), { description: api.asError(e) });

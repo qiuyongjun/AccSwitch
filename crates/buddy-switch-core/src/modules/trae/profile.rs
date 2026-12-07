@@ -41,6 +41,7 @@ use crate::modules::trae::icube;
 use crate::modules::trae::jwt;
 use crate::modules::trae::paths;
 use crate::modules::trae::platform;
+use crate::modules::trae::region::TraeRegion;
 use crate::modules::trae::store;
 use crate::modules::trae::variant::TraeVariant;
 
@@ -894,7 +895,7 @@ pub struct SwitchOptions {
     /// 用户已确认「快照凭据比账号库旧，仍然切换」。
     ///
     /// 默认 `false`：切换前会把目标快照与账号库的 JWT 到期时间比一次，
-    /// 快照更旧就**在关闭客户端之前**拒绝，避免把失效令牌写回客户端
+    /// 快照更旧就**在关闭客户端之前**拒绝，避免未经确认恢复较旧凭据
     /// （2026-12-05 真机事故的防线见 [`crate::modules::trae::credential_sync`]）。
     pub allow_stale_snapshot: bool,
 }
@@ -958,12 +959,29 @@ pub const LAST_SLOT: &str = "last";
 /// 一把进程内互斥把这几个写路径排成队；读路径（`overview` 等）不参与，避免被阻塞。
 ///
 /// ⚠️ 已在锁内的函数**不得**再调用另一个会加锁的公开入口（非可重入）：
-/// [`switch_account`] 内的自动补存走 `autosave_login_if_missing_locked`。
+/// [`switch_account`] 内的自动补存走 `autosave_login_locked`。
 pub(crate) fn profile_op_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+    profile_op_mutex()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// [`profile_op_lock`] 的**非阻塞**版本：自动反向恢复用。
+///
+/// 为什么要非阻塞：切换 / 保存会持锁做整目录复制，状态查询若在这里等锁，
+/// 界面会卡到复制结束。拿不到锁 ⇒ 本轮直接跳过（自动恢复是尽力而为，
+/// 下一轮再试），**绝不**与正在进行的切换交错写客户端目录。
+pub(crate) fn try_profile_op_lock() -> Option<MutexGuard<'static, ()>> {
+    match profile_op_mutex().try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+fn profile_op_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 /// 记录「当前活跃账号 uid」的文件（位于该变体的 `profiles` 目录下）。
@@ -998,6 +1016,64 @@ pub fn set_current_account_for(variant: TraeVariant, user_id: &str) -> Result<()
         return Err("非法的账号 ID".into());
     }
     store::atomic_write_text(&current_account_file_for(variant), user_id)
+}
+
+/// 「客户端上一次实际登录的账号」的观察记录。
+///
+/// `current_account.txt` 只在本工具切换 / 保存成功时更新 —— 用户在**官方客户端**
+/// 里手动换号 / 退出不会触碰它。自动反向恢复若只信这份记账，就可能把用户更早
+/// 用过的账号恢复回去（评审 P2，2026-12-07）。每次维护检查只要能解出客户端
+/// 登录态，就把「实际登录的是谁、观察到什么时刻」记下来；恢复时优先信这份观察。
+#[derive(Debug, Clone)]
+pub(crate) struct ClientAccountObservation {
+    pub uid: String,
+    /// 记录时刻（Unix 秒）。
+    ///
+    /// 自动恢复用它判断「客户端日志里的登出事件是否发生在这次观察**之后**」：
+    /// 之后发生 ⇒ 记账已过期（用户可能主动登出 / 换号），不能据此恢复。
+    pub observed_at: i64,
+}
+
+fn last_client_account_file_for(variant: TraeVariant) -> PathBuf {
+    paths::profiles_dir_for(variant).join("last_client_account.json")
+}
+
+/// 读「客户端实际登录过的最后一个账号」及其观察时刻。
+pub(crate) fn last_client_account_observation_for(
+    variant: TraeVariant,
+) -> Option<ClientAccountObservation> {
+    let text = std::fs::read_to_string(last_client_account_file_for(variant)).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let uid = value.get("uid").and_then(Value::as_str)?.trim().to_string();
+    if uid.is_empty() {
+        return None;
+    }
+    Some(ClientAccountObservation {
+        uid,
+        observed_at: value.get("observedAt").and_then(Value::as_i64).unwrap_or(0),
+    })
+}
+
+/// 读「客户端实际登录过的最后一个账号」（没有观察记录时为 `None`）。
+pub(crate) fn last_client_account_for(variant: TraeVariant) -> Option<String> {
+    last_client_account_observation_for(variant).map(|observation| observation.uid)
+}
+
+/// 记录一次「客户端此刻登录的是 `user_id`」的观察（尽力而为，失败静默）。
+///
+/// **每次都刷新时刻**：它代表「最后一次确认客户端登录着这个人」，
+/// 供自动恢复与客户端日志里的登出事件比对先后。
+pub(crate) fn record_last_client_account_for(variant: TraeVariant, user_id: &str) {
+    record_last_client_account_at(variant, user_id, chrono::Utc::now().timestamp());
+}
+
+/// [`record_last_client_account_for`] 的显式时刻版本（测试用同一入口）。
+pub(crate) fn record_last_client_account_at(variant: TraeVariant, user_id: &str, observed_at: i64) {
+    if !paths::safe_slot_name(user_id) {
+        return;
+    }
+    let payload = serde_json::json!({"uid": user_id, "observedAt": observed_at});
+    let _ = store::atomic_write_text(&last_client_account_file_for(variant), &payload.to_string());
 }
 
 /// 客户端**此刻实际登录**的账号 uid —— 读客户端 userData，**不读**本应用的记账文件。
@@ -1244,6 +1320,70 @@ fn snapshot_data_dir_for(variant: TraeVariant) -> Option<PathBuf> {
     platform::detect_data_dir_for(variant)
 }
 
+/// 快照工作目录（**按区域隔离**）：暂存副本与 `<slot>.prev` 都在这里。
+///
+/// ## 为什么按区域（2026-12-07 评审 P2）
+///
+/// `.prev` 是旧登录态的**完整副本**（令牌 / 设备私钥 / Cookie），而槽位名就是
+/// `user_id` —— 两个区域的 uid 空间互相独立，共用 `.snapshot-work` 时同名槽位会
+/// 互相覆盖对方的 `.prev`，删除时也无法只清本区域的副本。
+///
+/// ## 为什么删除必须清它
+///
+/// 删除账号（软删快照 / 永久删除 / 清空回收站）只清 `profiles_*` 池时，`.prev`
+/// 里的旧令牌仍留在磁盘上 —— 已删账号的凭据不应留存。
+pub(crate) fn snapshot_work_dir_for(region: TraeRegion) -> PathBuf {
+    paths::trae_dir().join(format!(".snapshot-work-{}", region.as_str()))
+}
+
+/// 删除该区域里某账号的**快照工作副本**（`<uid>.prev` 与异常退出的暂存目录）。
+///
+/// 永久删除 / 清空回收站 / 删除槽位都要调用：工作副本含旧令牌、设备私钥与 Cookie，
+/// 不随正式快照目录一起删除就会残留（2026-12-07 评审 P2）。
+pub(crate) fn remove_snapshot_work_copies_for_region(
+    region: TraeRegion,
+    user_id: &str,
+) -> Result<(), String> {
+    if !paths::safe_slot_name(user_id) {
+        return Ok(());
+    }
+    let work_dir = snapshot_work_dir_for(region);
+    let mut targets = vec![work_dir.join(format!("{user_id}.prev"))];
+    // 异常退出遗留的暂存目录同样是完整的登录态副本。名字格式为
+    // `<slot>-<32位十六进制 uuid>.staging`：必须**精确**解析前缀，
+    // 不能用 `starts_with("{uid}-")` —— `x` 会误删 `x-y` 的暂存目录。
+    if let Ok(entries) = std::fs::read_dir(&work_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(".staging") else {
+                continue;
+            };
+            let Some((prefix, suffix)) = stem.rsplit_once('-') else {
+                continue;
+            };
+            if prefix == user_id
+                && suffix.len() == 32
+                && suffix.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                targets.push(entry.path());
+            }
+        }
+    }
+    for target in targets {
+        match std::fs::remove_dir_all(&target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "删除快照工作副本失败（{}）：{error}",
+                    target.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 把客户端当前的登录态复制到指定槽位（默认变体，兼容壳）。
 pub fn backup_to_slot(slot: &str) -> Result<u64, String> {
     backup_to_slot_for(TraeVariant::default(), slot)
@@ -1254,6 +1394,15 @@ pub fn backup_to_slot(slot: &str) -> Result<u64, String> {
 /// 返回复制的文件数。客户端 userData 目录不存在时返回 `Err`——
 /// 这通常意味着 Trae 从未启动过，继续「备份」只会产出一个空快照，
 /// 让用户以为已经存过。
+///
+/// ## 原子换入（2026-12-07）
+///
+/// 直接往目标槽位逐文件复制时，中途失败会留下「半新半旧」的快照 —— 而它可能
+/// 覆盖掉一份本来有效的登录态。现在先复制到同盘的暂存目录，校验通过后再整体
+/// 换入；旧槽位在新快照就绪前**原样保留**（并留一版 `<slot>.prev`）。
+///
+/// 校验只在**源状态本身完整**时要求新副本完整（避免把开关/保存链路上刻意保存
+/// 的「未登录现场」误判为坏副本）。
 pub fn backup_to_slot_for(variant: TraeVariant, slot: &str) -> Result<u64, String> {
     if !paths::safe_slot_name(slot) {
         return Err(format!("非法的槽位名: {slot}"));
@@ -1263,12 +1412,80 @@ pub fn backup_to_slot_for(variant: TraeVariant, slot: &str) -> Result<u64, Strin
         .filter(|dir| dir.is_dir())
         .ok_or("未找到 Trae 客户端数据目录，请先启动一次 Trae 并登录")?;
     let target_root = paths::profiles_dir_for(variant).join(slot);
+    let work_dir = snapshot_work_dir_for(variant.region());
+    std::fs::create_dir_all(&work_dir).map_err(|error| format!("创建快照暂存目录失败: {error}"))?;
+    let staging = work_dir.join(format!("{slot}-{}.staging", uuid::Uuid::new_v4().simple()));
+    let _ = std::fs::remove_dir_all(&staging);
 
+    let copied = match copy_login_state_to(&source_root, &staging) {
+        Ok(count) => count,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
+    if client_state_looks_complete(&source_root) && !client_state_looks_complete(&staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("新快照不完整（缺服务端数据），已保留原快照".into());
+    }
+    // 暂存副本必须确实属于目标槽位 —— 仅当槽位是**账号库里的账号**时校验；
+    // `last`（回滚槽）与通用备份槽（`acct-*` 这类非账号标签）不适用。
+    let slot_is_known_account = slot != LAST_SLOT
+        && account::load_accounts_for(variant)
+            .accounts
+            .iter()
+            .any(|record| account::resolve_user_id(record) == slot);
+    if slot_is_known_account {
+        if let Some(uid) = client_login_uid_in(&staging, variant) {
+            if uid != slot {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(format!(
+                    "新快照的登录账号（{uid}）与槽位（{slot}）不一致，已保留原快照"
+                ));
+            }
+        }
+    }
+
+    // 旧槽位先完整挪开（保留一版），再把新副本整体换入；任何一步失败都换回来。
+    let prev = work_dir.join(format!("{slot}.prev"));
+    let _ = std::fs::remove_dir_all(&prev);
+    let had_previous = target_root.is_dir();
+    if had_previous {
+        if let Err(error) = std::fs::rename(&target_root, &prev) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("暂存旧快照失败（原快照未改动）: {error}"));
+        }
+    }
+    if let Err(error) = std::fs::rename(&staging, &target_root) {
+        if had_previous {
+            let _ = std::fs::rename(&prev, &target_root);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("换入新快照失败（已保留原快照）: {error}"));
+    }
+    // 清理同槽位其它遗留暂存（调用方持有 profile_op_lock，不存在并发写者）。
+    if let Ok(entries) = std::fs::read_dir(&work_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&format!("{slot}-")) && name.ends_with(".staging") {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    Ok(copied)
+}
+
+/// 把客户端登录态复制到**指定目录**（含 `.source` 来源标记）。
+///
+/// 快照复制**不允许**吞掉单文件失败：一份缺了 Cookies / LevelDB 的「完整」快照
+/// 换入后会顶掉本来有效的旧快照，症状正是「切完变未登录」。切换 / 保存都会先关
+/// 客户端，此时复制失败属于真异常，必须报出来（评审 P2，2026-12-07）。
+fn copy_login_state_to(source_root: &Path, target_root: &Path) -> Result<u64, String> {
     let mut copied = 0u64;
     for entry in CORE_ENTRIES {
-        copied += copy_entry(
-            &entry.resolve(&source_root),
-            &entry.resolve(&target_root),
+        copied += copy_entry_strict(
+            &entry.resolve(source_root),
+            &entry.resolve(target_root),
             entry.kind,
         )?;
     }
@@ -1276,6 +1493,52 @@ pub fn backup_to_slot_for(variant: TraeVariant, slot: &str) -> Result<u64, Strin
         return Err("未找到任何登录态文件，请确认已在 Trae 中登录".into());
     }
     store::atomic_write_text(&target_root.join(".source"), &source_root.to_string_lossy())?;
+    Ok(copied)
+}
+
+/// 快照专用复制：与 [`copy_entry`] 相同，但**单个文件**复制失败即整体报错。
+///
+/// 与 [`copy_dir_recursive`] 的宽容策略（客户端运行中可能锁文件）刻意分开：
+/// 快照链路的调用方都先关客户端，宁可让这次保存失败、保留旧快照，也不能把一份
+/// 缺件的暂存目录换入。
+fn copy_entry_strict(source: &Path, target: &Path, kind: EntryKind) -> Result<u64, String> {
+    match kind {
+        EntryKind::File => copy_entry(source, target, kind),
+        EntryKind::Dir => {
+            if !source.is_dir() {
+                return Ok(0);
+            }
+            if target.exists() {
+                std::fs::remove_dir_all(target)
+                    .map_err(|e| format!("清理目标目录 {} 失败: {e}", target.display()))?;
+            }
+            copy_dir_recursive_strict(source, target)
+        }
+    }
+}
+
+/// 递归复制目录（**严格**）：任一文件失败即返回 `Err`，不产出半份快照。
+fn copy_dir_recursive_strict(source: &Path, target: &Path) -> Result<u64, String> {
+    std::fs::create_dir_all(target).map_err(|e| format!("创建目录失败: {e}"))?;
+    let mut copied = 0u64;
+    for entry in std::fs::read_dir(source)
+        .map_err(|e| format!("读取目录 {} 失败: {e}", source.display()))?
+        .flatten()
+    {
+        let child_source = entry.path();
+        let child_target = target.join(entry.file_name());
+        if child_source.is_dir() {
+            copied += copy_dir_recursive_strict(&child_source, &child_target)?;
+        } else {
+            std::fs::copy(&child_source, &child_target).map_err(|e| {
+                format!(
+                    "复制快照文件 {} 失败: {e}（请确认客户端已关闭后重试）",
+                    child_source.display()
+                )
+            })?;
+            copied += 1;
+        }
+    }
     Ok(copied)
 }
 
@@ -1301,7 +1564,7 @@ pub fn backup_to_slot_for(variant: TraeVariant, slot: &str) -> Result<u64, Strin
 /// 后果（2026-09-29 12:01 实测）：客户端被写坏后自报 `uid=Jackey`，第 3 步就把这份坏状态
 /// 写回 `profiles/1189017012674171`；用户再切到 Jackey，恢复出来的就是它 ⇒ **又变成未登录**。
 /// 而且 `last`（回滚兜底）同样被它覆盖 ⇒ 回滚能力一起消失。
-fn client_state_looks_complete(dir: &Path) -> bool {
+pub(crate) fn client_state_looks_complete(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(icube::storage_path_in_dir(dir)) else {
         return false;
     };
@@ -1516,15 +1779,16 @@ pub fn delete_slot(slot: &str) -> Result<(), String> {
 /// 删除指定槽位的快照（按变体分家）。
 ///
 /// 槽位不存在视为成功（幂等）：删除是「让状态变成不存在」，重复执行语义相同。
+/// 工作副本（`<slot>.prev` / 残留暂存）含登录态材料，一并销毁。
 pub fn delete_slot_for(variant: TraeVariant, slot: &str) -> Result<(), String> {
     if !paths::safe_slot_name(slot) {
         return Err(format!("非法的槽位名: {slot}"));
     }
     let dir = paths::profiles_dir_for(variant).join(slot);
-    if !dir.exists() {
-        return Ok(());
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("删除快照失败: {e}"))?;
     }
-    std::fs::remove_dir_all(&dir).map_err(|e| format!("删除快照失败: {e}"))
+    remove_snapshot_work_copies_for_region(variant.region(), slot)
 }
 
 /// 预检查失败（目标快照不存在）时的**可操作**原因。
@@ -1701,7 +1965,7 @@ where
             // ★ 缺快照时先做一次自动补存：用户可能刚在客户端登录了目标账号、随后关掉了
             //   客户端（这正是「按提示登录后回来重试」的路径）。补存**不会关闭客户端**
             //   （运行中直接跳过），所以这里可以安全调用；补完再判一次，成功就继续切换。
-            let autosaved = autosave_login_if_missing_locked(variant).ok().flatten();
+            let autosaved = autosave_login_locked(variant).ok().flatten();
             match paths::profile_dir_for(variant, &target) {
                 Some(dir) if dir.is_dir() => {
                     if let Some((user_id, count)) = autosaved {
@@ -1740,8 +2004,8 @@ where
     // 1b. 凭据代次检查（**必须在关闭客户端之前**）。
     //
     // 账号库与快照是两份独立维护的凭据：OAuth 重登 / JWT 续期只更新账号库，
-    // 「保存登录态」只更新快照。快照更旧时直接恢复 = 把失效令牌写回客户端，
-    // 客户端会弹「登录已失效」—— 2026-12-05 的真机事故。
+    // 「保存登录态」只更新快照。恢复旧快照可能导致客户端要求重新登录，
+    // 但代次落后不等于令牌已过期；2026-12-05 的真机事故由此保护。
     // 这里默认拒绝；前端在用户确认后带 `allowStaleSnapshot: true` 再调一次。
     match credential_sync::inspect_for(variant, &target).state {
         SnapshotCredentialState::Stale {
@@ -2078,10 +2342,16 @@ where
     //
     // ★ 复核**复用 `restore_dir` 这个值**（构造同源），不再自取目录。
     match verify_restored_login_in(&restore_dir, variant, &target) {
-        RestoreCheck::Confirmed => emit(
-            &mut outcome,
-            SwitchStep::new("verify", "ok", format!("已确认客户端当前登录为 {target}")),
-        ),
+        RestoreCheck::Confirmed => {
+            /* 身份已确认：同步「实际登录账号」观察记录。自动恢复优先信这份观察；
+            若这里只写 current_account，用户从 A 切到 B 后、B 又在下次维护前掉登录，
+            自动恢复会按过期的观察把 A 恢复回来（评审 P2，2026-12-07）。 */
+            record_last_client_account_for(variant, &target);
+            emit(
+                &mut outcome,
+                SwitchStep::new("verify", "ok", format!("已确认客户端当前登录为 {target}")),
+            );
+        }
         RestoreCheck::Mismatch { actual } => {
             // ★ 恢复动作成功、但恢复进去的**内容属于别人** ⇒ 立刻回滚，
             //   别把用户留在一个「切了但没换人」的坏状态里（`last` 里有切换前那份好的）。
@@ -2400,6 +2670,8 @@ pub fn save_current_login_for(variant: TraeVariant, user_id: &str) -> Result<u64
     restart?;
 
     let _ = set_current_account_for(variant, user_id);
+    // 保存即确认了客户端的实际登录账号：观察记录同步更新（见 switch_account 的说明）。
+    record_last_client_account_for(variant, user_id);
     /* 快照刚保存的是客户端此刻的凭据：客户端自己刷新过时它会比账号库新。
     顺手把较新的一代采纳进账号库（只写账号库），避免后续自动续期拿旧令牌失败。 */
     match credential_sync::adopt_newer_tokens_for(variant, user_id) {
@@ -2417,7 +2689,7 @@ pub fn save_current_login_for(variant: TraeVariant, user_id: &str) -> Result<u64
     Ok(count)
 }
 
-/// 自动补存「客户端当前登录账号」的登录态快照（幂等、**不关客户端**）。
+/// 自动保存 / 更新「客户端当前登录账号」的登录态快照（幂等、**不关客户端**）。
 ///
 /// ## 为什么需要它
 ///
@@ -2428,34 +2700,29 @@ pub fn save_current_login_for(variant: TraeVariant, user_id: &str) -> Result<u64
 ///
 /// 1. 客户端数据目录在，且能解出**客户端自己记录的**登录 uid（不拿 `current_account.txt` 猜）；
 /// 2. 该账号在账号库里 —— 否则会留下界面不可见、也永远不会被切到的孤儿槽位；
-/// 3. 该账号**还没有**快照（只补缺；已有的好快照不在这里覆盖）；
-/// 4. 客户端**未在运行** —— 运行时 `Network/`、`state.vscdb` 等被独占锁定，
+/// 3. 客户端**未在运行** —— 运行时 `Network/`、`state.vscdb` 等被独占锁定，
 ///    拷贝会拿到陈旧内容却「看起来成功」，产出坏快照；为自动保存去关用户的 IDE 更不可接受；
-/// 5. 当前状态**完整**（缺服务端数据的半登录态不许进账号槽位，判据与切换第 4b 步同源）。
+/// 4. 当前状态**完整**（缺服务端数据的半登录态不许进账号槽位，判据与切换第 4b 步同源）；
+/// 5. 快照**缺失**，或客户端实时凭据已比已有快照新（用户自行退出客户端后自动更新旧快照）。
 ///
-/// 返回 `Some((uid, 文件数))` = 本次真的补存了；`None` = 条件不满足（静默跳过）。
+/// 覆盖方向永远是「新 → 旧」：实时凭据解不出 / 比快照旧时一律不动，
+/// 旧快照不会被更旧的实时状态回灌。
+///
+/// 返回 `Some((uid, 文件数))` = 本次真的保存了；`None` = 条件不满足（静默跳过）。
 /// 客户端还在跑时不要调用 [`save_current_login_for`] 兜底：那会关掉并重启客户端。
-pub fn autosave_login_if_missing_for(
-    variant: TraeVariant,
-) -> Result<Option<(String, u64)>, String> {
+pub fn autosave_login_for(variant: TraeVariant) -> Result<Option<(String, u64)>, String> {
     let _profile_guard = profile_op_lock();
-    autosave_login_if_missing_locked(variant)
+    autosave_login_locked(variant)
 }
 
-/// [`autosave_login_if_missing_for`] 的**无锁实现**：调用方必须已持有 [`profile_op_lock`]。
-fn autosave_login_if_missing_locked(variant: TraeVariant) -> Result<Option<(String, u64)>, String> {
+/// [`autosave_login_for`] 的**无锁实现**：调用方必须已持有 [`profile_op_lock`]。
+fn autosave_login_locked(variant: TraeVariant) -> Result<Option<(String, u64)>, String> {
     let Some(dir) = snapshot_data_dir_for(variant).filter(|dir| dir.is_dir()) else {
         return Ok(None);
     };
     let Some(user_id) = client_login_uid_in(&dir, variant) else {
         return Ok(None);
     };
-    if paths::profile_dir_for(variant, &user_id)
-        .map(|path| path.is_dir())
-        .unwrap_or(false)
-    {
-        return Ok(None);
-    }
     let known = account::load_accounts_for(variant)
         .accounts
         .iter()
@@ -2467,22 +2734,62 @@ fn autosave_login_if_missing_locked(variant: TraeVariant) -> Result<Option<(Stri
     if ensure_save_target_matches_client(variant, &user_id).is_err() {
         return Ok(None);
     }
+    let snapshot_dir = paths::profile_dir_for(variant, &user_id).filter(|path| path.is_dir());
+    let live_exp = credential_sync::credential_exp_in_dir_any(&dir, variant);
+    let snapshot_exp = snapshot_dir
+        .as_deref()
+        .and_then(|path| credential_sync::credential_exp_in_dir_any(path, variant));
+    if !should_update_snapshot(live_exp, snapshot_exp, snapshot_dir.is_some()) {
+        return Ok(None);
+    }
     let count = backup_to_slot_for(variant, &user_id)?;
     let _ = set_current_account_for(variant, &user_id);
+    // 自动补存读的就是客户端此刻的登录 uid：观察记录同步更新。
+    record_last_client_account_for(variant, &user_id);
     /* 与「保存登录态」同一条同步规则：客户端可能比账号库新。 */
-    match credential_sync::adopt_newer_tokens_for(variant, &user_id) {
-        Ok(true) => store::append_log(
+    match credential_sync::adopt_newest_available_for(variant, &user_id) {
+        Ok(Some(source)) => store::append_log(
             &paths::switcher_log_file_for(variant),
-            &format!("自动保存后已同步较新凭据到账号库: user={user_id}"),
+            &format!(
+                "自动保存后已同步较新凭据到账号库: user={user_id} source={}",
+                source.as_str()
+            ),
         ),
-        Ok(false) => {}
+        Ok(None) => {}
         Err(error) => credential_sync::log_adoption_error(variant, &user_id, &error),
     }
     store::append_log(
         &paths::switcher_log_file_for(variant),
-        &format!("自动保存登录态: user={user_id} 文件数={count}（客户端未运行）"),
+        &format!(
+            "{}: user={user_id} 文件数={count}（客户端未运行）",
+            if snapshot_dir.is_some() {
+                "自动更新登录态快照"
+            } else {
+                "自动保存登录态"
+            }
+        ),
     );
     Ok(Some((user_id, count)))
+}
+
+/// 是否应（重新）保存登录态快照（纯函数，便于单测）。
+///
+/// - 没有快照 ⇒ 保存（补缺）；
+/// - 已有快照：只有实时凭据**更新**才覆盖；快照解不开时用可解的实时状态修复；
+/// - 实时凭据解不出 ⇒ 一律不动（宁可少写一次，也不把坏状态灌进槽位）。
+fn should_update_snapshot(
+    live_exp: Option<i64>,
+    snapshot_exp: Option<i64>,
+    snapshot_exists: bool,
+) -> bool {
+    if !snapshot_exists {
+        return true;
+    }
+    match (live_exp, snapshot_exp) {
+        (Some(_), None) => true,
+        (Some(live), Some(snapshot)) => live > snapshot,
+        (None, _) => false,
+    }
 }
 
 /// 快照总览（线上形态）：槽位列表 + 当前账号 + 客户端数据目录（默认变体，兼容壳）。
@@ -3381,7 +3688,7 @@ mod tests {
 
     /// ★ 2026-12-05 真机事故的守卫：快照比账号库旧 ⇒ 在**关闭客户端之前**拒绝。
     ///
-    /// 快照里的 refresh token 已被上游作废；若照旧恢复，客户端会弹「登录已失效」。
+    /// 旧快照的会话可能已被上游作废；未经确认恢复会有重新登录的风险。
     /// 变异：删掉 `allow_stale_snapshot` 判断 ⇒ 本用例会继续走到 `stop`/`restore`（变红）。
     #[test]
     fn switch_refuses_stale_snapshot_before_touching_the_client() {
@@ -3427,8 +3734,8 @@ mod tests {
         assert!(!outcome.success);
         let error = outcome.error.unwrap_or_default();
         assert!(
-            error.contains("快照已过期"),
-            "拒绝原因必须讲清「快照过期」而不是泛泛失败：{error}"
+            error.contains("快照较旧"),
+            "拒绝原因必须讲清「快照较旧」而不是断言凭据过期：{error}"
         );
         let stages: Vec<&str> = outcome.steps.iter().map(|step| step.stage).collect();
         assert!(
@@ -4437,6 +4744,141 @@ mod tests {
         assert!(paths::profiles_dir_for(variant).join(LAST_SLOT).is_dir());
     }
 
+    /// ★ 快照更新必须整体换入：旧槽位里**源已不存在**的残留文件不得带进新快照，
+    /// 且旧版本要被完整保留（`<slot>.prev`），复制/换入失败时原快照不动。
+    ///
+    /// 可证伪：改回「直接往目标目录复制」⇒ 第 2 条断言红（旧 WAL 残留）。
+    #[test]
+    fn backup_swaps_the_whole_slot_and_keeps_the_previous_version() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "acct-atomic";
+        let now = chrono::Utc::now().timestamp();
+        let source = platform::detect_data_dir_for(variant).expect("临时 APPDATA 下应能定位目录");
+        let source_storage = source
+            .join("User")
+            .join("globalStorage")
+            .join("storage.json");
+        std::fs::create_dir_all(source_storage.parent().unwrap()).unwrap();
+        std::fs::write(
+            &source_storage,
+            serde_json::to_vec(&serde_json::json!({
+                icube::CLOUDIDE_KEY: icube::test_support::synthetic_cloudide_envelope(uid, now + 3600),
+                icube::SERVER_DATA_KEY: "{}",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        account::save_accounts_for(
+            variant,
+            &account::AccountsFile {
+                accounts: vec![account::RawAccount {
+                    name: "atomic".into(),
+                    user_id: Some(uid.into()),
+                    jwt: icube::test_support::bare_jwt(uid, now + 3600),
+                    refresh_token: None,
+                    added_at: None,
+                    updated_at: None,
+                    remark: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 旧槽位：一个源里不存在的残留文件（模拟旧 WAL）。
+        let slot_dir = paths::profiles_dir_for(variant).join(uid);
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        std::fs::write(slot_dir.join("old-wal.tmp"), b"stale").unwrap();
+
+        let copied = backup_to_slot_for(variant, uid).expect("整体换入应成功");
+        assert!(copied > 0);
+        let new_storage = icube::storage_path_in_dir(&slot_dir);
+        assert!(new_storage.is_file(), "新槽位必须有登录态文件");
+        assert!(
+            !slot_dir.join("old-wal.tmp").exists(),
+            "源里不存在的旧文件不得残留（直接覆盖会留下来）"
+        );
+
+        let prev = snapshot_work_dir_for(variant.region()).join(format!("{uid}.prev"));
+        assert!(
+            prev.join("old-wal.tmp").is_file(),
+            "旧版本必须整体保留在 .snapshot-work-<region>/<slot>.prev"
+        );
+        let work = snapshot_work_dir_for(variant.region());
+        let leftovers = std::fs::read_dir(&work)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        name.starts_with(&format!("{uid}-")) && name.ends_with(".staging")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "暂存目录必须清理干净");
+    }
+
+    /// ★ 保存两次会在 `.snapshot-work-<region>/<uid>.prev` 留下完整的旧登录态副本：
+    /// 永久删除账号必须一并销毁（2026-12-07 评审 P2）。
+    ///
+    /// 验收场景「保存两次 → 永久删除」。可证伪：删掉
+    /// `remove_profile_dirs_for_region` 里的工作副本清理 ⇒ `.prev` 断言红。
+    #[test]
+    fn purge_account_destroys_the_previous_snapshot_copy() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "acct-prev-purge";
+        let now = chrono::Utc::now().timestamp();
+        let source = platform::detect_data_dir_for(variant).expect("临时 APPDATA 下应能定位目录");
+        let storage = source
+            .join("User")
+            .join("globalStorage")
+            .join("storage.json");
+        std::fs::create_dir_all(storage.parent().unwrap()).unwrap();
+        std::fs::write(
+            &storage,
+            serde_json::to_vec(&serde_json::json!({
+                icube::CLOUDIDE_KEY: icube::test_support::synthetic_cloudide_envelope(uid, now + 3600),
+                icube::SERVER_DATA_KEY: "{}",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        account::save_accounts_for(
+            variant,
+            &account::AccountsFile {
+                accounts: vec![account::RawAccount {
+                    name: "prev".into(),
+                    user_id: Some(uid.into()),
+                    jwt: icube::test_support::bare_jwt(uid, now + 3600),
+                    refresh_token: None,
+                    added_at: None,
+                    updated_at: None,
+                    remark: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 保存两次：第二次把第一次的完整副本换入 `<uid>.prev`。
+        backup_to_slot_for(variant, uid).expect("第一次保存应成功");
+        backup_to_slot_for(variant, uid).expect("第二次保存应成功");
+        let prev = snapshot_work_dir_for(variant.region()).join(format!("{uid}.prev"));
+        assert!(prev.is_dir(), "第二次保存必须留下旧副本");
+        assert!(
+            icube::storage_path_in_dir(&prev).is_file(),
+            "旧副本里必须含登录态材料（否则本用例防错了对象）"
+        );
+
+        // 永久删除：回收站条目与 `.prev` 副本一并销毁。
+        account::trash_for_region(variant.region(), uid).expect("软删除");
+        account::purge_for_region(variant.region(), uid).expect("永久删除");
+        assert!(!prev.exists(), "永久删除必须销毁含旧令牌的 .prev 副本");
+    }
+
     /// ★【R3】只存在**次位候选**（`TRAE SOLO`）且它**已登录** ⇒ 备份与恢复都必须可用。
     ///
     /// 改前 `detect_data_dir_for` 恒取 `names[0]`（`TRAE SOLO CN`）—— 在只装了
@@ -4991,5 +5433,32 @@ mod tests {
         let login = import_local_login_for(variant).unwrap();
         assert_eq!(uid, login.user_id);
         assert_eq!(header, login.authorization, "两者必须是同一个实现");
+    }
+
+    /// 自动补存的覆盖方向：**只允许新 → 旧**。
+    ///
+    /// 可证伪：
+    /// - 去掉「大于」改「不等于」⇒ 第 4 条红（旧实时状态会覆盖更新的快照）；
+    /// - 缺快照不保存 ⇒ 第 1 条红（原有补缺能力丢失）；
+    /// - 实时解不出仍保存 ⇒ 第 5 条红（坏状态会灌进槽位）。
+    #[test]
+    fn should_update_snapshot_only_moves_credentials_forward() {
+        // ① 没有快照 ⇒ 必须补存（原行为；uid 已经解出来就说明状态可用）。
+        assert!(should_update_snapshot(Some(100), None, false));
+        assert!(should_update_snapshot(None, None, false));
+
+        // ② 实时比快照新 ⇒ 更新旧快照（用户自行退出客户端后的主要路径）。
+        assert!(should_update_snapshot(Some(200), Some(100), true));
+
+        // ③ 同代 ⇒ 不动（避免每次聚焦都整目录拷贝）。
+        assert!(!should_update_snapshot(Some(200), Some(200), true));
+
+        // ④ 实时更旧 ⇒ 绝不回灌旧状态。
+        assert!(!should_update_snapshot(Some(100), Some(200), true));
+
+        // ⑤ 旧快照解不开、实时可解 ⇒ 修复；实时解不开 ⇒ 不动。
+        assert!(should_update_snapshot(Some(100), None, true));
+        assert!(!should_update_snapshot(None, Some(100), true));
+        assert!(!should_update_snapshot(None, None, true));
     }
 }

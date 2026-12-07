@@ -449,7 +449,8 @@ export function SwitchAccountDialog({
     const parts: string[] = [];
     const warnings: string[] = [];
     try {
-      // 先迁移记忆与连接器：只碰普通文件，不需要关闭 WorkBuddy；
+      // 先迁移记忆与连接器：迁移目标是**非登录账号**的文件，且只碰普通文件，
+      // 不需要（也不应该）提前关闭当前登录中的 WorkBuddy；
       // 且目标账号此刻不是登录账号，其文件不会被占用，故在切换前做最安全。
       // 至少勾选一个迁移范围时才发请求：后端对空范围返回 400「未指定任何迁移范围」，
       // 两者都关时**完全不要调用**，否则用户会看到一个莫名其妙的错误。
@@ -474,8 +475,9 @@ export function SwitchAccountDialog({
       const res = await api.switchAccount({
         accountId: account.id,
         region,
-        // 由统一重启确认框决定（§3.15.3）：勾选时 true；取消勾选时 false
-        // （后端此时只写认证文件，不关不启 WorkBuddy —— 见 `switch.rs`）。
+        // 由统一重启确认框决定（§3.15.3）：勾选时 true；取消勾选时 false。
+        // 无论勾选与否，后端都会先关闭 WorkBuddy（运行中写入会被客户端判为
+        // 存储被篡改并登出）；`restart=false` 只是切换完成后不再自动拉起。
         restart,
         // 只有「跨版本」时才显式带来源版本：同版本时它由后端缺省为目标 region，
         // 少传一个字段就少一处与后端默认值漂移的机会。

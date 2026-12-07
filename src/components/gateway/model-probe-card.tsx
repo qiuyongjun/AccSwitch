@@ -194,15 +194,6 @@ export function ModelProbeCard({
 }) {
   const t = useT();
   const location = useLocation();
-  const status = useGatewayStore((s) => s.status);
-  const snapshot = useGatewayStore((s) => s.models[region]);
-  const probe = useGatewayStore((s) => s.probe);
-  const probePassive = useProbePassive(region);
-  const startProbe = useGatewayStore((s) => s.startProbe);
-  const refreshProbeStatus = useGatewayStore((s) => s.refreshProbeStatus);
-  const cancelProbe = useGatewayStore((s) => s.cancelProbe);
-  const loadProbePassive = useGatewayStore((s) => s.loadProbePassive);
-  const stopProbePolling = useGatewayStore((s) => s.stopProbePolling);
 
   /**
    * 作用域：由 **region + 当前路由所属平台** 推出 —— `scopeFromLegacy` 是 `lib/scope.ts` 里
@@ -213,6 +204,17 @@ export function ModelProbeCard({
     () => scopeFromLegacy(location.pathname, region),
     [location.pathname, region],
   );
+
+  const status = useGatewayStore((s) => s.status);
+  const snapshot = useGatewayStore((s) => s.models[region]);
+  /* 探测作业按**作用域**分家：只读本卡片当前作用域那一格，旧区结果不会串台。 */
+  const probe = useGatewayStore((s) => s.probes[scope]);
+  const probePassive = useProbePassive(region);
+  const startProbe = useGatewayStore((s) => s.startProbe);
+  const refreshProbeStatus = useGatewayStore((s) => s.refreshProbeStatus);
+  const cancelProbe = useGatewayStore((s) => s.cancelProbe);
+  const loadProbePassive = useGatewayStore((s) => s.loadProbePassive);
+  const stopProbePolling = useGatewayStore((s) => s.stopProbePolling);
 
   const [expanded, setExpanded] = useState(false);
   const [modelsSel, setModelsSel] = useState<Set<string>>(() => new Set());

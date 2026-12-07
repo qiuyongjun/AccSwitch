@@ -10,7 +10,9 @@ name: pr-check
 on:
   pull_request:
   push:
-    branches: [main]
+    # `dev` 是开发与发布主线（README / 开发指南）：直接 push dev 后打 tag 发版
+    # 很常见，只监听 main 会让这条路径完全绕过测试门禁（2026-12-07 评审 P2）。
+    branches: [main, dev]
   workflow_dispatch:
 
 permissions:

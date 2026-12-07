@@ -78,9 +78,10 @@ export function ModelList({ region, className }: { region: Region; className?: s
    * 保存或浅读结束后清空，之后以 store 配置为准。
    */
   const [maxContextDraft, setMaxContextDraft] = useState<boolean | null>(null);
-  /* 限流探测：与探测卡读**同一份**派生数据（`probe.cells` 实测 + `useProbePassive()` 被动底色）。 */
+  /* 限流探测：与探测卡读**同一份**派生数据（`probe.cells` 实测 + `useProbePassive()` 被动底色）。
+     ★ 作业按**作用域**分家：只读本页作用域那一格，切区不会把旧区结果画到新表上。 */
   const status = useGatewayStore((s) => s.status);
-  const probe = useGatewayStore((s) => s.probe);
+  const probe = useGatewayStore((s) => s.probes[scope]);
 
   /* 进入 / 切作用域时读一次该作用域的禁用偏好（页面级 `loadAll` 也会拉，幂等）。 */
   useEffect(() => {

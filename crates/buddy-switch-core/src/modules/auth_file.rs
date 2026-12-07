@@ -295,6 +295,28 @@ pub fn build_auth_obj(acc: &Value) -> Value {
     Value::Object(obj)
 }
 
+/// 客户端「已登出」标记路径：`<auth 文件名>.logged-out`（与认证文件同目录）。
+///
+/// 客户端判定会话失效后会写这个标记并删除认证文件。写入/恢复一份新登录态时
+/// 必须清掉它，否则客户端可能继续按「已登出」处理。
+pub fn logout_marker_path_for(region: Region) -> PathBuf {
+    let path = auth_file_path_for(region);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".logged-out");
+    path.with_file_name(name)
+}
+
+/// 客户端最近一次登出的归因文件：`<auth 文件名>.logout-origin.json`。
+///
+/// 内含 `reason`（如 `session_expired`）与 `identity.userId`；自动反向恢复只在
+/// 「会话过期」这一类非用户主动登出时触发。
+pub fn logout_origin_path_for(region: Region) -> PathBuf {
+    let path = auth_file_path_for(region);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".logout-origin.json");
+    path.with_file_name(name)
+}
+
 /// 把账号写入官方认证文件（原子写 + 写后校验）。对照 server.py `write_account_to_auth_file`。
 pub fn write_account_to_auth_file(acc: &Value) -> Result<(), String> {
     write_account_to_auth_file_for(Region::Cn, acc)
@@ -380,6 +402,8 @@ pub fn write_account_to_auth_file_for(region: Region, acc: &Value) -> Result<(),
     if written_token != expect_token {
         return Err("认证文件写后校验失败，未写入目标账号".to_string());
     }
+    // 新登录态已落盘：旧的「已登出」标记必须一并清掉（见 `logout_marker_path_for`）。
+    let _ = std::fs::remove_file(logout_marker_path_for(region));
     Ok(())
 }
 

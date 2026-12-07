@@ -45,6 +45,11 @@ pub fn accounts_overview() -> Value {
 ///
 /// **整条链路用同一个 `variant`**：账号、分组、冷却三处都按变体分家，
 /// 混用会让「冷却中 N 个」这个计数来自另一条产品线。
+///
+/// ⚠️ D59 的自动反向恢复**不在这里**：读路径不得等待 Trae 的上游有效性探针，
+/// 由宿主在调用本函数前用 `auto_restore::spawn_background_restore()` 触发一轮
+/// **后台**恢复（Tauri / HTTP 两侧同序），本轮读取可能比恢复动作早一拍
+///（2026-12-07 评审 P2）。
 pub fn accounts_overview_for(variant: TraeVariant) -> Value {
     let accounts = account::list_account_views_for(variant);
     let groups = account::list_group_views_for(variant);
@@ -359,6 +364,10 @@ pub fn carrier_export_for(
 /// 参数是文件内容而不是路径：导入界面本来就只拿到内容（浏览器 `FileReader` 没有路径），
 /// 让后端只接受路径等于强迫前端先落一次盘。
 pub fn carrier_import_text_for(variant: TraeVariant, text: &str) -> Result<Value, String> {
+    // 导入会新建 / 替换快照槽位，与保存 / 删除 / 切换 / 自动恢复共用操作锁
+    //（2026-12-07 评审 P2：快照写入与删除必须串行，自动恢复的探针--写入之间
+    // 不能再被一次「删槽位 + 导入同 UID 快照」穿过）。
+    let _guard = profile::profile_op_lock();
     let carrier = crate::modules::trae::carrier::read_carrier_text(text)?;
     // ① 先做纯解析：密文形态不对 / uid 对不上时在这里失败，
     //    此刻磁盘上还什么都没有，不需要任何回滚。
@@ -708,17 +717,42 @@ pub async fn run_jwt_refresh_cycle() -> Value {
                 skipped += 1;
                 continue;
             }
-            if !account::needs_jwt_refresh(raw) {
+            // ★ 每轮先做一次**本地同步**：客户端自己刷新过令牌时，实时目录里的一代
+            //   比账号库新。只写账号库、不联网；采纳后重读，避免拿旧一代去判续期。
+            match credential_sync::adopt_newest_available_for(target, &user_id) {
+                Ok(Some(source)) => results.push(json!({
+                    "userId": user_id,
+                    "result": "adopted",
+                    "source": source.as_str(),
+                })),
+                Ok(None) => {}
+                Err(error) => credential_sync::log_adoption_error(target, &user_id, &error),
+            }
+            let Some(current) = account::find_for(target, &user_id) else {
+                skipped += 1;
+                continue;
+            };
+            if !account::needs_jwt_refresh(&current) {
                 skipped += 1;
                 continue;
             }
-            match account::refresh_jwt_for(target, &user_id).await {
-                Ok(_) => {
-                    refreshed += 1;
-                    results.push(json!({ "userId": user_id, "result": "refreshed" }));
+            match account::refresh_jwt_typed_for(target, &user_id).await {
+                Ok(outcome) => {
+                    // `ClientOwned` / `Adopted` 都没有联网轮换：不能算「刷新生效」，
+                    // 但也不是失败 —— 单独回报来源，排程日志才解释得清。
+                    let result = match outcome.source {
+                        account::JwtRefreshSource::Exchanged => {
+                            refreshed += 1;
+                            "refreshed"
+                        }
+                        account::JwtRefreshSource::Adopted => "adopted",
+                        account::JwtRefreshSource::ClientOwned => "client_owned",
+                    };
+                    results.push(json!({ "userId": user_id, "result": result }));
                 }
-                Err(error) => {
+                Err(failure) => {
                     failed += 1;
+                    let error = failure.into_message();
                     // ★ **失败必须落日志**（2026-10-22 修复）：本循环此前把失败只塞进
                     //   返回值，而返回值在排程路径上被 `let _ =` 丢掉，`refresh_jwt_for`
                     //   又只在成功时写日志 ⇒ 「自动续期连续失败 14 天」在日志里零痕迹，
@@ -785,17 +819,17 @@ pub fn save_login_for(variant: TraeVariant, user_id: &str) -> Result<Value, Stri
     Ok(json!({ "userId": user_id, "fileCount": files }))
 }
 
-/// 自动补存登录态快照（**无需用户操作**）：遍历当前可用的两条程序位，
-/// 把「客户端此刻登录着、但还没有快照」的账号补存一份。
+/// 自动保存 / 更新登录态快照（**无需用户操作**）：遍历当前可用的两条程序位，
+/// 把「客户端此刻登录着」的账号存下来 —— 没有快照就补一份，旧快照则用更新的实时凭据覆盖。
 ///
-/// 设计约束见 [`profile::autosave_login_if_missing_for`]：只补缺、不覆盖，
+/// 设计约束见 [`profile::autosave_login_for`]：覆盖方向永远「新 → 旧」，
 /// 客户端运行时一律跳过（不为自动保存去关用户的 IDE）。
 /// 失败只进 `errors`，**不阻断页面** —— 自动保存失败时用户仍可手动点「保存登录态」。
 pub fn autosave_logins() -> Value {
     let mut saved: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for variant in TraeVariant::all() {
-        match profile::autosave_login_if_missing_for(variant) {
+        match profile::autosave_login_for(variant) {
             Ok(Some((user_id, file_count))) => saved.push(json!({
                 "variant": variant.as_str(),
                 "variantLabel": variant.display_name(),
@@ -848,7 +882,12 @@ pub fn delete_profile(slot: &str) -> Result<Value, String> {
 }
 
 /// 删除登录态快照（按变体分家）。
+///
+/// 与保存 / 恢复 / 切换 / 自动恢复共用同一把操作锁：删除槽位不得与快照写入交错
+///（2026-12-07 评审 P2 —— 自动恢复在探针等待期间可能被「删槽位 + 导入同 UID
+/// 快照」绕过验证，锁是最外层的互斥）。
 pub fn delete_profile_for(variant: TraeVariant, slot: &str) -> Result<Value, String> {
+    let _guard = profile::profile_op_lock();
     profile::delete_slot_for(variant, slot)?;
     Ok(json!({ "slot": slot }))
 }
@@ -878,7 +917,7 @@ pub fn parse_switch_options(params: &Value) -> Result<SwitchOptions, String> {
             .get("resetDevice")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        // 用户在「快照过期」警示里明确确认后才带这个键；缺省 = 拒绝旧快照。
+        // 用户在「快照较旧」警示里明确确认后才带这个键；缺省 = 拒绝旧快照。
         allow_stale_snapshot: params
             .get("allowStaleSnapshot")
             .and_then(Value::as_bool)
@@ -891,7 +930,7 @@ pub fn parse_switch_options(params: &Value) -> Result<SwitchOptions, String> {
 
 /// 切换前预检：快照凭据与账号库的**代次对照**（不关客户端、不写任何文件）。
 ///
-/// 前端在弹出切换确认之前调一次；返回 `state === "stale"` 时把「快照过期」
+/// 前端在弹出切换确认之前调一次；返回 `state === "stale"` 时把「快照较旧」
 /// 的警示与日期一起展示给用户，并默认不切换。
 pub fn switch_preflight_for(variant: TraeVariant, user_id: &str) -> Result<Value, String> {
     let uid = user_id.trim();
@@ -935,7 +974,12 @@ pub fn reset_device_for(variant: TraeVariant) -> Result<Value, String> {
 /// 以为什么都没发生（而那正是最需要他看到报告的时候）。
 pub fn merge_legacy_regions() -> Result<Value, String> {
     let report = super::region_migrate::merge_legacy_cn_into_region()?;
-    let snapshots = super::snapshot_migrate::carry_merged_snapshots();
+    // 搬运快照 = 写快照槽位：与保存 / 删除 / 切换 / 自动恢复共用操作锁，
+    // 避免「刚删除的槽位被一次页面加载迁移重新复制回来」（2026-12-07 评审 P2）。
+    let snapshots = {
+        let _guard = profile::profile_op_lock();
+        super::snapshot_migrate::carry_merged_snapshots()
+    };
     let mut value = report.to_json();
     if let Some(object) = value.as_object_mut() {
         object.insert("snapshots".to_string(), snapshots.to_json());

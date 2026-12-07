@@ -1209,7 +1209,25 @@ pub async fn http_request(
     body: Option<Value>,
     headers: Option<&HashMap<String, String>>,
 ) -> Value {
-    http_request_with_proxy(url, method, body, headers, None).await
+    http_request_with_status(url, method, body, headers).await.1
+}
+
+/// 与 [`http_request`] 相同，但**保留 HTTP 状态码**（网络错误为 `None`）。
+///
+/// 失败分类必须区分「HTTP 状态」与「业务码」（评审 P2，2026-12-07）：
+/// - HTTP 503 即使响应体是 JSON、业务码看着正常，也属于暂时失败；
+/// - 业务码 `10085`（WAF 指纹拦截）/ `12153`（refresh token revoked）即使数值
+///   ≥500，也与服务端 5xx 无关，不能判成「稍后重试」。
+///
+/// `http_request` 的 JSON 返回值里**没有** HTTP 状态（非 2xx 的 JSON 响应体会被
+/// 原样返回），调用方需要分类时只能走本函数。
+pub async fn http_request_with_status(
+    url: &str,
+    method: &str,
+    body: Option<Value>,
+    headers: Option<&HashMap<String, String>>,
+) -> (Option<u16>, Value) {
+    http_request_with_proxy_status(url, method, body, headers, None).await
 }
 
 /// 通用 HTTP 请求，可为单次请求显式指定 HTTP/HTTPS 代理。
@@ -1220,17 +1238,40 @@ pub async fn http_request_with_proxy(
     headers: Option<&HashMap<String, String>>,
     proxy: Option<&str>,
 ) -> Value {
+    http_request_with_proxy_status(url, method, body, headers, proxy)
+        .await
+        .1
+}
+
+/// [`http_request_with_proxy`] 的状态码保留版（实现本体）。
+async fn http_request_with_proxy_status(
+    url: &str,
+    method: &str,
+    body: Option<Value>,
+    headers: Option<&HashMap<String, String>>,
+    proxy: Option<&str>,
+) -> (Option<u16>, Value) {
     let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
     let client = match proxy.map(str::trim).filter(|value| !value.is_empty()) {
         Some(proxy) => match http_client_builder()
             .proxy(match reqwest::Proxy::all(proxy) {
                 Ok(proxy) => proxy,
-                Err(e) => return json!({"code": -1, "message": format!("代理地址无效: {e}")}),
+                Err(e) => {
+                    return (
+                        None,
+                        json!({"code": -1, "message": format!("代理地址无效: {e}")}),
+                    )
+                }
             })
             .build()
         {
             Ok(client) => client,
-            Err(e) => return json!({"code": -1, "message": format!("代理客户端创建失败: {e}")}),
+            Err(e) => {
+                return (
+                    None,
+                    json!({"code": -1, "message": format!("代理客户端创建失败: {e}")}),
+                )
+            }
         },
         None => http_client().clone(),
     };
@@ -1248,7 +1289,7 @@ pub async fn http_request_with_proxy(
         Ok(resp) => {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            if status.is_success() {
+            let value = if status.is_success() {
                 serde_json::from_str(&text).unwrap_or(Value::Null)
             } else {
                 serde_json::from_str(&text).unwrap_or_else(|_| {
@@ -1257,9 +1298,10 @@ pub async fn http_request_with_proxy(
                         "message": normalize_error_body(&text),
                     })
                 })
-            }
+            };
+            (Some(status.as_u16()), value)
         }
-        Err(e) => json!({"code": -1, "message": e.to_string()}),
+        Err(e) => (None, json!({"code": -1, "message": e.to_string()})),
     }
 }
 

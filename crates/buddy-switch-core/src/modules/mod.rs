@@ -11,6 +11,8 @@ pub mod app_prefs;
 pub mod agent_hook_cleanup;
 pub mod at_rest;
 pub mod auth_file;
+// D59 · 自动反向恢复：客户端登出而本机仍有有效材料时，自动写回客户端文件（不启动客户端）。
+pub mod auto_restore;
 pub mod backup;
 pub mod backup_sections;
 // P5 §2.2 · 后台任务注册表（`TaskKind` + `TaskSpec` + `TASKS`）—— 两宿主共用的唯一事实来源。

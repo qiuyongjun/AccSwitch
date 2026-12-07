@@ -489,7 +489,7 @@ export interface TraeAccount {
   /**
    * 客户端登录快照与账号库的凭据代次关系（`current` / `stale` / `newer` / …）。
    *
-   * `stale` = 快照比账号库旧：直接切换会把旧令牌写回客户端，导致客户端要求重新登录。
+   * `stale` = 快照比账号库旧：恢复较旧凭据可能需要重新登录，不等于令牌已过期。
    * 旧后端不返回该键时为 `undefined`（按「未知」处理，不显示标签）。
    */
   snapshotState?: TraeSnapshotState;

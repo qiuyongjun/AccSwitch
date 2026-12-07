@@ -103,9 +103,9 @@ export const zh = {
   "trae.comp.card.cooldown.until": " · 至 {time}",
   "trae.comp.card.cooldown.fallback": "冷却中（{type}）",
   "trae.comp.card.chip.authRejected": "凭据被拒（可自愈）",
-  "trae.comp.card.chip.snapshotStale": "快照过期",
+  "trae.comp.card.chip.snapshotStale": "快照较旧",
   "trae.comp.card.snapshotStaleTip":
-    "客户端登录快照（{time} 保存）比账号库旧，切换后可能需要重新登录；请先在 Trae 客户端登录该账号并「保存登录态」",
+    "客户端登录快照（{time} 保存）的凭据比账号库旧，不代表当前客户端登录已失效。切换后可能需要重新登录；请先在 Trae 客户端确认该账号的登录状态并「保存登录态」",
   // ---- 冷却态 → 用户动作（唯一口径，见 src/lib/trae-cooldown.ts） ----
   "trae.comp.card.cooldown.hint.sessionDead":
     "上游已作废这个会话（12153）。请重新登录；凭据换新后这条标记会自动消失，也可在菜单里「解除冷却」",

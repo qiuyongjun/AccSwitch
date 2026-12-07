@@ -596,8 +596,10 @@ function RegionPoolCard({ region }: { region: Region }) {
    *
    * 刻意**不做定时轮询**：那会平白增加 IPC，而探测收尾是唯一需要跟进的时刻。
    * `finished_at_ms` 每轮都不同 ⇒ 连续两轮探测也能各刷一次（用 `phase` 判断会漏掉
-   * 「done → done」这种第二次收尾）。 */
-  const probeFinishedAt = useGatewayStore((s) => s.probe?.finished_at_ms ?? 0);
+   * 「done → done」这种第二次收尾）。
+   * ★ 探测作业按**作用域**分家：只跟本卡版本对应的那一格。 */
+  const scope = scopeOf("workbuddy", region);
+  const probeFinishedAt = useGatewayStore((s) => s.probes[scope]?.finished_at_ms ?? 0);
   useEffect(() => {
     if (!probeFinishedAt) return;
     void refreshStatus();

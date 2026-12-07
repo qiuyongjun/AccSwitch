@@ -12,6 +12,9 @@
 //!
 //! 1. **绝不悬挂连接**：无论上游正常结束、中途断流、还是报错，都必须补发
 //!    `data: [DONE]` —— VS Code 系客户端会一直等到它为止。
+//!    但「补 [DONE]」不等于「把失败伪装成正常结束」：上游**读取失败**会先发一条
+//!    `error` 帧（`type = "transport_error"`）再补 `[DONE]`，否则非流式聚合会把
+//!    截断的回答当成成功返回（评审 P2，2026-12-07）。
 //! 2. **`stream: false` 也走上游的流式**：上游只有 SSE 端点；非流式请求由
 //!    [`aggregate`] 在本地折叠成单个 `chat.completion`。
 
@@ -134,8 +137,22 @@ where
                     this.buffer.extend_from_slice(&chunk);
                     this.drain_lines();
                 }
-                Poll::Ready(Some(Err(_error))) => {
-                    // 中途异常：补 [DONE] 收尾（不悬挂），错误详情由请求侧日志记录。
+                Poll::Ready(Some(Err(error))) => {
+                    /* ★ 传输错误**不得吞掉**（2026-12-07 评审 P2）：只置 `upstream_done`
+                    会让聚合层把截断的回答当成正常结束 —— 非流式返回 200 的残缺内容、
+                    账本也记 200。统一转成 OpenAI 形状的 `error` 帧（与上游错误帧同形）：
+                    · 流式：客户端收到明确的 error 事件（Anthropic / Responses 转换器同源处理）；
+                    · 非流式：`aggregate` 置 `upstream_error` ⇒ 路由返回 502；
+                    · 账本：`UsageTapStream` 从错误帧取详情 ⇒ 记 502 + 原因。 */
+                    let frame = json!({
+                        "error": {
+                            "message": format!("上游连接中断: {error:?}"),
+                            "type": "transport_error",
+                            "code": 502,
+                        }
+                    });
+                    this.pending
+                        .push_back(Bytes::from(format!("data: {frame}\n\n")));
                     this.upstream_done = true;
                 }
                 Poll::Ready(None) => {
@@ -974,6 +991,22 @@ mod tests {
         futures_util::stream::iter(items)
     }
 
+    /// 发送若干帧后**读取失败**（模拟上游连接中断）。
+    fn upstream_with_error(
+        frames: &[String],
+        detail: &str,
+    ) -> impl Stream<Item = Result<Bytes, io::Error>> {
+        let mut items: Vec<Result<Bytes, io::Error>> = frames
+            .iter()
+            .map(|frame| Ok(Bytes::from(frame.clone())))
+            .collect();
+        items.push(Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            detail.to_string(),
+        )));
+        futures_util::stream::iter(items)
+    }
+
     /// 用 serde 构造信封帧（body 是内层 JSON 的**字符串**）—— 免去手写转义。
     fn frame(body: &Value) -> String {
         format!(
@@ -1080,6 +1113,81 @@ mod tests {
         let error = out.upstream_error.expect("必须带上游错误");
         assert!(error.contains("429"), "{error}");
         assert!(error.contains("quota exceeded"), "{error}");
+    }
+
+    /// ★★ 上游**读取失败**必须变成错误事件，不能静默补 `[DONE]` 当成正常结束。
+    ///
+    /// 可证伪：把 `Err` 分支改回「只置 `upstream_done`」⇒ `transport_error` 帧消失，
+    /// 第二、三条断言红（客户端会把截断的回答当成完整回答）。
+    #[tokio::test]
+    async fn transport_error_surfaces_as_error_frame_before_done() {
+        let frames = vec![frame(&json!({"choices": [{"delta": {"content": "半截"}}]}))];
+        let mut stream =
+            QoderOpenAiStream::new(upstream_with_error(&frames, "connection reset by peer"));
+        let text = collect(&mut stream).await;
+
+        assert!(text.contains("半截"), "错误前的正文仍要送达: {text}");
+        assert!(
+            text.contains("\"type\":\"transport_error\""),
+            "必须有传输错误帧: {text}"
+        );
+        assert!(text.contains("\"code\":502"), "{text}");
+        assert!(
+            text.contains("connection reset by peer"),
+            "错误详情不得丢失: {text}"
+        );
+        assert!(
+            text.trim_end().ends_with("data: [DONE]"),
+            "补 [DONE] 不悬挂: {text}"
+        );
+        // 错误帧必须在 [DONE] 之前（先报错、再收尾）。
+        let error_at = text.find("transport_error").expect("错误帧");
+        let done_at = text.rfind("[DONE]").expect("[DONE]");
+        assert!(error_at < done_at, "错误帧必须在 [DONE] 之前: {text}");
+    }
+
+    /// ★★ 非流式聚合：传输错误不得被折叠成「截断的成功回答」。
+    ///
+    /// 可证伪：去掉错误帧 ⇒ `upstream_error` 为 `None`，路由会返回 200 + 半截正文。
+    #[tokio::test]
+    async fn aggregate_reports_transport_error_instead_of_truncated_success() {
+        let frames = vec![frame(&json!({"choices": [{"delta": {"content": "半截"}}]}))];
+        let out = aggregate(
+            upstream_with_error(&frames, "connection reset by peer"),
+            None,
+        )
+        .await;
+
+        assert_eq!(out.content, "半截", "错误前已收到的正文保留");
+        let error = out
+            .upstream_error
+            .expect("传输错误必须进 upstream_error（路由据此返回 502）");
+        assert!(error.contains("connection reset by peer"), "{error}");
+    }
+
+    /// 账本一侧：`UsageTapStream` 必须把传输错误记进 error 槽位，
+    /// 否则流式请求的日志仍会写成「200 + 0 token + 无错误」。
+    #[tokio::test]
+    async fn usage_tap_records_transport_errors() {
+        use std::sync::{Arc, Mutex};
+
+        let frames = vec![frame(&json!({"choices": [{"delta": {"content": "半截"}}]}))];
+        let usage = Arc::new(Mutex::new(None::<Value>));
+        let error = Arc::new(Mutex::new(None::<String>));
+        let mut tap = UsageTapStream::new(
+            QoderOpenAiStream::new(upstream_with_error(&frames, "connection reset by peer")),
+            usage.clone(),
+            error.clone(),
+        );
+        let _ = collect(&mut tap).await;
+
+        let captured = error
+            .lock()
+            .expect("锁未中毒")
+            .clone()
+            .expect("传输错误必须留痕");
+        assert!(captured.contains("connection reset by peer"), "{captured}");
+        assert!(usage.lock().expect("锁未中毒").is_none());
     }
 
     /// 错误帧必须被**旁路留痕**：流式账本在流结束才落，没有这一槽就只能记

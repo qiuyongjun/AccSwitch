@@ -166,7 +166,7 @@ WorkBuddy 的 `gateway/*` 五组件是 store + region 耦合的，不能直接�
 - **存储**：新文件 `~/.buddy-switch/trae/api_gateway_keys.json`（数组），**只存 `sha256` 哈希 + 前缀**，明文仅创建时返回一次。明文格式保持 `sk-trae-<32hex>`（与现有 `generate_api_key()` 一致，`trae/mod.rs:321-324`），前缀 `sk-trae-<前4位>`。
 - **旧文件**：`~/.buddy-switch/trae/settings.json` 的 `apiKey` 是**字符串**（`settings.rs:69-71`）。多 Key 化后必须能读旧文件，否则老用户升级后网关鉴权直接失效、调用全 401。
 - **兼容策略（惰性物化，零破坏）**：
-  1. `key_store.load()`：先读 `api_gateway_keys.json`；**若文件缺失/为空/解析失败**，回落 `settings::load().api_key`——非空则合成一条 legacy 记录（`id="legacy"`，`variant=TraeWork`，`hash=sha256(api_key)`，`prefix=mask_api_key(api_key)`，`name="旧版 Key（升级迁移）"`）。
+  1. `key_store.load()`：先读 `api_gateway_keys.json`；**仅当文件缺失**（首次升级）才回落 `settings::load().api_key`——非空则合成一条 legacy 记录（`id="legacy"`，`variant=TraeWork`，`hash=sha256(api_key)`，`prefix=mask_api_key(api_key)`，`name="旧版 Key（升级迁移）"`）。文件存在时**一律以文件为准**：空数组 = 用户已删光（不得复活旧 Key），解析失败 = 拒绝全部鉴权（2026-12-07 评审 P1）。
   2. **不改写 `settings.json`**：`apiKey` 原地保留作兼容读。本次改动**不触碰任何既有用户文件**，因此 `MEMORY.md §六`「改写用户数据前必须先备份」**不触发**（`api_gateway_keys.json` 是新增文件）。
   3. **物化时机**：任何写操作（create/revoke/delete）在 `load()` 得到含 legacy 记录的列表后 `save()`，legacy 一并落盘——**旧 Key 不会因用户新建一把 Key 而失效**。
   4. `bearer_auth` 改为 `key_store.verify(presented)`：legacy Key 与新 Key **同时有效**，升级后老客户端无需改配置。
@@ -340,7 +340,8 @@ pub struct TraeApiKeyRecord {
 pub struct TraeApiKeyStore { path: PathBuf }
 impl TraeApiKeyStore {
     pub fn new(path: PathBuf) -> Self;
-    /// 读文件；缺失/为空/解析失败 → 回落 legacy（settings.apiKey 合成记录，variant=TraeWork）。
+    /// 读文件；**仅文件缺失** → 回落 legacy（settings.apiKey 合成记录，variant=TraeWork）；
+    /// 文件存在（含空数组）以文件为准，解析失败 → 空列表（拒绝鉴权）。
     fn load(&self) -> Vec<TraeApiKeyRecord>;
     fn save(&self, records: &[TraeApiKeyRecord]) -> Result<(), String>;   // 原子写
     /// 生成 `sk-trae-<32hex>`；返回 (record, 明文)；明文仅此一次。
@@ -515,7 +516,7 @@ sequenceDiagram
   API->>CMD: call("create_trae_api_key",{name,variant})
   CMD->>GW: shared_state().key_store
   GW->>KS: create(name, variant)
-  KS->>KS: load() —— 文件空 → 合成 legacy(settings.apiKey, variant=TraeWork)
+  KS->>KS: load() —— 文件缺失 → 合成 legacy(settings.apiKey, variant=TraeWork)
   KS->>KS: save(records + 新记录)  // legacy 一并物化，旧 Key 不失效
   KS-->>CMD: (record, plaintext)
   CMD-->>P: {ok,key,record}
@@ -826,6 +827,12 @@ graph TD
 以 WorkBuddy 已有交互作为基准，三平台在相同能力上共用布局、入口、状态判定和结果反馈；先修数据与操作错误，再补齐交互。WorkBuddy 自身的共享刷新缺陷一并修复。
 
 本轮沿用 `AccountWorkbench`、`AccountTable`、`AccountBatchBar`、`AccountMoreMenu`、`AccountDetailDrawer` 及现有 shadcn/Radix 组件。平台页面负责 API 调用和数据适配，共用组件不直接判断平台或调用 API。保持既有登录、切换、重启确认、回收站、凭据保密及账号库归属规则。
+
+**Trae 快照提示（2026-12-07）**：`snapshotState = stale` 只表示快照 JWT 到期时间早于账号库，
+不能据此断言快照已经到期或被上游作废。卡片与切换提示统一称「快照较旧」，保留到期时间对照、
+切换前确认及强制切换规则。用户可先在对应客户端登录目标账号并「保存登录态」更新快照；
+即使快照仍有效，若其到期时间早于账号库，保存后仍会提示较旧。判据见
+`crates/buddy-switch-core/src/modules/trae/credential_sync.rs`。
 
 | 能力 | WorkBuddy | Trae | Qoder | 统一规则 |
 |:--|:--|:--|:--|:--|

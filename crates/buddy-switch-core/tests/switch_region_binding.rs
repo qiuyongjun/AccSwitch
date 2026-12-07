@@ -31,7 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use buddy_switch_core::modules::config::BUDDY_SWITCH_HOME_ENV;
 use buddy_switch_core::modules::region::{self, Region, RegionFilter};
-use buddy_switch_core::modules::{auth_file, config, credit_usage, switch};
+use buddy_switch_core::modules::{auth_file, config, credit_usage, process, switch};
 
 /// 串行化所有会修改 `BUDDY_SWITCH_HOME` 的测试（该变量是进程级全局状态）。
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -471,6 +471,14 @@ fn cn_wrapper_binds_cn_region_and_leaves_global_untouched() {
     let global_auth = home.path().join(auth_rel("workbuddy-desktop-ai.info"));
     let global_before = fs::read_to_string(&global_auth).expect("read global auth");
 
+    // 新版 switch 在写认证文件前**总是**关闭客户端（`restart` 只决定是否重开）。
+    // 本用例走真实生产路径；本机若正运行 WorkBuddy，测试不得把它关掉 ⇒ 跳过。
+    // 顺序保证/失败语义由 `switch.rs` 里注入假进程操作的单元测试覆盖。
+    if process::is_workbuddy_running_for(Region::Cn) {
+        eprintln!("跳过：WorkBuddy(CN) 正在运行，本用例会关闭真实客户端");
+        return;
+    }
+
     // (a) CN 薄包装必须能切换到 CN 库里的 `cn-only`。
     let ok = switch::switch_account(None, "cn-only", false, &[])
         .expect("CN-only account must switch through the CN wrapper");
@@ -530,6 +538,12 @@ fn switch_account_for_global_binds_global_region_and_leaves_cn_untouched() {
     let cn_auth = home.path().join(auth_rel("workbuddy-desktop.info"));
     let global_auth = home.path().join(auth_rel("workbuddy-desktop-ai.info"));
     let cn_before = fs::read_to_string(&cn_auth).expect("read CN auth");
+
+    // 同 CN 用例：真实 switch 会先关闭目标区域的客户端，运行中则跳过。
+    if process::is_workbuddy_running_for(Region::Global) {
+        eprintln!("跳过：WorkBuddy(Global) 正在运行，本用例会关闭真实客户端");
+        return;
+    }
 
     // (c) `Region::Global` 必须能切换到 Global 库里的 `global-only`。
     let ok = switch::switch_account_for(Region::Global, None, "global-only", false, &[])

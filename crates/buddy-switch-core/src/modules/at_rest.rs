@@ -7,7 +7,7 @@
 //! # 密钥从哪来（**不需要逆向二进制**）
 //!
 //! ```text
-//! ELECTRON_RUN_AS_NODE=1 WorkBuddy.exe probe.js
+//! ELECTRON_RUN_AS_NODE=1 <Electron 主体> probe.js
 //!   └─ process._linkedBinding("electron_browser_workbuddy_storage").loggerGet()
 //!        └─ {version:1, atRestSecretKey:"<base64 32B>", atRestDeveloperPublicKey:"…"}
 //! ```
@@ -15,6 +15,11 @@
 //! `ELECTRON_RUN_AS_NODE=1` 让官方 exe 以**纯 Node** 模式启动（不开窗、不写数据），
 //! 原生模块已注册在二进制里 ⇒ `_linkedBinding` 照常可用。钥匙是**编译期 payload**，
 //! 不以字符串形式躺在二进制里 ⇒「grep exe 找不到」不等于「拿不到」。
+//!
+//! ⚠️ 5.12+ 客户端是**版本化布局**：根目录 `<stem>.exe` 只是 .NET 启动器，
+//! 会忽略 `ELECTRON_RUN_AS_NODE` 直接拉起 GUI；真正的 Electron 主体在
+//! `<安装目录>/versions/<版本>/<stem>-app.exe`。取钥必须用主体，见
+//! `resolve_versioned_electron_exe`（仅 Windows 与测试构建）。
 //!
 //! # 密码学参数（逐字对照客户端 `app.asar` 的 `packages/at-rest-crypto`）
 //!
@@ -322,8 +327,67 @@ pub fn client_executable_for(region: Region) -> PathBuf {
                 return path.join("Contents").join("MacOS").join(stem);
             }
         }
+        path
     }
-    path
+    #[cfg(target_os = "windows")]
+    {
+        resolve_versioned_electron_exe(&path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        path
+    }
+}
+
+/// 客户端新布局（5.12+，2026-12 实测）：真正的 Electron 主体在
+/// `<安装目录>/versions/<版本>/<stem>-app.exe`，根目录的 `<stem>.exe` 只是
+/// .NET 启动器。启动器会**忽略** `ELECTRON_RUN_AS_NODE` 直接拉起 GUI（实测日志
+/// `activation-log launch child-started`），取钥探针永远拿不到 JSON ⇒ 信封恒为
+/// `envelope_locked`、客户端自己刷新的令牌永远采纳不回来。
+///
+/// 取钥必须指向 Electron 主体；找不到版本化布局时原样返回（旧布局兼容）。
+///
+/// 生产调用只在 Windows 分支；`test` 也编进来是因为用例在**所有平台**都要跑
+/// （路径拼接与版本排序与平台无关）。不这样标注，Linux/macOS 的库构建会在
+/// `-D warnings` 下因 `dead_code` 失败。
+#[cfg(any(target_os = "windows", test))]
+fn resolve_versioned_electron_exe(launcher: &Path) -> PathBuf {
+    let fallback = launcher.to_path_buf();
+    let Some(dir) = launcher.parent() else {
+        return fallback;
+    };
+    let Some(stem) = launcher.file_stem().and_then(|stem| stem.to_str()) else {
+        return fallback;
+    };
+    let exe_name = format!("{stem}-app.exe");
+    let direct = dir.join(&exe_name);
+    if direct.is_file() {
+        return direct;
+    }
+    let Ok(entries) = std::fs::read_dir(dir.join("versions")) else {
+        return fallback;
+    };
+    entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let version = parse_dotted_version(&entry.file_name().to_string_lossy())?;
+            let candidate = entry.path().join(&exe_name);
+            candidate.is_file().then_some((version, candidate))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, candidate)| candidate)
+        .unwrap_or(fallback)
+}
+
+/// 版本目录名 → 可比较的数字段（`5.12.10` > `5.12.3`；非版本目录返回 `None`）。
+#[cfg(any(target_os = "windows", test))]
+fn parse_dotted_version(name: &str) -> Option<Vec<u64>> {
+    let parts = name
+        .trim()
+        .split('.')
+        .map(|part| part.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    (!parts.is_empty()).then_some(parts)
 }
 
 /// 探针脚本落盘路径（**每次随机名**，用完即删）。
@@ -857,6 +921,103 @@ mod tests {
                     .and_then(|p| p.file_name())
                     .and_then(|n| n.to_str()),
                 "可执行体名必须来自 Info.plist 的 CFBundleExecutable"
+            );
+        }
+    }
+
+    fn temp_layout_root() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "buddy-switch-at-rest-layout-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).expect("create root");
+        root
+    }
+
+    /// 版本化布局：取最高版本的 `<stem>-app.exe`，且按**数字段**比较。
+    ///
+    /// 变异：改回字符串排序 ⇒ `5.12.10` 会排在 `5.12.3` 前面（字典序 `"1"<"3"`）。
+    #[test]
+    fn versioned_layout_resolves_newest_electron_exe() {
+        let root = temp_layout_root();
+        let launcher = root.join("WorkBuddy.exe");
+        std::fs::write(&launcher, b"stub").expect("write launcher");
+        for version in ["5.12.2", "5.12.10", "5.12.3"] {
+            let dir = root.join("versions").join(version);
+            std::fs::create_dir_all(&dir).expect("create version dir");
+            std::fs::write(dir.join("WorkBuddy-app.exe"), b"electron").expect("write app exe");
+        }
+        // 非版本目录不得参与比较（否则会选中一个无法启动的目录）。
+        let junk = root.join("versions").join("backup");
+        std::fs::create_dir_all(&junk).expect("create junk dir");
+        std::fs::write(junk.join("WorkBuddy-app.exe"), b"junk").expect("write junk exe");
+
+        assert_eq!(
+            resolve_versioned_electron_exe(&launcher),
+            root.join("versions")
+                .join("5.12.10")
+                .join("WorkBuddy-app.exe"),
+            "必须按数字段取最高版本，且忽略非版本目录"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 版本化布局：同目录直接存在 `<stem>-app.exe` 时优先用它。
+    #[test]
+    fn versioned_layout_prefers_sibling_app_exe() {
+        let root = temp_layout_root();
+        let launcher = root.join("WorkBuddy.exe");
+        std::fs::write(&launcher, b"stub").expect("write launcher");
+        let direct = root.join("WorkBuddy-app.exe");
+        std::fs::write(&direct, b"electron").expect("write direct exe");
+        let versioned = root.join("versions").join("9.0.0");
+        std::fs::create_dir_all(&versioned).expect("create version dir");
+        std::fs::write(versioned.join("WorkBuddy-app.exe"), b"newer").expect("write versioned exe");
+
+        assert_eq!(resolve_versioned_electron_exe(&launcher), direct);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 版本化布局：找不到 Electron 主体时原样返回启动器（旧布局兼容）。
+    #[test]
+    fn versioned_layout_falls_back_to_launcher() {
+        let root = temp_layout_root();
+        let launcher = root.join("WorkBuddy.exe");
+        std::fs::write(&launcher, b"stub").expect("write launcher");
+
+        assert_eq!(resolve_versioned_electron_exe(&launcher), launcher);
+
+        // 有版本目录但没有 `-app.exe` ⇒ 仍回落，不得返回不存在的路径。
+        std::fs::create_dir_all(root.join("versions").join("5.12.3")).expect("create version dir");
+        assert_eq!(
+            resolve_versioned_electron_exe(&root.join("WorkBuddy.exe")),
+            root.join("WorkBuddy.exe")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 真机回归（2026-12-07）：版本化布局下取钥必须指向 Electron 主体。
+    ///
+    /// 只断言路径，不发探针、不碰凭据。客户端未安装或仍是旧布局时自动跳过。
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "需本机安装 WorkBuddy 客户端"]
+    fn client_executable_resolves_versioned_electron_on_this_machine() {
+        let launcher = crate::modules::auth_file::workbuddy_app_path_for(Region::Cn);
+        if !launcher.exists() {
+            return;
+        }
+        let exe = client_executable_for(Region::Cn);
+        assert!(exe.exists(), "取钥可执行文件不存在：{}", exe.display());
+        let versioned = launcher
+            .parent()
+            .is_some_and(|dir| dir.join("versions").is_dir());
+        if versioned {
+            let name = exe.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            assert!(
+                name.ends_with("-app.exe"),
+                "版本化布局下取钥必须用 Electron 主体，实际解析到：{}",
+                exe.display()
             );
         }
     }

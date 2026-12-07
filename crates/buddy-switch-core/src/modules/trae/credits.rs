@@ -817,11 +817,17 @@ fn credential_rejected(status: u16, body: &Value) -> bool {
 /// 必须把「上游拒绝凭据」与其它失败分开：前者要落 `SessionDead` 冷却，
 /// 账号卡才会**持续**显示「需重新登录」；若只在一次 toast 里报错，
 /// 用户关掉提示后页面看起来一切正常，实际上账号已经用不了了。
+///
+/// ★ 还必须把「暂时性失败」（断网 / 限频 / 上游 5xx）单独分出来：
+/// 这些**绝不能**落永久冷却 —— 否则一次网络抖动就会把账号打成「需重新登录」。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CalcCreditsError {
     /// 上游明确拒绝当前凭据（HTTP 401 / 业务码 1001）。
+    /// **只有这条**允许调用方落 `SessionDead`；且调用方必须先做过「同步 + 续期 + 重试一次」。
     CredentialRejected(String),
-    /// 网络失败、响应结构异常、其它业务错误。
+    /// 断网 / 限频 / 上游 5xx：自动等待重试一次；仍失败也只报错、**不判死**。
+    Transient(String),
+    /// 响应结构异常、其它业务错误。
     Other(String),
 }
 
@@ -830,12 +836,19 @@ impl CalcCreditsError {
     pub fn is_credential_rejected(&self) -> bool {
         matches!(self, Self::CredentialRejected(_))
     }
+
+    /// 是否属于「暂时性失败」（可等待重试、不得判死）。
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient(_))
+    }
 }
 
 impl std::fmt::Display for CalcCreditsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::CredentialRejected(message) | Self::Other(message) => f.write_str(message),
+            Self::CredentialRejected(message) | Self::Transient(message) | Self::Other(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -867,8 +880,55 @@ impl From<&str> for CalcCreditsError {
 pub async fn calc_remaining_credits(
     jwt_value: &str,
 ) -> Result<(f64, Option<i64>, f64, Vec<CreditPackage>), CalcCreditsError> {
-    let device = device_for_jwt(jwt_value)?;
-    let (status, body) = post_json_parsed(TRAE_ENTITLEMENT_PATH, jwt_value, &device).await?;
+    calc_remaining_credits_inner(TraeVariant::default(), jwt_value).await
+}
+
+/// 按**产品线变体**查询剩余积分（探针 / 401 恢复链路用）。
+///
+/// 设备映射与端点都必须按变体取：国际版凭据若用默认（国内）变体，请求会被发到
+/// `api.trae.cn`，有效快照也可能因此无法恢复（评审 P2，2026-12-07）。
+pub async fn calc_remaining_credits_for(
+    variant: TraeVariant,
+    jwt_value: &str,
+) -> Result<(f64, Option<i64>, f64, Vec<CreditPackage>), CalcCreditsError> {
+    calc_remaining_credits_inner(variant, jwt_value).await
+}
+
+async fn calc_remaining_credits_inner(
+    variant: TraeVariant,
+    jwt_value: &str,
+) -> Result<(f64, Option<i64>, f64, Vec<CreditPackage>), CalcCreditsError> {
+    let device = device_for_jwt_for(variant, jwt_value)?;
+    // 不用 `post_json_parsed`：要把「断网 / 限频 / 上游 5xx」这类**暂时性**失败
+    // 与业务/结构错误分开 —— 前者由调用方自动重试一次，且**绝不能**判「需重新登录」。
+    let (status, body_text) =
+        post_json_for(variant, TRAE_ENTITLEMENT_PATH, jwt_value, &device).await;
+    if status == 0 {
+        return Err(CalcCreditsError::Transient(body_text));
+    }
+    if status == 429 {
+        return Err(CalcCreditsError::Transient(
+            "上游限频（HTTP 429），已自动重试一次".into(),
+        ));
+    }
+    if (500..=599).contains(&status) {
+        return Err(CalcCreditsError::Transient(format!(
+            "上游服务异常（HTTP {status}），已自动重试一次"
+        )));
+    }
+    // 裸 401 先于 JSON 解析判定：上游拒绝凭据时响应体可能不是 JSON（HTML 错误页），
+    // 先解析会把「会话失效」误报成「响应格式异常」。
+    if status == 401 {
+        return Err(CalcCreditsError::CredentialRejected(
+            "凭据已失效，请重新登录该账号（上游未通过认证）".into(),
+        ));
+    }
+    let body = serde_json::from_str::<Value>(&body_text).map_err(|_| {
+        CalcCreditsError::Other(format!(
+            "HTTP {status}: 非 JSON 响应: {}",
+            truncate(&body_text, 200)
+        ))
+    })?;
 
     // 凭据被上游吊销时，响应体的 `user_entitlement_pack_list` 是**空数组**而不是缺键，
     // 若继续按正常路径解析，会把「认证失败」误当成「剩余 0 积分」并覆盖缓存。
@@ -943,6 +1003,71 @@ pub async fn calc_remaining_credits(
     ))
 }
 
+/// 暂时性失败的重试等待：断网 / 429 / 上游 5xx 由调用方自动重试一次。
+///
+/// 只等 1.2 秒而不是跟着 `Retry-After` 等 —— 这是同步查询路径，等几十秒会把
+/// 账号页整批拖住；1.2 秒足够吃掉一次网络抖动与瞬时 429。
+const CREDITS_TRANSIENT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// 带恢复的积分查询（**唯一入口**，单账号与批量都必须走这里）：
+///
+/// 1. 断网 / 限频 / 上游 5xx ⇒ 等待后**重试一次**；
+/// 2. 401 / 业务码 1001 ⇒ 先本地同步（客户端实时目录 / 快照里更新的凭据）并
+///    必要时强制续期，再用新 JWT **重试一次**；
+/// 3. 只有「重试仍被拒」或「续期材料确定失效」才返回 [`CalcCreditsError::CredentialRejected`]，
+///    调用方据此落 `SessionDead`。暂时性续期失败按 [`CalcCreditsError::Transient`] 返回，
+///    **不判死**。
+///
+/// 返回 `(结果, 判定所用的 JWT)` —— 冷却指纹必须取最后实际使用的那份凭据
+/// （续期换了新令牌后，旧指纹会让「凭据已换新」的自动失效逻辑失灵）。
+async fn calc_remaining_with_recovery(
+    variant: TraeVariant,
+    user_id: &str,
+    initial_jwt: String,
+) -> (
+    Result<(f64, Option<i64>, f64, Vec<CreditPackage>), CalcCreditsError>,
+    String,
+) {
+    let mut jwt = initial_jwt;
+    let mut result = calc_remaining_credits_for(variant, &jwt).await;
+    /* 暂时性失败（断网 / 429 / 5xx）重试一次。★ 重试结果**不能直接返回**：
+    第二次如果是 401，同样要走下面的同步 + 续期 + 重试，否则外层会把它当
+    「确定失效」写入永久冷却（评审 P2，2026-12-07）。 */
+    if result
+        .as_ref()
+        .err()
+        .is_some_and(CalcCreditsError::is_transient)
+    {
+        tokio::time::sleep(CREDITS_TRANSIENT_RETRY_DELAY).await;
+        result = calc_remaining_credits_for(variant, &jwt).await;
+    }
+    match result {
+        Ok(value) => return (Ok(value), jwt),
+        Err(error) if !error.is_credential_rejected() => return (Err(error), jwt),
+        // 凭据被拒 ⇒ 下面对「同步 + 续期 + 重试一次」。
+        Err(_) => {}
+    }
+    // ★ 穷尽恢复（2026-12-07 评审）：逐个尝试账号库 / 快照 / 客户端实时目录，
+    //   最后才判定「需重新登录」。客户端持有登录态时全部来源只读；失败不判死。
+    let recovered =
+        crate::modules::trae::account::recover_jwt_exhaustive_for(variant, user_id).await;
+    match recovered {
+        Ok(outcome) => {
+            jwt = outcome.jwt;
+            // 恢复函数已用探针证明该令牌可用；这里再取一次数据并返回。
+            (calc_remaining_credits_for(variant, &jwt).await, jwt)
+        }
+        Err(failure) if failure.is_unrecoverable() => (
+            Err(CalcCreditsError::CredentialRejected(failure.into_message())),
+            jwt,
+        ),
+        Err(failure) => (
+            Err(CalcCreditsError::Transient(failure.into_message())),
+            jwt,
+        ),
+    }
+}
+
 /// 「最早到期」：只在**还有剩余**、且 `expire_time > now` 的包里取（纯函数，便于单测）。
 ///
 /// ## ★ 为什么必须要求「还有剩余」
@@ -1015,22 +1140,24 @@ pub async fn refresh_remaining_for_variant(
 ) -> Result<f64, String> {
     let account = crate::modules::trae::account::find_for(variant, user_id).ok_or("账号不存在")?;
     // 请求前先自动续期：能续期就续期，不能续期才让用户重新登录。
-    // 无法续期时仍用旧 JWT 请求一次，由 401 走原有的 SessionDead 标记（卡片据此提示）。
+    // 无法续期时仍用旧 JWT 请求一次，由 401 走「同步/续期 + 重试」的恢复链路。
     let jwt_value = match crate::modules::trae::account::ensure_jwt_for(variant, user_id).await {
         Ok(jwt) => jwt,
         Err(error) if error.is_unrecoverable() => account.jwt.clone(),
         Err(error) => return Err(error.to_string()),
     };
-    let (credits, expire_at, _purchased, packages) = match calc_remaining_credits(&jwt_value).await
-    {
+    let (outcome, used_jwt) = calc_remaining_with_recovery(variant, user_id, jwt_value).await;
+    let (credits, expire_at, _purchased, packages) = match outcome {
         Ok(value) => value,
         Err(error) => {
             /* 凭据被上游拒绝时要落**持久**状态：只弹一次 toast，用户关掉后
             卡片上没有任何痕迹，等于什么都没发生。`SessionDead` 会让卡片
             显示「需重新登录」，重新登录 / JWT 换新成功后由登录路径清除。
-            同时记下判定时的凭据指纹，换到新令牌后这条判定自动失效（#108 §P0-A）。 */
+            ⚠️ 只有「同步 + 续期 + 重试」之后仍被拒（`CredentialRejected`）才允许走到这里；
+            断网 / 限频这类暂时性失败只会是 `Transient`，不落永久冷却。
+            指纹取最后实际使用的那份 JWT（续期成功过就是新令牌）。 */
             if error.is_credential_rejected() {
-                let credential_exp = crate::modules::trae::jwt::parse(&jwt_value).exp_timestamp;
+                let credential_exp = crate::modules::trae::jwt::parse(&used_jwt).exp_timestamp;
                 save_cooldown_with_credential_for(
                     variant,
                     user_id,
@@ -1104,6 +1231,38 @@ enum RefreshOneOutcome {
     },
 }
 
+/// 批量刷新期间收集的**账号级**冷却变更。
+///
+/// 不在网络阶段结束时整份回写开始前的快照：那会把期间用户手动解除的冷却、
+/// 签到等路径写入的新状态一起覆盖（2026-12-07 评审 P2）。提交时由
+/// [`apply_cooldown_changes_for`] 在闸门内重读最新文件，只应用这些账号的变更。
+enum CooldownChange {
+    /// 取积分成功且剩余 > 0 ⇒ 清除该账号的冷却（会话可用是独立的正面证据）。
+    Thaw,
+    /// 凭据被上游明确拒绝 ⇒ 写入永久 `SessionDead`。
+    SessionDead(CooldownEntry),
+}
+
+/// 把批量刷新收集的账号级变更合并进**最新**冷却文件（锁内重读，不碰别的账号）。
+fn apply_cooldown_changes_for(
+    variant: TraeVariant,
+    changes: &std::collections::HashMap<String, CooldownChange>,
+) {
+    let _ = update_cooldowns_for(variant, |latest| {
+        for (uid, change) in changes {
+            match change {
+                CooldownChange::Thaw => {
+                    latest.cooldowns.remove(uid);
+                }
+                CooldownChange::SessionDead(entry) => {
+                    latest.cooldowns.insert(uid.clone(), entry.clone());
+                }
+            }
+        }
+        ((), true)
+    });
+}
+
 /// 批量刷新**该变体**所有账号的剩余积分，返回成功 / 失败汇总。
 ///
 /// 顺带执行**自动解冻**：某账号查询成功且剩余积分 > 0 时清除冷却（**含 `SessionDead`**）。
@@ -1118,12 +1277,14 @@ pub async fn refresh_all_remaining_for(variant: TraeVariant) -> RefreshAllSummar
     let accounts = crate::modules::trae::account::entries_for(variant);
     let total = accounts.len();
     let mut remaining = load_remaining_for(variant);
-    let mut cooldowns = load_cooldowns_for(variant);
+    // 这份快照**只用于读取**解冻判据（网络请求前哪几个账号处于冷却）。
+    // 落盘一律走账号级变更合并 —— 整份回写会把刷新期间的外部改动一起覆盖。
+    let cooldowns_snapshot = load_cooldowns_for(variant);
     let mut succeeded = 0usize;
-    let mut thawed = 0usize;
     let mut purchased_today = 0.0_f64;
     let mut failures: Vec<(String, String)> = Vec::new();
-    let mut cooldowns_dirty = false;
+    let mut cooldown_changes: std::collections::HashMap<String, CooldownChange> =
+        std::collections::HashMap::new();
 
     let mut outcomes: Vec<Option<RefreshOneOutcome>> = (0..total).map(|_| None).collect();
     {
@@ -1146,13 +1307,14 @@ pub async fn refresh_all_remaining_for(variant: TraeVariant) -> RefreshAllSummar
                             Err(error) => {
                                 return (
                                     index,
-                                    Err(CalcCreditsError::Other(error.to_string())),
+                                    Err(CalcCreditsError::Transient(error.to_string())),
                                     fallback_jwt,
                                 )
                             }
                         };
-                    let result = calc_remaining_credits(&jwt).await;
-                    (index, result, jwt)
+                    // 同步 + 续期 + 重试一次都在这里统一处理（见函数文档）。
+                    let (result, used_jwt) = calc_remaining_with_recovery(variant, &uid, jwt).await;
+                    (index, result, used_jwt)
                 });
             }
             let Some(joined) = tasks.join_next().await else {
@@ -1203,10 +1365,9 @@ pub async fn refresh_all_remaining_for(variant: TraeVariant) -> RefreshAllSummar
                 // 后果是闭环死锁：`SessionDead` ⇒ `disabled` ⇒ 不路由（`note_success` 断掉）
                 // ⇒ 签到跳过（`clear_cooldown_for` 轮不到）⇒ 只剩人工「解除冷却」一条路。
                 // 现场证据：积分文件 08:07 仍在刷新，冷却文件停在 10-26 19:40 一动不动。
-                let thawable = should_thaw(credits, cooldowns.cooldowns.get(uid));
+                let thawable = should_thaw(credits, cooldowns_snapshot.cooldowns.get(uid));
                 if thawable {
-                    cooldowns.cooldowns.remove(uid);
-                    thawed += 1;
+                    cooldown_changes.insert(uid.clone(), CooldownChange::Thaw);
                     store::append_log(
                         &paths::app_log_file(),
                         &format!(
@@ -1223,13 +1384,13 @@ pub async fn refresh_all_remaining_for(variant: TraeVariant) -> RefreshAllSummar
             }) => {
                 /* 凭据被上游拒绝 ⇒ 落永久冷却，让账号卡持续显示「需重新登录」。
                 否则批量刷新只回一行失败数，页面关掉提示后看不出哪个账号坏了。
-                ⚠️ 写**内存里的** `cooldowns`，与自动解冻共用末尾那一次落盘 ——
-                中途单独 `save_cooldown_for` 会被后面的解冻写回覆盖掉。 */
+                ⚠️ 只收集**本账号**的变更，末尾在闸门内合并；不能整份回写开始前的
+                快照（会覆盖刷新期间用户解除 / 签到写入的冷却）。 */
                 if credential_rejected {
-                    cooldowns
-                        .cooldowns
-                        .insert(uid.clone(), session_dead_entry(&reason, credential_exp));
-                    cooldowns_dirty = true;
+                    cooldown_changes.insert(
+                        uid.clone(),
+                        CooldownChange::SessionDead(session_dead_entry(&reason, credential_exp)),
+                    );
                 }
                 store::append_log(
                     &paths::app_log_file(),
@@ -1252,9 +1413,8 @@ pub async fn refresh_all_remaining_for(variant: TraeVariant) -> RefreshAllSummar
     let _ = save_remaining_for(variant, &remaining);
     record_daily_snapshot_for(variant, purchased_today);
 
-    if thawed > 0 || cooldowns_dirty {
-        cooldowns.updated_at = Some(store::now_iso());
-        let _ = store::write_json(&paths::cooldowns_file_for(variant), &cooldowns);
+    if !cooldown_changes.is_empty() {
+        apply_cooldown_changes_for(variant, &cooldown_changes);
     }
     RefreshAllSummary {
         total,
@@ -1387,6 +1547,31 @@ pub fn save_cooldown_for(
 /// 传 `Some(exp)` 后，`account_view` 会在渲染时比对当前 JWT 的 `exp`：
 /// 不一致 ⇒ 这条判定针对的是**上一份**凭据，自动失效。于是「重新登录 / 续期 /
 /// 手动粘贴」这些只写账号库、不碰冷却表的出口，**无需改动即可自愈**。
+/// 冷却表「锁内重读 → 改 → 写」的唯一入口。
+///
+/// 与备份导入共用同路径 [`file_gate`](crate::modules::file_gate) 闸门：批量刷新在
+/// 网络阶段前读了快照，若结束时整份回写，会把期间用户手动解除的冷却 / 签到写入的
+/// 新状态一起覆盖（2026-12-07 评审 P2）。因此所有写路径都在锁内重读最新文件，
+/// 只应用本次的账号级变更。
+///
+/// `update` 返回 `(结果, 是否有改动)`：无改动不落盘（清一条不存在的冷却不该刷新
+/// `updated_at` / 改写文件）。
+fn update_cooldowns_for<T>(
+    variant: TraeVariant,
+    update: impl FnOnce(&mut CooldownsFile) -> (T, bool),
+) -> Result<T, String> {
+    let path = paths::cooldowns_file_for(variant);
+    crate::modules::file_gate::with_lock(&path, || {
+        let mut file = store::read_json(&path);
+        let (result, changed) = update(&mut file);
+        if changed {
+            file.updated_at = Some(store::now_iso());
+            store::write_json(&path, &file)?;
+        }
+        Ok(result)
+    })
+}
+
 pub fn save_cooldown_with_credential_for(
     variant: TraeVariant,
     user_id: &str,
@@ -1395,48 +1580,45 @@ pub fn save_cooldown_with_credential_for(
     reason: &str,
     credential_exp: Option<i64>,
 ) {
-    let mut file = load_cooldowns_for(variant);
     let now = chrono::Local::now().timestamp();
+    let _ = update_cooldowns_for(variant, |file| {
+        if cooldown_seconds == 0 {
+            // 0 = 不冷却：清掉旧记录，避免残留的 error_count 影响下次判定。
+            let removed = file.cooldowns.remove(user_id).is_some();
+            return ((), removed);
+        }
 
-    if cooldown_seconds == 0 {
-        // 0 = 不冷却：清掉旧记录，避免残留的 error_count 影响下次判定。
-        file.cooldowns.remove(user_id);
-        file.updated_at = Some(store::now_iso());
-        let _ = store::write_json(&paths::cooldowns_file_for(variant), &file);
-        return;
-    }
-
-    let (until, error_count) = if cooldown_seconds == -1 {
-        (9_999_999_999_i64, 0)
-    } else if matches!(error_type, "Server" | "Client") {
-        let count = file
-            .cooldowns
-            .get(user_id)
-            .map(|entry| entry.error_count)
-            .unwrap_or(0)
-            + 1;
-        if count < 3 {
-            (0, count)
+        let (until, error_count) = if cooldown_seconds == -1 {
+            (9_999_999_999_i64, 0)
+        } else if matches!(error_type, "Server" | "Client") {
+            let count = file
+                .cooldowns
+                .get(user_id)
+                .map(|entry| entry.error_count)
+                .unwrap_or(0)
+                + 1;
+            if count < 3 {
+                (0, count)
+            } else {
+                (now + cooldown_seconds, 0)
+            }
         } else {
             (now + cooldown_seconds, 0)
-        }
-    } else {
-        (now + cooldown_seconds, 0)
-    };
+        };
 
-    file.cooldowns.insert(
-        user_id.to_string(),
-        CooldownEntry {
-            error_type: error_type.to_string(),
-            until,
-            reason: reason.to_string(),
-            error_count,
-            credential_exp,
-            judged_at: Some(now),
-        },
-    );
-    file.updated_at = Some(store::now_iso());
-    let _ = store::write_json(&paths::cooldowns_file_for(variant), &file);
+        file.cooldowns.insert(
+            user_id.to_string(),
+            CooldownEntry {
+                error_type: error_type.to_string(),
+                until,
+                reason: reason.to_string(),
+                error_count,
+                credential_exp,
+                judged_at: Some(now),
+            },
+        );
+        ((), true)
+    });
 }
 
 /// 清除某账号的冷却（默认变体，兼容壳）。
@@ -1446,12 +1628,10 @@ pub fn clear_cooldown(user_id: &str) -> Result<(), String> {
 
 /// 清除某账号的冷却（按变体分家；手动或签到成功后调用）。
 pub fn clear_cooldown_for(variant: TraeVariant, user_id: &str) -> Result<(), String> {
-    let mut file = load_cooldowns_for(variant);
-    if file.cooldowns.remove(user_id).is_some() {
-        file.updated_at = Some(store::now_iso());
-        store::write_json(&paths::cooldowns_file_for(variant), &file)?;
-    }
-    Ok(())
+    update_cooldowns_for(variant, |file| {
+        ((), file.cooldowns.remove(user_id).is_some())
+    })
+    .map(|_| ())
 }
 
 /// 清除**该变体**全部账号的冷却（默认变体，兼容壳）。
@@ -1464,14 +1644,13 @@ pub fn clear_all_cooldowns() -> Result<usize, String> {
 /// 用途：该变体所有账号同时被冷却导致大面积失败时的一键恢复。
 /// 范围限定在变体内 —— 「清空 Trae Work 的冷却」不该顺手解冻 Trae CN 的账号。
 pub fn clear_all_cooldowns_for(variant: TraeVariant) -> Result<usize, String> {
-    let mut file = load_cooldowns_for(variant);
-    let count = file.cooldowns.len();
-    if count > 0 {
-        file.cooldowns.clear();
-        file.updated_at = Some(store::now_iso());
-        store::write_json(&paths::cooldowns_file_for(variant), &file)?;
-    }
-    Ok(count)
+    update_cooldowns_for(variant, |file| {
+        let count = file.cooldowns.len();
+        if count > 0 {
+            file.cooldowns.clear();
+        }
+        (count, count > 0)
+    })
 }
 
 #[cfg(test)]
@@ -1822,6 +2001,92 @@ mod tests {
             ..dead.clone()
         };
         assert!(!should_thaw(1.0, Some(&empty)));
+    }
+
+    /// ★★ 批量刷新的冷却提交必须**合并**，不能整份回写开始前的快照。
+    ///
+    /// 现场：刷新要跑几分钟；期间用户手动解除 A 的冷却、签到为 C 写入新冷却；
+    /// 刷新结束时若把旧快照整份写回 ⇒ A 的冷却复活、C 的新状态丢失。
+    ///
+    /// 可证伪：把 `apply_cooldown_changes_for` 改回「写开始前的整份快照」⇒
+    /// 第一条与第三条断言红。
+    #[test]
+    fn cooldown_commit_merges_instead_of_overwriting_concurrent_changes() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        // 刷新开始时的状态：A / B 都在冷却。
+        save_cooldown_with_credential_for(variant, "uid-a", "SessionDead", -1, "旧判定", None);
+        save_cooldown_with_credential_for(variant, "uid-b", "SoftRate", 60, "限频", None);
+
+        // 刷新进行中：用户解除 A；签到 / 其它路径为 C 写入新冷却。
+        clear_cooldown_for(variant, "uid-a").expect("解除冷却");
+        save_cooldown_with_credential_for(variant, "uid-c", "SoftRate", 60, "刷新期间新增", None);
+
+        // 批量刷新此刻才提交自己的账号级变更：B 解冻（积分成功）、D 判死（凭据被拒）。
+        let mut changes = std::collections::HashMap::new();
+        changes.insert("uid-b".to_string(), CooldownChange::Thaw);
+        changes.insert(
+            "uid-d".to_string(),
+            CooldownChange::SessionDead(session_dead_entry("凭据被上游拒绝", None)),
+        );
+        apply_cooldown_changes_for(variant, &changes);
+
+        let after = load_cooldowns_for(variant);
+        assert!(
+            !after.cooldowns.contains_key("uid-a"),
+            "刷新期间被用户解除的冷却不得被旧快照复活"
+        );
+        assert!(
+            !after.cooldowns.contains_key("uid-b"),
+            "本轮成功账号的解冻必须生效"
+        );
+        assert!(
+            after.cooldowns.contains_key("uid-c"),
+            "刷新期间新增的冷却必须保留"
+        );
+        assert_eq!(
+            after
+                .cooldowns
+                .get("uid-d")
+                .map(|entry| entry.error_type.as_str()),
+            Some("SessionDead"),
+            "本轮判死的账号必须落库"
+        );
+    }
+
+    /// 冷却写路径必须与批量刷新 / 备份导入共用**同一把**路径闸门。
+    ///
+    /// 可证伪：去掉 `update_cooldowns_for` 里的 `with_lock` ⇒ 第一条断言红
+    /// （闸门被占时 clear 仍然完成了写入）。
+    #[test]
+    fn cooldown_writes_share_the_file_gate() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        save_cooldown_for(variant, "uid-gate", "SoftRate", 60, "限频");
+        let path = paths::cooldowns_file_for(variant);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        crate::modules::file_gate::with_lock(&path, || {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let outcome = clear_cooldown_for(variant, "uid-gate");
+                let _ = tx.send(outcome.is_ok());
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(150))
+                    .is_err(),
+                "冷却表闸门被占时写操作必须等待 —— 说明它没和批量刷新 / 备份导入共用一把锁"
+            );
+        });
+
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "闸门释放后清除冷却必须成功"
+        );
+        assert!(!load_cooldowns_for(variant)
+            .cooldowns
+            .contains_key("uid-gate"));
     }
 
     /// ★★ issue #108 §P0-A：凭据指纹必须**双向**成立。

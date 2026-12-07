@@ -723,6 +723,10 @@ fn mismatch_json(mismatch: &auth_file::RegionMismatch) -> Value {
 // 闭包末尾构造 `Some(...)`，与 tauri 侧同构；改成 `map` 会让两边 diff 变大。
 async fn api_status(RawQuery(query): RawQuery) -> Response {
     let region = parse_region(query_value(query.as_deref(), "region").as_deref());
+    // D59：客户端若因会话过期登出而本机仍有有效材料，自动写回（不启动客户端）。
+    // 读路径**不等待** Trae 的上游探针：统一走后台入口（CAS 节流 + 短超时），
+    // 状态查询立即返回本地状态（2026-12-07 评审 P2）。
+    buddy_switch_core::modules::auto_restore::spawn_background_restore();
     // 安全红线 F：读取后校验凭据域归属；不匹配即拒绝使用该凭据（current 置空），
     // 并把结构化冲突信息交给前端渲染修复指引。
     let (auth, region_mismatch) = match auth_file::read_auth_file_checked_for(region) {
@@ -827,9 +831,13 @@ async fn api_accounts_list(RawQuery(query): RawQuery) -> Response {
             Err(error) => json_err(error, StatusCode::BAD_REQUEST),
         },
         Product::Trae => match require_trae_region(scope) {
-            Ok(region) => json_ok(trae::handlers::accounts_overview_for(
-                trae_variant_of_region(region),
-            )),
+            Ok(region) => {
+                // D59：自动反向恢复走统一后台入口（读路径不等待上游探针）。
+                buddy_switch_core::modules::auto_restore::spawn_background_restore();
+                json_ok(trae::handlers::accounts_overview_for(
+                    trae_variant_of_region(region),
+                ))
+            }
             Err(error) => json_err(error, StatusCode::BAD_REQUEST),
         },
         Product::Qoder => qoder_scope_not_applicable(),
@@ -3722,6 +3730,8 @@ async fn api_trae_capabilities() -> Response {
 /// GET /api/trae/accounts —— 账号 + 分组 + 计数（`variant` 可选，缺省默认变体）。
 async fn api_trae_accounts(RawQuery(query): RawQuery) -> Response {
     let variant = parse_trae_variant(query_value(query.as_deref(), "variant").as_deref());
+    // D59：自动反向恢复走统一后台入口（读路径不等待上游探针）。
+    buddy_switch_core::modules::auto_restore::spawn_background_restore();
     json_ok(trae::handlers::accounts_overview_for(variant))
 }
 
@@ -4171,10 +4181,16 @@ async fn api_trae_import_accounts(Json(body): Json<Value>) -> Response {
 /// POST /api/trae/legacy-merge —— 旧产品线账号库并入国内版区域账号库（幂等）。
 ///
 /// 无请求体（无参数）：合并的输入是磁盘上的旧库文件，输出是合并报告。
+/// `spawn_blocking`：合并要读写 JSON 并搬快照目录（还要拿 `profile_op_lock`），
+/// 不能在异步 worker 上等锁或做整目录复制。
 async fn api_trae_legacy_merge() -> Response {
-    match trae::handlers::merge_legacy_regions() {
-        Ok(value) => json_ok(value),
-        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    match tokio::task::spawn_blocking(trae::handlers::merge_legacy_regions).await {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("合并遗留数据失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
     }
 }
 

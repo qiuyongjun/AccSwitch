@@ -150,6 +150,10 @@ pub async fn get_status(region: Option<String>) -> Result<AppStatus, String> {
     // Tauri 主线程执行，标题栏拖拽期间一旦焦点事件触发状态刷新，就会阻塞
     // 原生窗口消息循环。放入 blocking 线程，保持窗口移动与 IPC 查询解耦。
     let region = parse_region(region.as_deref());
+    // D59：客户端若因会话过期登出而本机仍有有效材料，自动写回认证文件（不启动客户端）。
+    // 读路径**不等待** Trae 的上游探针（每变体 HTTP 超时 120s）：统一走后台入口
+    //（CAS 节流去重 + 短超时），状态查询立即返回本地状态（2026-12-07 评审 P2）。
+    buddy_switch_core::modules::auto_restore::spawn_background_restore();
     tauri::async_runtime::spawn_blocking(move || build_app_status(region))
         .await
         .map_err(|error| format!("查询应用状态失败: {error}"))
@@ -242,6 +246,8 @@ pub async fn accounts_list(scope: String) -> Result<Value, String> {
         Product::Workbuddy => Ok(wb_accounts_value(require_wb_region(scope)?)),
         Product::Trae => {
             let variant = trae_variant_of_region(require_trae_region(scope)?);
+            // D59：自动反向恢复走统一后台入口（读路径不等待上游探针）。
+            buddy_switch_core::modules::auto_restore::spawn_background_restore();
             tauri::async_runtime::spawn_blocking(move || {
                 trae::handlers::accounts_overview_for(variant)
             })
@@ -3213,6 +3219,8 @@ pub fn get_trae_capabilities() -> Value {
 #[tauri::command]
 pub async fn get_trae_accounts(variant: Option<String>) -> Result<Value, String> {
     let variant = parse_trae_variant(variant.as_deref());
+    // D59：自动反向恢复走统一后台入口（读路径不等待上游探针）。
+    buddy_switch_core::modules::auto_restore::spawn_background_restore();
     tauri::async_runtime::spawn_blocking(move || trae::handlers::accounts_overview_for(variant))
         .await
         .map_err(|error| format!("读取 Trae 账号总览失败: {error}"))
@@ -3513,9 +3521,17 @@ pub fn trae_carrier_export(
 }
 
 /// POST /api/trae/login/carrier/import —— 导入登录态迁移包，落成快照槽位。
+///
+/// `async` + `spawn_blocking`：导入与保存 / 删除 / 切换共用 `profile_op_lock`，
+/// 同步命令在主线程等锁会冻住窗口消息循环。
 #[tauri::command(rename_all = "camelCase")]
-pub fn trae_carrier_import(text: String, variant: Option<String>) -> Result<Value, String> {
-    trae::handlers::carrier_import_text_for(parse_trae_variant(variant.as_deref()), &text)
+pub async fn trae_carrier_import(text: String, variant: Option<String>) -> Result<Value, String> {
+    let variant = parse_trae_variant(variant.as_deref());
+    tauri::async_runtime::spawn_blocking(move || {
+        trae::handlers::carrier_import_text_for(variant, &text)
+    })
+    .await
+    .map_err(|error| format!("导入迁移包失败: {error}"))?
 }
 
 /// POST /api/trae/accounts/import —— 按选中索引导入，返回计数与最新账号视图。

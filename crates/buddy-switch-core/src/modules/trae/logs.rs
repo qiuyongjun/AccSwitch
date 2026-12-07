@@ -630,9 +630,9 @@ mod tests {
             let _ = std::fs::create_dir_all(parent);
         }
         let text = concat!(
-            "[2026-10-27 09:57:18] OAuth 登录成功【Trae CN】: user=3810270489353475 name=QYJ jwt到期=336.0h\n",
-            "[2026-10-27 09:59:04] JWT 自动刷新成功: user=3810270489353475 新到期=336.0h\n",
-            "[2026-10-27 10:00:01] 签到记录 userId=3810270489353475 action=fail delta=0 code=500\n",
+            "[2026-10-27 09:57:18] OAuth 登录成功【Trae CN】: user=1000000000000001 name=QYJ jwt到期=336.0h\n",
+            "[2026-10-27 09:59:04] JWT 自动刷新成功: user=1000000000000001 新到期=336.0h\n",
+            "[2026-10-27 10:00:01] 签到记录 userId=1000000000000001 action=fail delta=0 code=500\n",
             "[2026-10-26 09:25:52] 签到完成: 成功 1/已签到 0/失败 0/总计 1\n",
         );
         std::fs::write(&path, text).expect("写入测试日志");
@@ -653,7 +653,7 @@ mod tests {
         );
         assert_eq!(structured[0]["checkin"]["action"], "fail");
         assert_eq!(structured[0]["checkin"]["code"], 500);
-        assert_eq!(structured[0]["checkin"]["userId"], "3810270489353475");
+        assert_eq!(structured[0]["checkin"]["userId"], "1000000000000001");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -720,10 +720,10 @@ mod tests {
     #[test]
     fn parse_checkin_record_reads_contract_fields() {
         let record = parse_checkin_record(
-            "签到记录 userId=3810270489353475 action=claim_ok delta=100 code=0",
+            "签到记录 userId=1000000000000001 action=claim_ok delta=100 code=0",
         )
         .expect("契约行必须解析成功");
-        assert_eq!(record.user_id, "3810270489353475");
+        assert_eq!(record.user_id, "1000000000000001");
         assert_eq!(record.action, "claim_ok");
         assert_eq!(record.delta, 100);
         assert_eq!(record.code, Some(0));
@@ -748,8 +748,8 @@ mod tests {
     #[test]
     fn parse_checkin_record_rejects_non_signed_lines() {
         for message in [
-            "OAuth 登录成功【Trae CN】: user=3810270489353475 name=QYJ jwt到期=336.0h",
-            "JWT 自动刷新成功: user=3810270489353475 新到期=336.0h",
+            "OAuth 登录成功【Trae CN】: user=1000000000000001 name=QYJ jwt到期=336.0h",
+            "JWT 自动刷新成功: user=1000000000000001 新到期=336.0h",
             "签到完成: 成功 1/已签到 0/失败 0/总计 1",
             "状态预检失败 [账号353475] code=Some(500) boom —— 仍尝试 claim",
             "设备凭证回落：账号无绑定 deviceId",

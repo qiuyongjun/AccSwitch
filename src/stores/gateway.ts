@@ -59,13 +59,30 @@ const PROBE_POLL_MS = 1000;
  * 组件里的 timer 会随卸载被遗忘 —— 于是「切走再切回」会留下多个并发轮询。
  * 这里由 store 单点持有，卡片卸载时显式调 `stopProbePolling()` 清掉。
  */
-let probeTimer: ReturnType<typeof setInterval> | null = null;
+let probeTimer: ReturnType<typeof setTimeout> | null = null;
 
 function stopProbeTimer(): void {
   if (probeTimer !== null) {
-    clearInterval(probeTimer);
+    clearTimeout(probeTimer);
     probeTimer = null;
   }
+}
+
+/**
+ * `probeStatus` 请求令牌（模块级）：每发起一次 / 每停止一次轮询都递增。
+ *
+ * 迟到响应（切区、卸载后返回，或更旧的轮询结果）令牌对不上 ⇒ **整个丢弃**：
+ * 不写探测状态、不重启定时器。没有它，国内区迟到的那次响应会覆盖国际区的
+ * 探测状态，并把旧区的轮询重新拉起来（2026-12-07 评审 P2）。
+ */
+let probeFetchToken = 0;
+
+/** 各作用域的探测作业初值（全 `null`）。 */
+function emptyProbeJobs(): Record<Scope, ModelProbeJob | null> {
+  return Object.fromEntries(SCOPES.map((scope) => [scope, null])) as Record<
+    Scope,
+    ModelProbeJob | null
+  >;
 }
 
 /** 兼容后端可能缺字段：始终补齐两个 region。 */
@@ -97,12 +114,14 @@ interface GatewayState {
   strategies: Record<Region, AccountStrategyView>;
   logs: GatewayLogEntry[];
   /**
-   * 最近一次（或进行中）的**限流探测作业**（方案 §3.1）。
+   * 各**作用域**最近一次（或进行中）的**限流探测作业**（方案 §3.1）。
    *
-   * `null` = 从未跑过 / 已被换作用域清掉（后端以 `{ phase: "idle" }` 表示）。
+   * `null` = 该作用域从未跑过（后端以 `{ phase: "idle" }` 表示）。
+   * 按作用域分家：切区后读的是新作用域自己的作业 —— 旧区的结果不会画到新区的
+   * 账号 / 模型轴上（2026-12-07 评审 P2）。
    * 与后端 `ProbeJob` 的 wire 形状**逐字段一致**（snake_case，见 `model_probe.rs`）。
    */
-  probe: ModelProbeJob | null;
+  probes: Record<Scope, ModelProbeJob | null>;
   /**
    * **被动底色（来源之一）**：客户端限流台账（`client_limits`）里「仍受限」的 `uid × 模型`。
    *
@@ -167,7 +186,7 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
   strategies: defaultStrategies(),
   logs: [],
   // 探测未跑过（后端 `{ phase: "idle" }` 归一为 `null`）；被动底色懒加载，默认空表。
-  probe: null,
+  probes: emptyProbeJobs(),
   probePassive: {},
   loading: false,
   saving: false,
@@ -311,25 +330,38 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
   },
 
   async startProbe(args) {
+    // 记录发起时的轮询轮次：期间切区 / 卸载会让它过期（见 `probeFetchToken`）。
+    const session = probeFetchToken;
     const result = await api.probeStart(args);
-    // 启动后立刻拉一次快照（`running` 会在 `refreshProbeStatus` 里起轮询）。
-    await get().refreshProbeStatus(args.scope);
+    // 已切区 / 已卸载 ⇒ 不再拉旧作用域的快照，更不能把旧区的轮询拉起来。
+    if (session === probeFetchToken) {
+      // 启动后立刻拉一次快照（`running` 会在 `refreshProbeStatus` 里起轮询）。
+      await get().refreshProbeStatus(args.scope);
+    }
     return result;
   },
 
   async refreshProbeStatus(scope) {
+    const token = ++probeFetchToken;
     try {
       const job = await api.probeStatus(scope);
+      // 迟到响应（期间已有更新的请求 / 已停止轮询）⇒ 整个丢弃，见 `probeFetchToken`。
+      if (token !== probeFetchToken) return;
       // 后端用 `{ phase: "idle" }` 表示「从未跑过」⇒ 归一成 `null`（其余档字段齐全）。
       const next =
         job && (job as ModelProbeJob).phase && (job as ModelProbeJob).phase !== "idle"
           ? (job as ModelProbeJob)
           : null;
-      set({ probe: next });
+      // 只写**本作用域**那一格：切区后另一个作用域的作业保持各自独立。
+      set((s) => ({ probes: { ...s.probes, [scope]: next } }));
       if (next && next.phase === "running") {
-        // `running` ⇒ 续轮询（`setInterval` 单实例；已在跑时先清再起，杜绝并发）。
+        /* `running` ⇒ 续轮询。必须是**响应完成后**再排下一轮（链式 `setTimeout`），
+        不能用固定间隔：响应慢于间隔时，每轮结果回来前都已有更新的请求发出 ⇒
+        全被当作迟到响应丢弃（含 `done`），界面永远停在「进行中」
+        （2026-12-07 评审 P2）。单实例：已在跑时先清再起，杜绝并发。 */
         stopProbeTimer();
-        probeTimer = setInterval(() => {
+        probeTimer = setTimeout(() => {
+          probeTimer = null;
           void get().refreshProbeStatus(scope);
         }, PROBE_POLL_MS);
       } else {
@@ -337,17 +369,20 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
         stopProbeTimer();
       }
     } catch (e) {
+      if (token !== probeFetchToken) return;
       stopProbeTimer();
       set({ error: api.asError(e) });
     }
   },
 
   async cancelProbe(scope) {
+    const session = probeFetchToken;
     try {
       await api.probeCancel(scope);
     } finally {
       // 取消后立即对齐一次：后端会把 phase 置 `cancelled` 并保留部分结果。
-      await get().refreshProbeStatus(scope);
+      // 期间切区 / 卸载 ⇒ 这次对齐属于旧作用域，丢弃（否则会重启旧区轮询）。
+      if (session === probeFetchToken) await get().refreshProbeStatus(scope);
     }
   },
 
@@ -372,6 +407,8 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
 
   stopProbePolling() {
     stopProbeTimer();
+    // 卸载 / 切作用域：让所有在途请求失效 —— 迟到的响应不得写状态、也不得重启轮询。
+    probeFetchToken += 1;
   },
 
   async loadAll() {

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 use crate::modules::account::{
-    envelope_refresh_error, find_account_for, get_str, load_accounts_for,
+    self, envelope_refresh_error, find_account_for, get_str, load_accounts_for,
 };
 use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard, WORKBUDDY_API_PREFIX,
@@ -478,6 +478,196 @@ fn adopt_newer_auth_file_session(region: Region, account: &mut Value) -> AdoptOu
     outcome
 }
 
+/// 覆盖认证文件**之前**（切换等动作），把文件里当前登录态的更新一代抄回账号库。
+///
+/// 切换会整体覆盖认证文件：不先抄回，客户端手里最新的一代（尤其 refresh token）
+/// 就只剩备份文件；下一次切回该账号时只能用账号库里的旧一代去刷新，被上游判
+/// 「已轮换」并登出（2026-12-07 真机验证现场）。只读文件 + 写账号库，**不联网**；
+/// 失败只留日志，不阻断调用方。
+///
+/// 返回当前文件里的账号 uid（`None` = 文件不存在 / 读不出），供调用方做后续校验。
+pub fn capture_current_auth_file(region: Region) -> Option<String> {
+    let doc = auth_file::read_auth_file_for(region)?;
+    let session = auth_file_session(&doc)?;
+    let mut account = crate::modules::account::find_account_for(region, &session.uid)?;
+    let adopt = adopt_newer_auth_file_session(region, &mut account);
+    if adopt.adopted {
+        clear_refresh_failure(&mut account);
+        let set = fields_patch(&account, &REFRESH_TOKEN_FIELDS);
+        persist_refresh_fields(region, &mut account, &set, &REFRESH_FAILURE_FIELDS);
+        runtime_log::info(
+            "switch",
+            format!(
+                "captured auth file: uid={} adopt={} file_session={}",
+                short_session(Some(&session.uid)),
+                adopt.step.code(),
+                short_session(adopt.file_session.as_deref()),
+            ),
+        );
+    }
+    Some(session.uid)
+}
+
+/// 把认证文件里**当前会话**的凭据强制采纳进账号库（401 / 刷新失败的兜底）。
+///
+/// 与 [`capture_current_auth_file`] 的区别：**不看代次** —— 调用方通常已经用一次
+/// 真实请求证明文件里的令牌可用；`force=false` 时只会在文件令牌与账号库**不同**的
+/// 时候采纳（避免和账号库同一份死令牌来回覆盖）。
+///
+/// 返回是否真的写入。
+pub fn adopt_auth_file_credentials_for(region: Region, expected_uid: &str, force: bool) -> bool {
+    let Some(doc) = auth_file::read_auth_file_for(region) else {
+        return false;
+    };
+    let Some(mut session) = auth_file_session(&doc) else {
+        return false;
+    };
+    if session.uid != expected_uid {
+        return false;
+    }
+    if session.access_token.is_none() || session.refresh_token.is_none() {
+        unlock_auth_file_session(region, &doc, &mut session);
+    }
+    let (Some(access_token), Some(refresh_token)) = (session.access_token, session.refresh_token)
+    else {
+        return false;
+    };
+    let Some(current) = crate::modules::account::find_account_for(region, expected_uid) else {
+        return false;
+    };
+    let same = current.get("access_token") == Some(&json!(access_token))
+        && current.get("refresh_token") == Some(&json!(refresh_token));
+    if same && !force {
+        return false;
+    }
+    let mut set = serde_json::Map::new();
+    set.insert("access_token".into(), json!(access_token));
+    set.insert("refresh_token".into(), json!(refresh_token));
+    if let Some(value) = session.expires_at {
+        set.insert("expiresAt".into(), json!(value));
+    }
+    if let Some(value) = session.refresh_expires_at {
+        set.insert("refreshExpiresAt".into(), json!(value));
+    }
+    if !session.domain.trim().is_empty() {
+        set.insert("domain".into(), json!(session.domain));
+    }
+    set.insert("refreshedAt".into(), json!(now_ms()));
+    let saved = crate::modules::account::patch_account_for(
+        region,
+        expected_uid,
+        &Value::Object(set),
+        &REFRESH_FAILURE_FIELDS,
+    )
+    .ok()
+    .flatten()
+    .is_some();
+    if saved {
+        runtime_log::info(
+            "refresh",
+            format!(
+                "adopted auth file credentials: uid={}",
+                short_session(Some(expected_uid))
+            ),
+        );
+    }
+    saved
+}
+
+/// 采纳**已用真实请求验证过**的认证文件材料（401 兜底专用）。
+///
+/// 与 [`adopt_auth_file_credentials_for`] 的差别（评审 P2，2026-12-07）：
+/// - **不重新读认证文件**：写回的就是刚才向上游证明可用的那一份。等待请求期间
+///   文件可能已换代，重读会采纳一份**没被验证过**的材料；
+/// - **检查原凭据指纹**：账号库在等待期间若已被并发刷新推进到另一代，放弃写入 ——
+///   否则会拿一份旧/未验证材料覆盖掉刚落地的新令牌。
+///
+/// `expected_access_token` 是发起兜底时账号库里的那一代（`None` = 账号记录当时没有
+/// 可用的 access_token）。整个「比对 + 写入」在**同一个账号库事务**内完成。
+///
+/// 返回是否真的写入。
+pub fn adopt_verified_credentials_for(
+    region: Region,
+    expected_uid: &str,
+    verified: &Value,
+    expected_access_token: Option<&Value>,
+) -> bool {
+    if verified.get("uid").and_then(Value::as_str) != Some(expected_uid) {
+        return false;
+    }
+    // 请求能成功，说明 access_token 是可用的明文；refresh_token 拿不到就不能采纳
+    // （只换 access 会让账号库里的「access/refresh 配对」错代）。
+    let (Some(access_token), Some(refresh_token)) = (
+        verified
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty()),
+        verified
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty()),
+    ) else {
+        return false;
+    };
+    let mut set = serde_json::Map::new();
+    set.insert("access_token".into(), json!(access_token));
+    set.insert("refresh_token".into(), json!(refresh_token));
+    if let Some(value) = verified.get("expiresAt").and_then(Value::as_i64) {
+        set.insert("expiresAt".into(), json!(value));
+    }
+    if let Some(value) = verified.get("refreshExpiresAt").and_then(Value::as_i64) {
+        set.insert("refreshExpiresAt".into(), json!(value));
+    }
+    if let Some(domain) = verified
+        .get("domain")
+        .and_then(Value::as_str)
+        .filter(|domain| !domain.trim().is_empty())
+    {
+        set.insert("domain".into(), json!(domain));
+    }
+    set.insert("refreshedAt".into(), json!(now_ms()));
+
+    let result = account::with_accounts_txn(region, || {
+        let mut accounts = account::load_accounts_checked_for(region)?;
+        let Some(target) = accounts
+            .iter_mut()
+            .find(|record| account::resolve_account_key(record, expected_uid))
+        else {
+            return Ok(false);
+        };
+        // ★ 指纹比对：账号库必须仍是发起兜底时的那一代。被并发刷新推进过 ⇒ 不覆盖。
+        if target.get("access_token") != expected_access_token {
+            return Ok(false);
+        }
+        let Some(object) = target.as_object_mut() else {
+            return Ok(false);
+        };
+        for (key, value) in set.iter() {
+            object.insert(key.clone(), value.clone());
+        }
+        for field in REFRESH_FAILURE_FIELDS {
+            object.remove(field);
+        }
+        account::save_accounts_for(region, &accounts).map_err(|error| error.to_string())?;
+        Ok(true)
+    });
+    match &result {
+        Ok(true) => runtime_log::info(
+            "refresh",
+            format!("adopted verified auth-file credentials: uid={expected_uid}"),
+        ),
+        Ok(false) => runtime_log::info(
+            "refresh",
+            format!("skip adopt verified: uid={expected_uid} store changed or missing"),
+        ),
+        Err(error) => runtime_log::warn(
+            "refresh",
+            format!("adopt verified failed: uid={expected_uid} error={error}"),
+        ),
+    }
+    matches!(result, Ok(true))
+}
+
 /// 刷新成功后：把新一代令牌写回官方 auth 文件。
 ///
 /// 只允许两种情况写回：
@@ -640,11 +830,16 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
         if adopt.adopted {
             // 抄到了更新的一代就字段级落盘；抄不到（信封解不开 / 文件更旧）就什么都不改，
             // 也**不**标 needs_relogin：这条链路上的失效不归本工具判。
+            //
+            // ★ 采纳到更新的一代 = 凭据已经换新，旧的失败标记必须一起清掉。否则
+            //   客户端重新登录、我们成功采纳之后，卡片仍会停在「需重新登录」
+            //   （2026-12-07 现场：采纳日志已 `adopt=adopted`，红标却一直不消）。
+            clear_refresh_failure(&mut account);
             let set = merged_patch(
                 &unlock_patch,
                 &fields_patch(&account, &REFRESH_TOKEN_FIELDS),
             );
-            persist_refresh_fields(region, &mut account, &set, &[]);
+            persist_refresh_fields(region, &mut account, &set, &REFRESH_FAILURE_FIELDS);
         }
         account["refresh_skipped"] = json!(SKIP_REASON_CLIENT_OWNED);
         // 供 UI 选措辞：抄到了客户端那一代 / 只是没联网刷新。两者都不算失败。
@@ -705,7 +900,21 @@ async fn refresh_account_token_inner(region: Region, mut account: Value) -> Valu
         match classify_refresh_failure(code) {
             // 网络 / 限流 / 上游 5xx：保留旧凭据状态，下一轮自动重试。
             RefreshFailureClass::Transient => mark_transient_failure(&mut account, reason.clone()),
-            RefreshFailureClass::Auth => mark_auth_failure(&mut account, reason.clone()),
+            RefreshFailureClass::Auth => {
+                // ★ 穷尽来源：认证文件里若还有同一账号的**另一代会话**，先采纳它再判定
+                //   「需重新登录」。只有文件里也没有可用材料时才落 needs_relogin。
+                let uid = account
+                    .get("uid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if !uid.is_empty() && adopt_auth_file_credentials_for(region, &uid, false) {
+                    if let Some(updated) = crate::modules::account::find_account_for(region, &uid) {
+                        return updated;
+                    }
+                }
+                mark_auth_failure(&mut account, reason.clone());
+            }
         }
         // 失败也要留痕：否则下次只能靠 `needs_relogin_reason` 事后反推，
         // 而瞬时失败连那个字段都不会写。
@@ -1367,6 +1576,70 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("创建临时 home");
         let guard = crate::modules::config::HomeOverrideGuard::set(&dir);
         (dir, guard)
+    }
+
+    /// ★ 401 兜底只能写回**验证过的那一份**材料，并在账号库被并发推进时放弃
+    /// （评审 P2，2026-12-07）。
+    #[test]
+    fn adopt_verified_credentials_uses_verified_material_and_checks_fingerprint() {
+        let (_dir, _guard) = temp_home("adopt-verified");
+        let region = Region::Cn;
+        account::save_accounts_for(
+            region,
+            &[json!({
+                "id": "wb-1",
+                "uid": "wb-u1",
+                "nickname": "wb",
+                "domain": "www.workbuddy.cn",
+                "access_token": "old-at",
+                "refresh_token": "old-rt",
+                "expiresAt": 1,
+                "refreshExpiresAt": 2,
+                "needs_relogin": true,
+                "last_refresh_error": "expired",
+            })],
+        )
+        .expect("造账号");
+
+        let verified = json!({
+            "uid": "wb-u1",
+            "access_token": "verified-at",
+            "refresh_token": "verified-rt",
+            "domain": "www.workbuddy.cn",
+            "expiresAt": 100,
+            "refreshExpiresAt": 200,
+        });
+        // 指纹匹配 ⇒ 写入**验证过**的那一份，并清掉失败标记。
+        assert!(adopt_verified_credentials_for(
+            region,
+            "wb-u1",
+            &verified,
+            Some(&json!("old-at")),
+        ));
+        let stored = account::find_account_for(region, "wb-u1").expect("账号应还在");
+        assert_eq!(stored["access_token"], "verified-at");
+        assert_eq!(stored["refresh_token"], "verified-rt");
+        assert_eq!(stored["domain"], "www.workbuddy.cn");
+        assert!(stored.get("needs_relogin").is_none());
+        assert!(stored.get("last_refresh_error").is_none());
+
+        // 账号库已被并发推进到另一代 ⇒ 指纹不匹配，放弃覆盖。
+        let newer = json!({
+            "uid": "wb-u1",
+            "access_token": "concurrent-at",
+            "refresh_token": "concurrent-rt",
+        });
+        assert!(!adopt_verified_credentials_for(
+            region,
+            "wb-u1",
+            &newer,
+            Some(&json!("old-at")),
+        ));
+        let stored = account::find_account_for(region, "wb-u1").expect("账号应还在");
+        assert_eq!(
+            stored["access_token"], "verified-at",
+            "指纹不匹配时不得覆盖账号库"
+        );
     }
 
     #[test]

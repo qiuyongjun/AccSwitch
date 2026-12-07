@@ -131,8 +131,14 @@ interface AccountsState {
 
   /** 拉取 CN 状态 + 账号（兼容既有语义）。 */
   fetchAll: () => Promise<void>;
-  /** 同时拉取 CN 与 Global 的状态 + 账号。 */
-  fetchAllRegions: () => Promise<void>;
+  /**
+   * 同时拉取 CN 与 Global 的状态 + 账号。
+   *
+   * `force`：写后强制读取（导入备份 / 恢复备份）。**不复用**发起时已有的在途请求 ——
+   * 它的结果早于写入，会把新增账号藏掉；先等旧请求结束，再重新读一轮
+   *（2026-12-07 评审 P2）。
+   */
+  fetchAllRegions: (options?: { force?: boolean }) => Promise<void>;
   /** 仅刷新 CN 状态（兼容既有轮询钩子）。 */
   refreshStatus: (signal?: AbortSignal) => Promise<void>;
   /** 仅刷新指定 region 状态。 */
@@ -165,10 +171,29 @@ interface AccountsState {
  *
  * 同区域在途时复用同一轮：账号页每次挂载都会调 `fetchAllRegions`，
  * 不去重时「快速来回切页」会叠出多轮全量读取（每轮都含一次进程探测）。
+ *
+ * `force`（写后强制读取）：**不得**复用发起时已有的在途请求 —— 它的结果早于
+ * 写入。先等当前在途请求全部结束（期间可能又有新一轮，一并等），再从零读一轮
+ *（2026-12-07 评审 P2：导入备份后刷新仍显示导入前列表）。
  */
-function loadRegion(region: Region): Promise<void> {
-  const existing = regionInflight[region];
-  if (existing) return existing;
+async function loadRegion(region: Region, force = false): Promise<void> {
+  if (force) {
+    // 循环等待：旧请求结束时若已有人发起新一轮，也要等它结束。
+    for (
+      let pending: Promise<void> | undefined = regionInflight[region];
+      pending;
+      pending = regionInflight[region]
+    ) {
+      try {
+        await pending;
+      } catch {
+        // 旧请求失败不影响本次强制读取（错误由它自己的调用方处理）。
+      }
+    }
+  } else {
+    const existing = regionInflight[region];
+    if (existing) return existing;
+  }
 
   const run = (async () => {
     useAccountsStore.setState((s) => regionPatch(s, region, { loading: true, error: null }));
@@ -204,8 +229,11 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
     await loadRegion("cn");
   },
 
-  async fetchAllRegions() {
-    await Promise.all([loadRegion("cn"), loadRegion("global")]);
+  async fetchAllRegions(options?: { force?: boolean }) {
+    await Promise.all([
+      loadRegion("cn", options?.force),
+      loadRegion("global", options?.force),
+    ]);
   },
 
   async refreshStatus(signal) {
