@@ -1577,7 +1577,8 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEc5xtFi4XpzYjFuYwN0sBaUzcnrds\n\
 mod tests {
     use super::test_support::*;
     use super::*;
-    #[cfg(windows)]
+    // 全平台可用：`device_secret_in_dir_reads_the_key_from_the_given_directory`
+    // 等测试在 mac/linux 上也会编译到（此前误加 `#[cfg(windows)]`，CI 两处红）。
     use crate::modules::trae::test_support::TempEnv;
     use std::sync::atomic::Ordering;
 
