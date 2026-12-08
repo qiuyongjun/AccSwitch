@@ -133,6 +133,99 @@ pub fn current_uid_for(region: QoderRegion, kind: &str) -> Option<String> {
     Some(account.uid).filter(|uid| !uid.trim().is_empty())
 }
 
+/// 客户端**当前登录态里的完整凭据**（只读；桌面版 / CLI 两处取到期最晚的一份）。
+///
+/// 续期链路用它落实两条纪律（评审 2026-12-08）：
+/// 1. **单方续期（对齐 WorkBuddy 的 D57）**：客户端登录着该账号时，
+///    续期权归客户端，本工具只**采纳**它手里的新一代，不联网轮换；
+/// 2. **客户端刷新回灌**：客户端自己刷新后，账号库由此跟上，避免后台
+///    拿着已被轮换的旧 refresh token 去续期。
+pub(crate) struct ClientCredential {
+    /// 命中的程序位（[`KIND_DESKTOP`] / [`KIND_CLI`]）。
+    pub program: &'static str,
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    /// 到期时刻（毫秒；未知为 `None`）。
+    pub expires_at: Option<i64>,
+}
+
+/// 在两处官方登录态里找**属于该 uid** 的凭据，取到期最晚的一份。
+///
+/// 不要求客户端在运行：登录态文件代表「下次启动会用的会话」，
+/// 即使客户端已关闭，轮换它的 refresh token 同样会让它下次启动被判失效。
+/// 客户端登录态的探测结果（区分「没有」与「读不出来」）。
+pub(crate) enum ClientProbe {
+    /// 找到了该账号的凭据（两处来源取到期最晚的一份）。
+    Found(ClientCredential),
+    /// 两处来源都明确「没有该账号」（文件缺失 / 未登录）。
+    Absent,
+    /// 至少一处来源**读不出来**：无法确认客户端是否持有会话，续期必须停下。
+    Unknown(String),
+}
+
+/// 在两处官方登录态里找**属于该 uid** 的凭据，取到期最晚的一份。
+///
+/// 不要求客户端在运行：登录态文件代表「下次启动会用的会话」，
+/// 即使客户端已关闭，轮换它的 refresh token 同样会让它下次启动被判失效。
+///
+/// ⚠️ 读取失败（加密形态不识别 / 文件被占用）**不能当成「没有」**：
+/// 那会让续期链路误以为没有客户端持有会话，继续轮换账号库的 RT（评审 P2，2026-12-08）。
+pub(crate) fn client_credential_probe(region: QoderRegion, uid: &str) -> ClientProbe {
+    let sources: [(
+        &'static str,
+        fn(QoderRegion) -> Result<Option<RawAccount>, ReadError>,
+    ); 2] = [
+        (KIND_DESKTOP, read_desktop_credential),
+        (KIND_CLI, read_cli_credential),
+    ];
+    let mut best: Option<ClientCredential> = None;
+    let mut unreadable: Option<String> = None;
+    for (program, read) in sources {
+        match read(region) {
+            Ok(Some(account)) => {
+                if account.uid != uid {
+                    continue;
+                }
+                let Some(access_token) = account.access_token.filter(|token| !token.is_empty())
+                else {
+                    continue;
+                };
+                let candidate = ClientCredential {
+                    program,
+                    access_token,
+                    refresh_token: account.refresh_token,
+                    // ★ 统一到毫秒再比较：客户端导入允许秒值，账号库续期写毫秒值。
+                    expires_at: crate::modules::qoder::account::normalize_expiry_ms(
+                        account.expires_at,
+                    ),
+                };
+                let take = match &best {
+                    None => true,
+                    Some(current) => match (current.expires_at, candidate.expires_at) {
+                        (_, None) => false,
+                        (None, Some(_)) => true,
+                        (Some(current_exp), Some(candidate_exp)) => candidate_exp > current_exp,
+                    },
+                };
+                if take {
+                    best = Some(candidate);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if error.kind == ReadErrorKind::Unreadable {
+                    unreadable.get_or_insert(format!("{program}: {}", error.message));
+                }
+            }
+        }
+    }
+    match (best, unreadable) {
+        (Some(found), _) => ClientProbe::Found(found),
+        (None, Some(reason)) => ClientProbe::Unknown(reason),
+        (None, None) => ClientProbe::Absent,
+    }
+}
+
 /// 探测结果的**下发形态**（含区域与域名，供界面解释「为什么这个区域没有账号」）。
 pub fn probe_view_for(region: QoderRegion) -> Value {
     let probes: Vec<Value> = probe_local_sources(region)

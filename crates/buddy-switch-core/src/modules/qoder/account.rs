@@ -343,6 +343,67 @@ pub fn set_tokens_for(
     })
 }
 
+/// 令牌回写结果（带「读取时指纹」复核）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenWriteOutcome {
+    /// 写回成功。
+    Applied,
+    /// 账号已不在库中。
+    Missing,
+    /// 账号库已被并发推进到另一代：旧响应作废，**不覆盖**。
+    Conflict,
+}
+
+/// 带**读取时指纹**的令牌回写（续期专用）。
+///
+/// `expected` = 发起网络请求**之前**读到的 `(access_token, refresh_token)`：
+/// 等待期间客户端同步 / 另一进程刷新可能已把账号库推进到新一代，
+/// 此时旧响应覆盖新令牌就是回滚（评审 P1，2026-12-08）。不一致返回
+/// [`TokenWriteOutcome::Conflict`]，由调用方以库内当前一代为准。
+pub(crate) fn set_tokens_expected_for(
+    region: QoderRegion,
+    uid: &str,
+    access_token: Option<&str>,
+    refresh_token: Option<&str>,
+    expires_at: Option<i64>,
+    expected: Option<(Option<&str>, Option<&str>)>,
+) -> Result<TokenWriteOutcome, String> {
+    accounts_txn(region, || {
+        set_tokens_expected_inner(
+            region,
+            uid,
+            access_token,
+            refresh_token,
+            expires_at,
+            expected,
+        )
+    })
+}
+
+fn set_tokens_expected_inner(
+    region: QoderRegion,
+    uid: &str,
+    access_token: Option<&str>,
+    refresh_token: Option<&str>,
+    expires_at: Option<i64>,
+    expected: Option<(Option<&str>, Option<&str>)>,
+) -> Result<TokenWriteOutcome, String> {
+    let mut file = load_accounts_checked_for(region)?;
+    let Some(account) = file.accounts.iter_mut().find(|account| account.uid == uid) else {
+        return Ok(TokenWriteOutcome::Missing);
+    };
+    if let Some((expected_access, expected_refresh)) = expected {
+        if account.access_token.as_deref() != expected_access
+            || account.refresh_token.as_deref() != expected_refresh
+        {
+            return Ok(TokenWriteOutcome::Conflict);
+        }
+    }
+    apply_token_fields(account, access_token, refresh_token, expires_at);
+    save_accounts_for(region, &file)?;
+    Ok(TokenWriteOutcome::Applied)
+}
+
 fn set_tokens_inner(
     region: QoderRegion,
     uid: &str,
@@ -354,6 +415,18 @@ fn set_tokens_inner(
     let Some(account) = file.accounts.iter_mut().find(|account| account.uid == uid) else {
         return Ok(false);
     };
+    apply_token_fields(account, access_token, refresh_token, expires_at);
+    save_accounts_for(region, &file)?;
+    Ok(true)
+}
+
+/// 只改令牌字段：`None` / 空串保持原值（空字符串不写空令牌）。
+fn apply_token_fields(
+    account: &mut RawAccount,
+    access_token: Option<&str>,
+    refresh_token: Option<&str>,
+    expires_at: Option<i64>,
+) {
     if let Some(token) = access_token.filter(|token| !token.is_empty()) {
         account.access_token = Some(token.to_string());
     }
@@ -364,8 +437,6 @@ fn set_tokens_inner(
         account.expires_at = Some(expires_at);
     }
     account.updated_at = Some(store::now_iso());
-    save_accounts_for(region, &file)?;
-    Ok(true)
 }
 
 // ⚠️ 这里**刻意没有** `remove_account_for`（硬删除）。
@@ -590,6 +661,20 @@ pub fn pool_meta_for(region: QoderRegion) -> BTreeMap<String, CredentialShape> {
 mod tests {
     use super::*;
 
+    /// 隔离 home：所有落盘测试都跑在临时目录，绝不触碰真实 `~/.buddy-switch`。
+    fn with_temp_home<T>(f: impl FnOnce() -> T) -> T {
+        let dir = std::env::temp_dir().join(format!(
+            "buddy-switch-qoder-account-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("临时 home 应能创建");
+        let guard = crate::modules::config::HomeOverrideGuard::set(&dir);
+        let out = f();
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
     fn account(uid: &str, domain: &str) -> RawAccount {
         RawAccount {
             uid: uid.to_string(),
@@ -599,6 +684,59 @@ mod tests {
             refresh_token: Some("drt-refresh".to_string()),
             ..Default::default()
         }
+    }
+
+    /// ★ 带指纹回写：账号库在网络等待期间被推进 ⇒ 旧响应**不得覆盖**（评审 P1）。
+    #[test]
+    fn expected_token_fingerprint_blocks_stale_writeback() {
+        with_temp_home(|| {
+            let region = QoderRegion::Cn;
+            let mut file = load_accounts_checked_for(region).expect("读库");
+            file.accounts.push(account("u1", "qoder.com.cn"));
+            save_accounts_for(region, &file).expect("造账号");
+
+            // 并发推进：另一路（客户端同步 / 另一进程）先写入新一代。
+            assert!(
+                set_tokens_for(region, "u1", Some("dt-new"), Some("drt-new"), Some(2_000))
+                    .expect("推进")
+            );
+
+            // 旧响应带着读取时的旧指纹回来 ⇒ Conflict，且不覆盖。
+            let outcome = set_tokens_expected_for(
+                region,
+                "u1",
+                Some("dt-old-response"),
+                Some("drt-response"),
+                Some(1_000),
+                Some((Some("dt-access"), Some("drt-refresh"))),
+            )
+            .expect("回写不应报错");
+            assert_eq!(outcome, TokenWriteOutcome::Conflict);
+            let stored = find_account_for(region, "u1").expect("账号应还在");
+            assert_eq!(stored.access_token.as_deref(), Some("dt-new"));
+            assert_eq!(stored.refresh_token.as_deref(), Some("drt-new"));
+
+            // 指纹匹配 ⇒ 正常写回。
+            let outcome = set_tokens_expected_for(
+                region,
+                "u1",
+                Some("dt-final"),
+                Some("drt-final"),
+                Some(3_000),
+                Some((Some("dt-new"), Some("drt-new"))),
+            )
+            .expect("回写不应报错");
+            assert_eq!(outcome, TokenWriteOutcome::Applied);
+            let stored = find_account_for(region, "u1").expect("账号应还在");
+            assert_eq!(stored.access_token.as_deref(), Some("dt-final"));
+            assert_eq!(stored.refresh_token.as_deref(), Some("drt-final"));
+
+            // 账号不在库 ⇒ Missing（调用方不得当成功报）。
+            let outcome =
+                set_tokens_expected_for(region, "u-missing", Some("dt-x"), None, Some(1), None)
+                    .expect("回写不应报错");
+            assert_eq!(outcome, TokenWriteOutcome::Missing);
+        });
     }
 
     /// ★ 归属校验 **fail-closed**：错区、空域、认不出的域一律拒。

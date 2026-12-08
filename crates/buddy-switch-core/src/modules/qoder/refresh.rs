@@ -144,7 +144,27 @@ pub async fn refresh_for(region: QoderRegion, uid: &str) -> Result<Value, String
 async fn refresh_for_inner(region: QoderRegion, uid: &str) -> Result<Value, String> {
     let account =
         account::find_account_for(region, uid).ok_or_else(|| format!("账号不存在: {uid}"))?;
+
+    /* ★ 单方续期（对齐 WorkBuddy D57）：客户端（桌面版 / CLI）登录着该账号时，
+    续期权归客户端 —— 本工具只**采纳**它手里的新一代，绝不联网轮换。
+    两边同时轮换 refresh token 会让后手被判「已轮换」，整条会话一起掉。
+    ⚠️ 客户端登录态**读不出来**时同样停下：无法确认，就不能赌。 */
+    match super::profile::client_credential_probe(region, uid) {
+        super::profile::ClientProbe::Found(client) => {
+            return adopt_client_owned(region, uid, &account, &client);
+        }
+        super::profile::ClientProbe::Unknown(reason) => {
+            return Err(format!(
+                "无法确认客户端登录态（{reason}），为避免与客户端互相作废续期令牌，\
+                 已跳过联网刷新；请关闭占用后重试，或重新导入该账号"
+            ));
+        }
+        super::profile::ClientProbe::Absent => {}
+    }
+
     let plan = plan_refresh(&account)?;
+    // 发起兑时的账号库一代：网络等待期间被客户端同步 / 另一进程推进 ⇒ 旧响应作废。
+    let expected = (account.access_token.clone(), account.refresh_token.clone());
 
     let refreshed = match plan {
         RefreshPlan::Device => {
@@ -166,24 +186,120 @@ async fn refresh_for_inner(region: QoderRegion, uid: &str) -> Result<Value, Stri
         return Err("刷新响应没有携带新 access token —— 已拒绝回写（不写空令牌）".to_string());
     }
 
-    let found = account::set_tokens_for(
+    let outcome = account::set_tokens_expected_for(
         region,
         uid,
         Some(&refreshed.access_token),
         refreshed.refresh_token.as_deref(),
         Some(refreshed.expires_at * 1000),
+        Some((expected.0.as_deref(), expected.1.as_deref())),
     )?;
-    if !found {
-        return Err("刷新成功但账号已不在库里（可能被并发删除）—— 未回写".to_string());
+    match outcome {
+        account::TokenWriteOutcome::Applied => {}
+        account::TokenWriteOutcome::Missing => {
+            return Err("刷新成功但账号已不在库里（可能被并发删除）—— 未回写".to_string());
+        }
+        account::TokenWriteOutcome::Conflict => {
+            // 等待期间账号库已被推进到新一代（客户端刷新 / 另一进程）⇒
+            // 以库内当前一代为准，绝不拿旧响应覆盖（评审 P1，2026-12-08）。
+            let latest = account::find_account_for(region, uid).ok_or_else(|| {
+                "续期写回放弃：账号库在等待期间被推进，且当前记录已不存在".to_string()
+            })?;
+            let Some(token) = latest
+                .access_token
+                .as_deref()
+                .filter(|token| !token.is_empty())
+            else {
+                return Err(
+                    "续期写回放弃：账号库在等待期间被并发推进，且当前记录没有可用 access token"
+                        .to_string(),
+                );
+            };
+            return Ok(refresh_view(
+                uid,
+                "adopted",
+                token,
+                account::normalize_expiry_ms(latest.expires_at),
+            ));
+        }
     }
 
-    Ok(json!({
+    Ok(refresh_view(
+        uid,
+        plan.as_str(),
+        &refreshed.access_token,
+        Some(refreshed.expires_at * 1000),
+    ))
+}
+
+/// 客户端这一代是否**比账号库新**（到期时间均未知时不采纳，保持现状）。
+fn client_generation_newer(client_exp: Option<i64>, account_exp: Option<i64>) -> bool {
+    match (client_exp, account_exp) {
+        (Some(client_exp), Some(account_exp)) => client_exp > account_exp,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// 客户端登录着该账号：采纳它手里的新一代（只写账号库），绝不联网轮换。
+fn adopt_client_owned(
+    region: QoderRegion,
+    uid: &str,
+    account: &RawAccount,
+    client: &super::profile::ClientCredential,
+) -> Result<Value, String> {
+    // 两侧都先归一成毫秒再比较（导入来源可能是秒值 —— 评审 P1，2026-12-08）。
+    let client_exp = account::normalize_expiry_ms(client.expires_at);
+    let account_exp = account::normalize_expiry_ms(account.expires_at);
+    if client_generation_newer(client_exp, account_exp) {
+        let outcome = account::set_tokens_expected_for(
+            region,
+            uid,
+            Some(&client.access_token),
+            client.refresh_token.as_deref(),
+            client_exp,
+            Some((
+                account.access_token.as_deref(),
+                account.refresh_token.as_deref(),
+            )),
+        )?;
+        match outcome {
+            account::TokenWriteOutcome::Applied => {}
+            account::TokenWriteOutcome::Missing => {
+                return Err("客户端持有的账号已不在账号库（可能被并发删除）".to_string());
+            }
+            // 账号库已被别人推进：按最新记录继续判定可用性。
+            account::TokenWriteOutcome::Conflict => {}
+        }
+    }
+
+    let latest =
+        account::find_account_for(region, uid).ok_or_else(|| format!("账号不存在: {uid}"))?;
+    let now = chrono::Utc::now().timestamp_millis();
+    if let Some(token) = usable_access(&latest, now) {
+        return Ok(refresh_view(
+            uid,
+            "client-owned",
+            &token,
+            account::normalize_expiry_ms(latest.expires_at),
+        ));
+    }
+    Err(format!(
+        "客户端（{}）正登录着该账号，已按单方续期纪律跳过联网刷新，避免互相作废续期令牌；\
+         请在客户端内完成一次续期，或重新导入该账号",
+        client.program
+    ))
+}
+
+/// 续期命令面的统一视图（**不含令牌明文**）。
+fn refresh_view(uid: &str, plan: &str, access_token: &str, expires_at: Option<i64>) -> Value {
+    json!({
         "ok": true,
         "uid": uid,
-        "plan": plan.as_str(),
-        "accessTokenMasked": store::mask(&refreshed.access_token),
-        "expiresAt": refreshed.expires_at * 1000,
-    }))
+        "plan": plan,
+        "accessTokenMasked": store::mask(access_token),
+        "expiresAt": expires_at,
+    })
 }
 
 /// 请求前判定 access token 是否「快过期」的余量：5 分钟。
@@ -243,7 +359,14 @@ pub async fn ensure_access_for(region: QoderRegion, uid: &str) -> Result<String,
 
     let refresh_result = async {
         // 先确认「能不能续期」，不能就给可读的重新登录提示。
-        plan_refresh(&account).map_err(|error| format!("无法自动续期：{error}"))?;
+        // 客户端登录着该账号时不走这条路（只采纳客户端的新一代，见 `refresh_for_inner`），
+        // 因此也不要求账号库里有续期材料。
+        if matches!(
+            super::profile::client_credential_probe(region, uid),
+            super::profile::ClientProbe::Absent
+        ) {
+            plan_refresh(&account).map_err(|error| format!("无法自动续期：{error}"))?;
+        }
         refresh_for(region, uid)
             .await
             .map_err(|error| format!("自动续期失败：{error}"))?;
@@ -518,6 +641,150 @@ mod tests {
         // 没有 access token ⇒ 不可用。
         account.access_token = None;
         assert_eq!(usable_access(&account, now), None);
+    }
+
+    /// 隔离 home 与 APPDATA：续期链路会同时看账号库（home）与客户端登录态（APPDATA）。
+    struct TempClientEnv {
+        root: std::path::PathBuf,
+        prev_home: Option<std::ffi::OsString>,
+        prev_appdata: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl TempClientEnv {
+        fn new() -> Self {
+            let lock = crate::modules::config::env_lock();
+            let root = std::env::temp_dir().join(format!(
+                "buddy-switch-qoder-refresh-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let home = root.join("home");
+            let appdata = root.join("appdata");
+            std::fs::create_dir_all(&home).expect("临时 home");
+            std::fs::create_dir_all(&appdata).expect("临时 appdata");
+            let prev_home = std::env::var_os(crate::modules::config::BUDDY_SWITCH_HOME_ENV);
+            let prev_appdata = std::env::var_os("APPDATA");
+            std::env::set_var(crate::modules::config::BUDDY_SWITCH_HOME_ENV, &home);
+            std::env::set_var("APPDATA", &appdata);
+            Self {
+                root,
+                prev_home,
+                prev_appdata,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for TempClientEnv {
+        fn drop(&mut self) {
+            match self.prev_home.take() {
+                Some(value) => {
+                    std::env::set_var(crate::modules::config::BUDDY_SWITCH_HOME_ENV, value)
+                }
+                None => std::env::remove_var(crate::modules::config::BUDDY_SWITCH_HOME_ENV),
+            }
+            match self.prev_appdata.take() {
+                Some(value) => std::env::set_var("APPDATA", value),
+                None => std::env::remove_var("APPDATA"),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// 采纳判据只认「客户端更新」，未知到期不作为采纳依据。
+    #[test]
+    fn client_generation_is_adopted_only_when_newer() {
+        assert!(client_generation_newer(Some(2), Some(1)));
+        assert!(!client_generation_newer(Some(1), Some(2)));
+        assert!(client_generation_newer(Some(1), None));
+        assert!(!client_generation_newer(None, Some(1)));
+        assert!(!client_generation_newer(None, None));
+        assert!(!client_generation_newer(Some(2), Some(2)));
+    }
+
+    /// 秒/毫秒混用：比较前必须归一，否则「更新的客户端凭据」会被误拒。
+    #[test]
+    fn expiry_units_are_normalized_before_comparison() {
+        let seconds = 1_790_000_000i64; // 客户端导入的秒值
+        let ms = seconds * 1000; // 账号库续期写入的毫秒值
+        let client = account::normalize_expiry_ms(Some(seconds + 60));
+        let stored = account::normalize_expiry_ms(Some(ms));
+        assert!(
+            client_generation_newer(client, stored),
+            "客户端（秒）比账号库（毫秒）晚 60s ⇒ 必须判为更新"
+        );
+        let older_client = account::normalize_expiry_ms(Some(seconds - 60));
+        assert!(
+            !client_generation_newer(older_client, stored),
+            "客户端（秒）比账号库（毫秒）早 60s ⇒ 不得采纳"
+        );
+    }
+
+    /// 客户端登录态**读不出来** ⇒ 停止轮换并给出明确错误（评审 P2）。
+    #[tokio::test]
+    async fn unreadable_client_state_stops_rotation() {
+        let _env = TempClientEnv::new();
+        let region = QoderRegion::Cn;
+        let now = chrono::Utc::now().timestamp_millis();
+
+        // 账号库：有可用令牌与 RT（若守卫失效就会真的联网轮换）。
+        let mut file = account::load_accounts_checked_for(region).expect("读库");
+        let mut raw = account_with(Some("drt-old"), None);
+        raw.expires_at = Some(now + 3_600_000);
+        file.accounts.push(raw);
+        account::save_accounts_for(region, &file).expect("造账号");
+
+        // CLI 登录态存在但解不开（非 JSON、且没有 machine_id ⇒ Unreadable）。
+        let cli_path = crate::modules::qoder::paths::cli_auth_file(region);
+        std::fs::create_dir_all(cli_path.parent().expect("auth 目录")).unwrap();
+        std::fs::write(&cli_path, b"not-a-json-and-not-decryptable").unwrap();
+
+        let error = refresh_for(region, "q1")
+            .await
+            .expect_err("读不出客户端登录态时必须停下");
+        assert!(error.contains("无法确认客户端登录态"), "{error}");
+    }
+
+    /// ★ D57 单方续期：客户端登录着该账号 ⇒ 采纳它的新一代写进账号库，
+    /// **绝不**走联网轮换（否则两边互相把对方的 refresh token 作废）。
+    #[tokio::test]
+    async fn client_owned_account_is_adopted_without_rotation() {
+        let _env = TempClientEnv::new();
+        let region = QoderRegion::Cn;
+        let now = chrono::Utc::now().timestamp_millis();
+
+        // 账号库：旧一代（已过期）。
+        let mut file = account::load_accounts_checked_for(region).expect("读库");
+        let mut raw = account_with(Some("drt-old"), None);
+        raw.expires_at = Some(now - 60_000);
+        raw.access_token = Some("dt-old".into());
+        file.accounts.push(raw);
+        account::save_accounts_for(region, &file).expect("造账号");
+
+        // 客户端（CLI 明文形态）登录着同一账号，且是更新的一代。
+        let cli_path = crate::modules::qoder::paths::cli_auth_file(region);
+        std::fs::create_dir_all(cli_path.parent().expect("auth 目录")).unwrap();
+        std::fs::write(
+            &cli_path,
+            serde_json::to_vec(&json!({
+                "token": "dt-client-new",
+                "refreshToken": "drt-client-new",
+                "expiresAt": now + 3_600_000,
+                "user": {"id": "q1"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let view = refresh_for(region, "q1").await.expect("D57 路径不应失败");
+        assert_eq!(view["plan"], "client-owned");
+        let stored = account::find_account_for(region, "q1").expect("账号应还在");
+        assert_eq!(
+            stored.access_token.as_deref(),
+            Some("dt-client-new"),
+            "必须采纳客户端手里更新的一代"
+        );
+        assert_eq!(stored.refresh_token.as_deref(), Some("drt-client-new"));
     }
 
     /// 毫秒时间戳 → RFC3339（`store::now_iso` 写的也是这个形态）。

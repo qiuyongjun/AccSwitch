@@ -445,3 +445,29 @@ URL query `Encode=1` 决定「先解码再按 JSON 解析」还是「直接按 J
 `qoder/web_proxy.rs`（按区域代理）、`src-tauri/qoder_web.rs`（登录窗与命令）、
 `src/lib/qoder-packs.ts`（共享过滤/排序/到期）、`src/pages/QoderAccountsPage.tsx`（抽屉）、
 `src/pages/QoderCreditsPage.tsx`。
+
+---
+
+## 续期纪律：单方续期 + 客户端对齐 + 指纹复核（2026-12-08，评审落地）
+
+Qoder 的凭据有两份：账号库 + 客户端登录态（桌面 `auth.v1.dat` / CLI `.auth/user`，
+两个程序位各一处）。续期链路遵守三条纪律，与 Trae / WorkBuddy 同源：
+
+1. **单方续期（对齐 WorkBuddy D57）**：客户端（桌面版或 CLI）登录着该账号时，
+   续期权归客户端——`refresh_for` 只把客户端手里**更新的一代**采纳进账号库
+   （到期更晚才写），**绝不联网轮换**；两边同时轮换会让后手被判「已轮换」
+   而整条会话掉线。账号库既没有可用令牌、客户端也不能提供新代时，
+   返回可读错误（去客户端续期或重新导入），不虚报成功。
+   **到期时间比较前统一 `normalize_expiry_ms`**（客户端导入允许秒值，
+   账号库续期写毫秒值）；客户端登录态**读不出来**（Unreadable）时
+   停止联网轮换并报错——只有「明确没有该账号」（Absent）才继续。
+2. **客户端刷新回灌**：`profile::client_credential_probe` 在续期前只读两处登录态，
+   区分 Found / Absent / Unknown 三态，按到期取最晚一份；客户端自己刷新后
+   账号库由此跟上，避免后台拿旧 RT 去续期。
+3. **回写指纹复核**：`refresh_for` 发请求前记下 `(access, refresh)`，写回走
+   `account::set_tokens_expected_for`；等待期间账号库被推进（客户端 / 另一进程）
+   ⇒ 旧响应作废（`Conflict`），以库内当前一代为准，绝不回滚令牌。
+
+切换侧不变：既有「运行中拒绝写 + 原地改写 + 写后解密复核 + 回滚」四条纪律。
+跨进程租约暂未引入（切换已拒绝在客户端运行时写，双进程同时切换属人为并发，
+风险低；将来若出现并发现象再加）。
