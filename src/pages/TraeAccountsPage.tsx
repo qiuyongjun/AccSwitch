@@ -112,7 +112,12 @@ import {
   loadScheduleConfig,
   SCHEDULE_CONFIG_KEY,
 } from "@/lib/schedule-config";
-import { traeVariantLabel, type TraeLogEntry, type TraeSwitchPreflight } from "@/lib/trae-types";
+import {
+  traeRegionOf,
+  traeVariantLabel,
+  type TraeLogEntry,
+  type TraeSwitchPreflight,
+} from "@/lib/trae-types";
 import {
   TRAE_VARIANT_FALLBACK,
   loadTraeVariantLogins,
@@ -762,22 +767,52 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
      触发点：挂载 + 窗口重新聚焦 —— 后者覆盖「在客户端登录 → 关闭客户端 → 回到本页」
      这条最常见的路径。后端只补「客户端登录着、但还没有快照」的账号，且客户端运行中
      一律跳过（拷贝会被文件锁污染，也不该为自动保存去关用户的 IDE），因此这里可放心重复调用。
-     失败静默：后端已写日志，用户仍可手动「保存登录态」。 */
+     ★ §12.3：保存成功后**先重取本区域**的账号 / 快照 / 程序位再报成功 ——
+     否则卡片上的「保存时间」还是上一代，用户看到「已保存」却查不到变化。
+     响应按**区域 + 请求序号**判定：切区之后旧响应既不能刷新界面，也不能弹提示。
+     失败只在**第一次**出现时提示（同一句不随每次聚焦重复弹），仍保留手动保存入口。 */
   const autoSaveBusyRef = useRef(false);
+  const autoSaveSeqRef = useRef(0);
+  const autoSaveVariantRef = useRef(variant);
+  autoSaveVariantRef.current = variant;
+  const autoSaveReportedRef = useRef(new Set<string>());
   useEffect(() => {
     if (api.isDemoMode()) return;
     const run = () => {
       if (autoSaveBusyRef.current) return;
       autoSaveBusyRef.current = true;
+      const seq = ++autoSaveSeqRef.current;
+      const scope = variant;
       void (async () => {
         try {
           const result = await api.traeAutosaveLogin();
+          /* 过期响应：切区了，或已有更新的一次请求 —— 直接丢弃。 */
+          if (seq !== autoSaveSeqRef.current || autoSaveVariantRef.current !== scope) return;
           const names = result.saved
+            /* 后端遍历两条产品线：只报**本区域**的保存，避免在 Trae 页看到 TraeCode 的提示。 */
+            .filter((item) => traeRegionOf(item.variant as TraeVariantId) === scope)
             .map((item) => item.name || item.userId)
             .filter(Boolean)
             .join("、");
           if (names) {
+            /* 先回读再报成功：卡片上的保存时间必须已经是这一代。
+               回读失败**不影响「已保存」这个事实** —— 不能把已保存误报成保存失败。 */
+            try {
+              await loadAll();
+            } catch {
+              /* 忽略：下面仍按已保存报成功 */
+            }
+            if (seq !== autoSaveSeqRef.current || autoSaveVariantRef.current !== scope) return;
             toast.success(t("trae.page.accounts.autosaveSaved", { names }));
+          }
+          /* 真正的失败才提示；客户端运行中 / 没有变化属于正常跳过，后端不报错。 */
+          for (const message of result.errors ?? []) {
+            if (autoSaveReportedRef.current.has(message)) continue;
+            autoSaveReportedRef.current.add(message);
+            toast.warning(t("trae.page.accounts.autosaveFailed"), {
+              id: "trae-autosave-failed",
+              description: message,
+            });
           }
         } catch {
           /* 自动保存是尽力而为：不打扰用户 */
@@ -789,7 +824,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     run();
     window.addEventListener("focus", run);
     return () => window.removeEventListener("focus", run);
-  }, [t]);
+  }, [t, variant, loadAll]);
 
   // 签到进度：仅桌面端有事件通道；webui 只在结束时拿到完整报告。
   useEffect(() => {
@@ -1038,7 +1073,9 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
       } else if (restart) {
         /* launch 步骤明确失败 / 跳过（没装、找不到可执行文件）：切换本身已成功。 */
         await loadAll();
-        const description = launchStep?.message ?? programLabel;
+        /* 后端的 `launchError` 是整句可操作说明（「登录态已恢复为 X，但客户端未能启动…」），
+           比单步 message（只有「启动失败: …」）更适合直接给用户看。 */
+        const description = outcome.launchError ?? launchStep?.message ?? programLabel;
         op.settle({
           phase: "warning",
           title: t("shared.switchProgress.switchedNotLaunched", {
@@ -3256,17 +3293,34 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   );
 
   /**
-   * 目标快照与账号库不一致（旧代 / 不同登录会话）：确认框里必须把风险讲在前面。
+   * 切换确认框里**具体说明目标快照的状态**（§12.4）。
    *
-   * `stale` 用「快照保存于 X / 账号库更新于 Y」讲代次；
-   * `divergent`（两条独立会话）无法给出先后，只讲来源与保存时刻。
+   * 不只讲「旧代 / 不同源」：缺快照与读不出也要在**关闭客户端之前**讲清
+   * 「会发生什么、下一步做什么」，而不是只弹一句通用重启确认。
+   * `stale` 用「快照保存于 X / 账号库更新于 Y」讲代次；`divergent`（两条独立会话）
+   * 无法给出先后，只讲来源与保存时刻。
    */
-  const switchCredentialWarning =
-    switchConfirm?.preflight &&
-    (switchConfirm.preflight.state === "stale" ||
-      switchConfirm.preflight.state === "divergent")
-      ? switchConfirm.preflight
-      : null;
+  const switchSnapshotNotice = (() => {
+    const preflight = switchConfirm?.preflight;
+    if (!preflight) return null;
+    switch (preflight.state) {
+      case "stale":
+        return t("trae.page.accounts.snapshotStaleNotice", {
+          snapshot: preflight.snapshotSavedAt ?? "—",
+          account: preflight.accountUpdatedAt?.replace("T", " ").slice(0, 16) ?? "—",
+        });
+      case "divergent":
+        return t("trae.page.accounts.snapshotDivergentNotice", {
+          snapshot: preflight.snapshotSavedAt ?? "—",
+        });
+      case "missing":
+        return t("trae.page.accounts.snapshotMissingNotice");
+      case "unverifiable":
+        return t("trae.page.accounts.snapshotUnverifiableNotice");
+      default:
+        return null;
+    }
+  })();
 
   return (
     <div className="mx-auto w-full max-w-[1240px] px-7 pt-[26px] pb-[60px]">
@@ -3731,10 +3785,32 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         /* 无客户端时弹窗要多讲一条「设备私钥」—— 只讲端口转发会让用户以为是网络问题。 */
         clientless={regionStatus?.installed === false}
         onSuccess={(account) => {
-          toast.success(t("trae.page.accounts.accountAdded"), {
-            description: `${account.name || account.userId}${account.hasRefreshToken ? t("trae.page.accounts.autoRenewSuffix") : ""}`,
-          });
-          void loadAll();
+          /* §12.4：「账号已添加」≠「客户端已经可用」。确实缺快照时补一句客户端首登，
+             免得用户在账号页上反复点切换却切不动。
+             ⚠️ OAuth 返回的账号视图**没有 `snapshotState`**（审查 P2）：按它判断永远
+             是 false，这句提示等于不存在。所以授权成功后直接读一次本区域账号列表，
+             以服务端的真实快照状态为准；读不到就不补这句 —— 宁可不提，也不误报。 */
+          const who = `${account.name || account.userId}${account.hasRefreshToken ? t("trae.page.accounts.autoRenewSuffix") : ""}`;
+          void (async () => {
+            let missingSnapshot = false;
+            try {
+              const overview = await api.getTraeAccounts(variant);
+              missingSnapshot =
+                overview.accounts.find((item) => item.userId === account.userId)?.snapshotState ===
+                "missing";
+            } catch {
+              /* 读不到账号列表：不猜，按「未知」处理。 */
+            }
+            toast.success(t("trae.page.accounts.accountAdded"), {
+              description: [
+                who,
+                missingSnapshot ? t("trae.page.accounts.accountAddedNoSnapshot") : null,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            });
+            void loadAll();
+          })();
         }}
       />
 
@@ -3784,22 +3860,10 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         clientLabel={switchConfirm?.label ?? ""}
         isCli={false}
         notice={
-          switchCredentialWarning ? (
+          switchSnapshotNotice ? (
             <Alert variant="warning">
               <AlertTriangle aria-hidden="true" />
-              <AlertDescription>
-                {switchCredentialWarning.state === "divergent"
-                  ? t("trae.page.accounts.snapshotDivergentNotice", {
-                      snapshot: switchCredentialWarning.snapshotSavedAt ?? "—",
-                    })
-                  : t("trae.page.accounts.snapshotStaleNotice", {
-                      snapshot: switchCredentialWarning.snapshotSavedAt ?? "—",
-                      account:
-                        switchCredentialWarning.accountUpdatedAt
-                          ?.replace("T", " ")
-                          .slice(0, 16) ?? "—",
-                    })}
-              </AlertDescription>
+              <AlertDescription>{switchSnapshotNotice}</AlertDescription>
             </Alert>
           ) : undefined
         }

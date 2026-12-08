@@ -327,12 +327,14 @@ const SCOPES = {
         remark: "TraeWork 主号", credits: 880, creditsTotal: 1500,
         programs: { trae_work: true, trae_code: true }, priority: true, group: "常用",
         lastUsed: "刚刚", todayTokens: 51400, totalTokens: 402100,
+        snapshotState: "stale",
         snapshots: [{ ts: "2026-09-28 14:20", size: "18.4 MB" }, { ts: "2026-09-21 09:05", size: "17.9 MB" }],
       }),
       makeAccount("t2", "code-lab", "codelab@example.com", {
         remark: "TraeCode 专用", credits: 1320, creditsTotal: 1500, expireInDays: 33,
         programs: { trae_work: false, trae_code: true }, group: "常用",
         lastUsed: "20 分钟前", todayTokens: 26800, totalTokens: 296400,
+        snapshotState: "missing",
       }),
       makeAccount("t3", "solo-test", "solo@example.com", {
         remark: "TRAE SOLO 测试", credits: 90, creditsTotal: 500,
@@ -343,6 +345,7 @@ const SCOPES = {
         remark: "", credits: 480, creditsTotal: 500, expireInDays: 15,
         programs: { trae_work: false, trae_code: false }, group: "闲置",
         lastUsed: "11 天前", todayTokens: 0, totalTokens: 22100,
+        snapshotState: "unverifiable",
       }),
       makeAccount("t5", "snap-acc", "snap@example.com", {
         remark: "有登录态快照", credits: 700, creditsTotal: 1500, expireInDays: 25,

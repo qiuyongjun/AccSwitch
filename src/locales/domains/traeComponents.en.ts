@@ -75,6 +75,12 @@ export const en = {
   "trae.comp.card.chip.snapshotDivergent": "Different session",
   "trae.comp.card.snapshotDivergentTip":
     "The client login snapshot (saved {time}) and the account library belong to different sign-in sessions, so their order cannot be determined. Switching may require signing in again; check this account's sign-in state in the Trae client and save the login state first.",
+  "trae.comp.card.chip.snapshotMissing": "Sign in on the client",
+  "trae.comp.card.snapshotMissingTip":
+    "No login snapshot for this account yet. Sign in to it in the matching client, quit the client completely, then return to this page — it is saved automatically and can then be switched to.",
+  "trae.comp.card.chip.snapshotUnverifiable": "Sign-in state unknown",
+  "trae.comp.card.snapshotUnverifiableTip":
+    "The client sign-in state cannot be read (the client may be running or its files are locked). Quit the client and press Refresh to retry; you can still switch, but the client may ask you to sign in again.",
   // ---- Cooldown state → user action (single source, see src/lib/trae-cooldown.ts) ----
   "trae.comp.card.cooldown.hint.sessionDead":
     "The upstream invalidated this session (12153). Sign in again; the marker clears itself once the credential changes. You can also use \"Clear cooldown\" in the menu.",
@@ -197,7 +203,7 @@ export const en = {
   // trae-import-accounts-dialog.tsx —— Import accounts
   // =====================================================================
   "trae.comp.import.title": "Import accounts",
-  "trae.comp.import.desc": "Choose a Trae account backup JSON, then select the accounts to import.",
+  "trae.comp.import.desc": "Choose a Trae account backup JSON, then select the accounts to import. A normal backup does not contain the client sign-in state, so you may need to sign in again after moving to another machine.",
   "trae.comp.import.uid": "UID · {uid}",
   "trae.comp.import.item": "Item {index}",
   "trae.comp.import.chooseFile": "Choose file",
@@ -219,7 +225,7 @@ export const en = {
   // =====================================================================
   "trae.comp.carrier.detected": "Login-state carrier detected (account {uid})",
   "trae.comp.carrier.meta": "From {app} · exported {time}",
-  "trae.comp.carrier.explain": "Importing stores this account's login state as a snapshot on this machine; you can then try clicking Switch. Cross-machine behaviour has not been verified on a real client yet.",
+  "trae.comp.carrier.explain": "Importing stores this account's login state as a snapshot on this machine; you can then try clicking Switch. Cross-machine behaviour has not been verified yet.",
   "trae.comp.carrier.noSessionDb": "This carrier has no session database (state.vscdb). If another account was ever signed in here, the client may treat the state as inconsistent and sign out — consider re-exporting on the source machine.",
   "trae.comp.carrier.import": "Import login state",
   "trae.comp.carrier.importing": "Importing…",
@@ -227,7 +233,7 @@ export const en = {
   "trae.comp.carrier.skipped": "A snapshot for this account already exists; left untouched (add-only)",
   "trae.comp.carrier.doneBtn": "Done",
   "trae.comp.carrier.createdAccount": "Added this account to the account library (credentials taken from the carrier)",
-  "trae.comp.export.packLogin": "Also pack the login state (usable directly on another computer)",
+  "trae.comp.export.packLogin": "Also pack the login state (cross-machine behaviour not verified yet)",
   "trae.comp.export.packLoginHint": "Close the Trae client first; only the account that is currently signed in can be packed. Select exactly one account.",
   "trae.comp.export.carrierPacked": "Login state packed (device {device} · {files} files)",
 
@@ -235,7 +241,7 @@ export const en = {
   // trae-export-accounts-dialog.tsx —— Export accounts
   // =====================================================================
   "trae.comp.export.title": "Export accounts",
-  "trae.comp.export.desc": "Select the Trae accounts to export into a JSON file.",
+  "trae.comp.export.desc": "Select the Trae accounts to export into a JSON file. A normal backup does not contain the client sign-in state, so you may need to sign in again after moving to another machine.",
   "trae.comp.export.uid": "UID · {uid}",
   "trae.comp.export.reveal.windows": "Show in File Explorer",
   "trae.comp.export.reveal.linux": "Show in file manager",

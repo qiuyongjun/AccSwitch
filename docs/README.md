@@ -23,6 +23,7 @@
 | 本地跑起来 / 出安装包 / 发版 | [`guides/DEVELOPMENT.md`](guides/DEVELOPMENT.md) |
 | 用 Docker 部署服务端 | [`guides/DOCKER.md`](guides/DOCKER.md) |
 | 服务器上没有客户端，怎么登录 / 能不能开网关 | [`specs/CLIENTLESS-AUTH-PLAN.md`](specs/CLIENTLESS-AUTH-PLAN.md) |
+| 改善 Trae 切换可靠性、自动保存和登录提示 | [`specs/trae-parity-design.md`](specs/trae-parity-design.md) §12（代码已实施，待新版真机验收，2026-12-08） |
 | 把 Codex / Claude Code / 其它客户端接到网关 | [`guides/GATEWAY-CLIENT-INTEGRATION.md`](guides/GATEWAY-CLIENT-INTEGRATION.md) |
 | 改网关（路由 / 换号 / 错误信封 / 命名空间） | [`specs/UNIFIED-GATEWAY-ARCH.md`](specs/UNIFIED-GATEWAY-ARCH.md) + [`specs/P11-ARCH.md`](specs/P11-ARCH.md) + [`specs/P12-ARCH.md`](specs/P12-ARCH.md) |
 | 改前端某个页面 | [`specs/PLAN.md`](specs/PLAN.md) 对应 §3.x + 该期 `P*-ARCH.md` |
@@ -84,7 +85,7 @@
 | [`KEY-PERMISSION-UI-DESIGN.md`](specs/KEY-PERMISSION-UI-DESIGN.md) | 密钥访问权限管理（issue #76）：每把 Key 的配额与账号白名单，数据契约见 §6–§8 |
 | [`QODER-PLATFORM.md`](specs/QODER-PLATFORM.md) | Qoder 平台事实与建模决策 |
 | [`QODER-INTEGRATION-PLAN.md`](specs/QODER-INTEGRATION-PLAN.md) | Qoder 集成的模块 / 接口 / 依赖梳理 |
-| [`trae-parity-design.md`](specs/trae-parity-design.md) | Trae / Qoder 对齐 WorkBuddy；§11 为账号界面修复方案（2026-10-27，规划：T01–T08） |
+| [`trae-parity-design.md`](specs/trae-parity-design.md) | Trae / Qoder 对齐 WorkBuddy；§11 账号界面修复；§12 Trae 现有切换可靠性与提示改进（代码已实施，待新版真机验收，2026-12-08） |
 | [`trae-parity-matrix.md`](specs/trae-parity-matrix.md) | Trae 差距矩阵与需求池（带 `文件:行号` 证据） |
 
 ### 专题方案（已落地，保留作设计依据）
@@ -115,7 +116,6 @@
 | [`perf-audit-2026-09-24-review.md`](history/perf-audit-2026-09-24-review.md) | 上者的逐条复核（第二遍） |
 | [`trae-login-materialize-probe-2026-09-29.md`](history/trae-login-materialize-probe-2026-09-29.md) | 探针实测：账号库凭据无法忠实写入 Trae 客户端 |
 | [`trae-import-without-login-2026-11-13.md`](history/trae-import-without-login-2026-11-13.md) | 逆向调研：`account`/`iCubeServerData` 两个缺口可解，导入账号可免重新登录（待真机验证 E1–E3） |
-| [`trae-snapshot-patch-experiment-2026-12-08.md`](history/trae-snapshot-patch-experiment-2026-12-08.md) | 快照补丁真机验证：E-a 通过（客户端接受封回信封、未登出、真实请求正常）；E-b 转长期观察 |
 | [`reference-changexbc-workbuddy-switch.md`](history/reference-changexbc-workbuddy-switch.md) | 外部同产品实现的调研记录 |
 | [`reference-workbuddy-manager.md`](history/reference-workbuddy-manager.md) | 外部同栈项目的调研记录 |
 | [`CLEANUP-2026-10-13.md`](history/CLEANUP-2026-10-13.md) | 上一轮工作区清理报告（含当时的引用扫描证据） |

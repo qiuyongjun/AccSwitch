@@ -36,6 +36,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use serde_json::{json, Value};
 
 use crate::modules::trae::account;
+use crate::modules::trae::credential_lineage;
 use crate::modules::trae::credential_sync::{self, SnapshotCredentialState};
 use crate::modules::trae::icube;
 use crate::modules::trae::jwt;
@@ -922,12 +923,21 @@ pub struct SwitchOptions {
 /// 切换结果。
 #[derive(Debug, Clone, Default)]
 pub struct SwitchOutcome {
-    /// 是否成功。
+    /// 登录态是否已切换到目标账号。
+    ///
+    /// ★ 只表示「登录态已恢复」。用户要求启动客户端时，启动失败**不改这个值**
+    /// （改了就与「切换失败」混为一谈，前端会报错并劝用户重试），
+    /// 而是由 [`SwitchOutcome::launch_error`] 明确标成部分完成（§12.2）。
     pub success: bool,
     /// 逐步骤记录。
     pub steps: Vec<SwitchStep>,
     /// 失败原因（成功时为 `None`）。
     pub error: Option<String>,
+    /// 登录态已恢复、但客户端没能启动时的说明（部分完成）。
+    ///
+    /// `None` = 全量完成；`Some` = 用户要求的启动没做到，需要手动打开或设置路径。
+    /// 与 `error` 互斥：恢复失败走 `error`，这里只放「账号已经切好了」的情形。
+    pub launch_error: Option<String>,
 }
 
 impl SwitchOutcome {
@@ -937,6 +947,7 @@ impl SwitchOutcome {
             "success": self.success,
             "steps": self.steps.iter().map(SwitchStep::to_json).collect::<Vec<_>>(),
             "error": self.error,
+            "launchError": self.launch_error,
         })
     }
 }
@@ -1857,53 +1868,71 @@ fn missing_snapshot_reason(variant: TraeVariant, target: &str, can_save: bool) -
     }
 }
 
-/// 切换失败后的**回滚**：把 `last` 槽（切换前的现场）恢复回客户端，并把客户端拉回来。
+/// `last` 是否由本次切换保存；保留的历史兜底不能冒充本次现场。
+#[derive(Clone, Copy)]
+enum RollbackSource {
+    CurrentSwitch,
+    Historical,
+}
+
+impl RollbackSource {
+    /// 返回本次恢复实际使用的现场来源。
+    fn label(self) -> &'static str {
+        match self {
+            Self::CurrentSwitch => "本次切换前状态",
+            Self::Historical => "历史备份状态",
+        }
+    }
+
+    /// 步骤与最终错误共用结论，避免历史兜底被误报为原样恢复。
+    fn restored_summary(self) -> &'static str {
+        match self {
+            Self::CurrentSwitch => "已恢复本次切换前状态",
+            Self::Historical => "已恢复历史备份状态（并非本次切换前现场）",
+        }
+    }
+}
+
+/// 切换失败后恢复 `last` 槽，并如实区分本次现场与历史兜底。
 ///
-/// ## 为什么必须有
-///
-/// 没有它，一次「恢复动作成功、但恢复进去的内容不对」的切换会把用户**留在坏状态**里
-/// （客户端未登录），而 `last` 槽里明明躺着切换前那份好的。用户看到的就只是
-/// 「切了个寂寞」—— 既没换成，还回不去了。
-///
-/// 同类实现的「恢复后校验回滚」正是这一步，它的注释写得很直白：恢复后 0 项、
-/// 或关键文件缺失 ⇒ 判定快照无效 ⇒ **从 `last` 回滚到切换前状态并重启客户端**，
-/// 再报 fatal 说明原因。
-///
-/// ## 失败不再递归
-///
-/// 回滚本身失败时**只把原因并进报错**，不再尝试第二次回滚 —— 把一个失败变成一串失败
-/// 只会让用户更难判断该做什么。
-///
-/// ## 返回
-///
-/// `(步骤列表, None)` = 回滚成功（或客户端已拉回）；
-/// `(步骤列表, Some(原因))` = 回滚失败，调用方应把它并进 fatal。
-///
-/// 刻意**返回步骤而不是直接 emit**：调用点的 `emit` 闭包已经可变借用了 `on_step`，
-/// 再传一个 `&mut dyn FnMut` 进去会撞两次可变借用。返回步骤让调用方按原样 emit，
-/// 既绕开借用冲突，也保证步骤顺序仍由调用方一处决定。
+/// 当前登录态不完整时 `last` 可能来自历史切换，因此来源必须由调用方传入。
+/// 还原失败只返回原因并入最终报错，不递归重试；步骤由调用方统一发出。
 fn rollback_after_failed_switch(
     restore_dir: &Path,
     variant: TraeVariant,
     launch: bool,
+    source: RollbackSource,
 ) -> (Vec<SwitchStep>, Option<String>) {
     let mut steps = Vec::new();
 
     match restore_from_slot_in_dir(restore_dir, variant, LAST_SLOT) {
-        Ok(count) => steps.push(SwitchStep::new(
-            "rollback",
-            "ok",
-            format!("已回滚到切换前的状态（{count} 个文件）"),
-        )),
+        // ★ 0 项恢复不是成功：`last` 空了或坏了，客户端此刻既不是目标账号、
+        //   也不是切换前的现场。曾经这里照样报「已回滚（0 个文件）」，
+        //   用户于是以为回滚成功、实际停在一个谁都不是的状态里（§12.2）。
+        Ok(0) => {
+            let message = format!(
+                "恢复{}未生效：last 槽位为空或损坏（0 项恢复）",
+                source.label()
+            );
+            steps.push(SwitchStep::new("rollback", "fail", message.clone()));
+            return (steps, Some(message));
+        }
+        Ok(count) => match verify_rollback_scene(restore_dir, variant, count, source) {
+            Ok(detail) => steps.push(SwitchStep::new("rollback", "ok", detail)),
+            Err(reason) => {
+                // 恢复动作完成但与指定备份不符，仍然算回滚失败。
+                steps.push(SwitchStep::new("rollback", "fail", reason.clone()));
+                return (steps, Some(reason));
+            }
+        },
         Err(error) => {
-            let message = format!("回滚到切换前状态也失败了: {error}");
+            let message = format!("恢复{}失败: {error}", source.label());
             steps.push(SwitchStep::new("rollback", "fail", message.clone()));
             return (steps, Some(message));
         }
     }
 
-    // 回滚的目的是「当作没切过」⇒ 客户端该是开着的。切换流程在关客户端那一步已经把它
-    // 关了，这里必须拉回来，否则用户会面对一个「没切换成功、客户端还关了」的界面。
+    // 沿用失败后的启动策略，让用户能检查恢复出的实际账号。
     if launch {
         match platform::detect_install_for(variant).exe {
             Some(exe) => {
@@ -1923,6 +1952,51 @@ fn rollback_after_failed_switch(
         }
     }
     (steps, None)
+}
+
+/// 回滚后核对 `last` 的归属，并按实际备份来源报告结果。
+///
+/// ## 判据
+///
+/// 期望值取自 `last` 槽位；是否属于本次现场由保存结果决定：
+///
+/// - 槽位里有可解凭据 ⇒ 客户端此刻必须登录着**同一个** uid；
+/// - 槽位本身是未登录现场（读不出凭据）⇒ 客户端也不该登录着任何人，
+///   此时只要求确实恢复了文件（`restored > 0`）—— §12.2 明确不强迫未登录现场有 UID。
+///
+/// 反向的两种情形都算失败：期望 A 实际 B（恢复的是别人的内容），
+/// 期望未登录实际 A（把别的登录态搬了回来）。
+fn verify_rollback_scene(
+    restore_dir: &Path,
+    variant: TraeVariant,
+    restored: u64,
+    source: RollbackSource,
+) -> Result<String, String> {
+    let last_dir = paths::profile_dir_for(variant, LAST_SLOT).unwrap_or_default();
+    let expected = extract_local_jwt_from_dir(&last_dir, variant)
+        .ok()
+        .map(|(uid, _)| uid);
+    let actual = extract_local_jwt_from_dir(restore_dir, variant)
+        .ok()
+        .map(|(uid, _)| uid);
+
+    let scene = source.label();
+    let summary = source.restored_summary();
+    match (expected, actual) {
+        (Some(expected), Some(actual)) if expected == actual => {
+            Ok(format!("{summary}（{restored} 个文件，账号 {actual}）"))
+        }
+        (Some(expected), Some(actual)) => Err(format!(
+            "回滚后的客户端登录着 {actual}，与{scene}中的 {expected} 不符（{restored} 个文件）"
+        )),
+        (Some(expected), None) => Err(format!(
+            "回滚后读不出客户端登录态，无法确认已恢复{scene}中的 {expected}"
+        )),
+        (None, Some(actual)) => Err(format!(
+            "回滚后的客户端登录着 {actual}，而{scene}中没有可确认的登录账号"
+        )),
+        (None, None) => Ok(format!("{summary}（{restored} 个文件，现场为未登录）")),
+    }
 }
 
 /// 执行一次完整的账号切换。
@@ -2195,11 +2269,18 @@ where
     }
 
     // 3. 关闭客户端（**必须先关**：备份与恢复都在文件锁下会失败/拿到陈旧内容）。
+    //
+    // ★ 记住「刚才它是不是开着」：切换中途放弃时要把客户端拉回原样，
+    //   否则用户面对的是「没切成功、客户端还关了」（§12.2 的备份失败中止路径）。
+    let mut client_was_running = false;
     match platform::kill_client_for(variant) {
-        Ok(true) => emit(
-            &mut outcome,
-            SwitchStep::new("stop", "ok", "已关闭 Trae 客户端"),
-        ),
+        Ok(true) => {
+            client_was_running = true;
+            emit(
+                &mut outcome,
+                SwitchStep::new("stop", "ok", "已关闭 Trae 客户端"),
+            );
+        }
         Ok(false) => emit(
             &mut outcome,
             SwitchStep::new("stop", "skip", "Trae 客户端未在运行"),
@@ -2240,24 +2321,68 @@ where
         .as_deref()
         .map(client_state_looks_complete)
         .unwrap_or(false);
+    let mut rollback_source = RollbackSource::Historical;
     if current_state_complete {
         match backup_to_slot_for(variant, LAST_SLOT) {
-            Ok(count) => emit(
-                &mut outcome,
-                SwitchStep::new(
-                    "backup",
-                    "ok",
-                    format!("当前登录态已保存到 last 槽位（{count} 个文件）"),
-                ),
-            ),
-            Err(error) => emit(
-                &mut outcome,
-                SwitchStep::new(
-                    "backup",
-                    "skip",
-                    format!("当前登录态未能保存（{error}），继续切换"),
-                ),
-            ),
+            Ok(count) => {
+                rollback_source = RollbackSource::CurrentSwitch;
+                emit(
+                    &mut outcome,
+                    SwitchStep::new(
+                        "backup",
+                        "ok",
+                        format!("当前登录态已保存到 last 槽位（{count} 个文件）"),
+                    ),
+                );
+            }
+            // ★★ 备份失败**必须中止**（§12.2）：`last` 是唯一能回到「现在」的现场。
+            //   继续恢复目标快照，等于用一个已经过期的旧 `last` 冒充本次现场 ——
+            //   真出事时回滚出来的既不是目标账号、也不是切换前的账号。
+            Err(error) => {
+                let mut message = format!(
+                    "切换已中止：切换前的登录态未能保存到 last 槽位（{error}）。\
+                     为避免切走之后回不到当前状态，本次没有改动客户端登录态。"
+                );
+                emit(
+                    &mut outcome,
+                    SwitchStep::new("fatal", "fail", message.clone()),
+                );
+                // 客户端在第 3 步已经关了：要么拉回来，要么明确告诉用户要手动打开。
+                if client_was_running {
+                    let restart = match platform::detect_install_for(variant).exe {
+                        Some(exe) => {
+                            match platform::launch_client_for(variant, &exe, options.proxy_port) {
+                                Ok(()) => {
+                                    emit(
+                                        &mut outcome,
+                                        SwitchStep::new("rollback", "ok", "已重新启动原客户端"),
+                                    );
+                                    "已重新启动原客户端。".to_string()
+                                }
+                                Err(launch_error) => {
+                                    let detail =
+                                        format!("重新启动客户端失败: {launch_error}，请手动打开");
+                                    emit(
+                                        &mut outcome,
+                                        SwitchStep::new("rollback", "skip", detail.clone()),
+                                    );
+                                    format!("{detail}。")
+                                }
+                            }
+                        }
+                        None => {
+                            let detail = "找不到客户端可执行文件，未能重新启动，请手动打开";
+                            emit(&mut outcome, SwitchStep::new("rollback", "skip", detail));
+                            format!("{detail}。")
+                        }
+                    };
+                    message.push_str(&restart);
+                } else {
+                    message.push_str("客户端此前未在运行，无需重启。");
+                }
+                outcome.error = Some(message);
+                return outcome;
+            }
         }
     } else {
         emit(
@@ -2388,14 +2513,16 @@ where
                 &mut outcome,
                 SwitchStep::new("restore", "fail", "目标快照为空或损坏（0 项恢复）"),
             );
-            let (steps, rollback_error) = rollback_after_failed_switch(&restore_dir, variant, true);
+            let (steps, rollback_error) =
+                rollback_after_failed_switch(&restore_dir, variant, true, rollback_source);
             for step in steps {
                 emit(&mut outcome, step);
             }
             let message = match rollback_error {
                 None => format!(
-                    "账号 {target} 的快照为空或损坏，已回滚到切换前状态。\
-                     请在 Trae 客户端里登录 {target} 后重新保存该账号的登录态，再切换。"
+                    "账号 {target} 的快照为空或损坏，{}。\
+                     请在 Trae 客户端里登录 {target} 后重新保存该账号的登录态，再切换。",
+                    rollback_source.restored_summary()
                 ),
                 Some(reason) => format!(
                     "账号 {target} 的快照为空或损坏，且{reason}。请在客户端里确认当前登录状态。"
@@ -2424,14 +2551,16 @@ where
                 &mut outcome,
                 SwitchStep::new("restore", "fail", format!("恢复失败: {error}")),
             );
-            let (steps, rollback_error) = rollback_after_failed_switch(&restore_dir, variant, true);
+            let (steps, rollback_error) =
+                rollback_after_failed_switch(&restore_dir, variant, true, rollback_source);
             for step in steps {
                 emit(&mut outcome, step);
             }
             let message = match rollback_error {
                 None => format!(
-                    "恢复 {target} 的登录态失败: {error}，已回滚到切换前状态。\
-                     请在 Trae 客户端里确认当前登录状态后再试。"
+                    "恢复 {target} 的登录态失败: {error}，{}。\
+                     请在 Trae 客户端里确认当前登录状态后再试。",
+                    rollback_source.restored_summary()
                 ),
                 Some(reason) => format!(
                     "恢复 {target} 的登录态失败: {error}，且{reason}。请在客户端里确认当前登录状态。"
@@ -2476,7 +2605,8 @@ where
                     format!("恢复后客户端实际登录的是 {actual}，不是目标账号 {target}"),
                 ),
             );
-            let (steps, rollback_error) = rollback_after_failed_switch(&restore_dir, variant, true);
+            let (steps, rollback_error) =
+                rollback_after_failed_switch(&restore_dir, variant, true, rollback_source);
             for step in steps {
                 emit(&mut outcome, step);
             }
@@ -2484,7 +2614,8 @@ where
                 None => format!(
                     "切换未生效：恢复后客户端实际登录的是 {actual}，而不是目标账号 {target}。\
                      该槽位的快照可能是在「保存守卫」上线前被写坏的（内容属于另一个账号），\
-                     已回滚到切换前状态。请在 Trae 客户端里登录 {target} 后重新保存该账号的登录态，再切换。"
+                     {}。请在 Trae 客户端里登录 {target} 后重新保存该账号的登录态，再切换。",
+                    rollback_source.restored_summary()
                 ),
                 Some(reason) => format!(
                     "切换未生效：恢复后客户端实际登录的是 {actual}，而不是目标账号 {target}，\
@@ -2517,6 +2648,11 @@ where
     }
 
     // 7. 启动客户端。
+    //
+    // ★ 启动失败**不等于切换失败**（登录态已经恢复好了），但也不能再发「账号切换完成」：
+    //   结果是**部分完成**，由 `launch_error` 带出，前端据此给「手动启动 / 设置路径」
+    //   而不是绿勾（§12.2）。`launch=false` 仍是「只换文件、不拉起」的既有语义。
+    let mut launch_error: Option<String> = None;
     if options.launch {
         match crate::modules::trae::platform::detect_install_for(variant) {
             probe if probe.installed => match probe.exe {
@@ -2525,29 +2661,52 @@ where
                         &mut outcome,
                         SwitchStep::new("launch", "ok", "已启动 Trae 客户端"),
                     ),
-                    Err(error) => emit(
-                        &mut outcome,
-                        SwitchStep::new("launch", "fail", format!("启动失败: {error}")),
-                    ),
+                    Err(error) => {
+                        emit(
+                            &mut outcome,
+                            SwitchStep::new("launch", "fail", format!("启动失败: {error}")),
+                        );
+                        launch_error = Some(format!(
+                            "登录态已恢复为 {target}，但客户端未能启动: {error}。\
+                             可手动打开客户端，或在设置中指定客户端路径。"
+                        ));
+                    }
                 },
-                None => emit(
-                    &mut outcome,
-                    SwitchStep::new("launch", "skip", "未找到客户端可执行文件，请手动启动"),
-                ),
+                None => {
+                    emit(
+                        &mut outcome,
+                        SwitchStep::new("launch", "skip", "未找到客户端可执行文件，请手动启动"),
+                    );
+                    launch_error = Some(format!(
+                        "登录态已恢复为 {target}，但未找到客户端可执行文件。\
+                         请手动打开客户端，或在设置中指定路径。"
+                    ));
+                }
             },
-            _ => emit(
-                &mut outcome,
-                SwitchStep::new(
-                    "launch",
-                    "skip",
-                    "未检测到本地 Trae 安装，请在设置中指定客户端路径",
-                ),
-            ),
+            _ => {
+                emit(
+                    &mut outcome,
+                    SwitchStep::new(
+                        "launch",
+                        "skip",
+                        "未检测到本地 Trae 安装，请在设置中指定客户端路径",
+                    ),
+                );
+                launch_error = Some(format!(
+                    "登录态已恢复为 {target}，但未检测到本地安装。\
+                     请在设置中指定客户端路径后手动打开。"
+                ));
+            }
         }
     }
 
     outcome.success = outcome.error.is_none();
-    emit(&mut outcome, SwitchStep::new("done", "ok", "账号切换完成"));
+    outcome.launch_error = launch_error;
+    match outcome.launch_error.clone() {
+        // 部分完成：最后一步如实说明「切好了、但没起来」，不再用成功口吻收尾。
+        Some(message) => emit(&mut outcome, SwitchStep::new("done", "skip", message)),
+        None => emit(&mut outcome, SwitchStep::new("done", "ok", "账号切换完成")),
+    }
     outcome
 }
 
@@ -2858,13 +3017,10 @@ fn autosave_login_locked(variant: TraeVariant) -> Result<Option<(String, u64)>, 
         return Ok(None);
     }
     let snapshot_dir = paths::profile_dir_for(variant, &user_id).filter(|path| path.is_dir());
-    let live_exp = credential_sync::credential_exp_in_dir_any(&dir, variant);
-    let snapshot_exp = snapshot_dir
-        .as_deref()
-        .and_then(|path| credential_sync::credential_exp_in_dir_any(path, variant));
-    if !should_update_snapshot(live_exp, snapshot_exp, snapshot_dir.is_some()) {
+    let Some(reason) = autosave_update_reason(variant, &user_id, &dir, snapshot_dir.as_deref())
+    else {
         return Ok(None);
-    }
+    };
     let count = backup_to_slot_for(variant, &user_id)?;
     let _ = set_current_account_for(variant, &user_id);
     // 自动补存读的就是客户端此刻的登录 uid：观察记录同步更新。
@@ -2884,7 +3040,7 @@ fn autosave_login_locked(variant: TraeVariant) -> Result<Option<(String, u64)>, 
     store::append_log(
         &paths::switcher_log_file_for(variant),
         &format!(
-            "{}: user={user_id} 文件数={count}（客户端未运行）",
+            "{}: user={user_id} 文件数={count}（客户端未运行，{reason}）",
             if snapshot_dir.is_some() {
                 "自动更新登录态快照"
             } else {
@@ -2912,6 +3068,65 @@ fn should_update_snapshot(
         (Some(_), None) => true,
         (Some(live), Some(snapshot)) => live > snapshot,
         (None, _) => false,
+    }
+}
+
+/// 自动补存该不该写：**谱系优先，`exp` 只作回落**（§12.3）。
+///
+/// 返回 `Some(原因)` = 该写（原因进切换日志）；`None` = 保持现状。
+///
+/// 判据与切换预检同一套（`credential_lineage::order_source`）：
+///
+/// - **同代** ⇒ 不写（避免每次聚焦整目录拷贝）；
+/// - 实时是快照的**后代** ⇒ 写，即使到期时间相同 —— 只轮换续期材料也算新代；
+/// - 实时是快照的**前代** ⇒ 不写（绝不把旧状态回灌）；
+/// - 两侧是独立登录会话（硬根互不为祖先）⇒ **不按到期时间自动选胜者**；
+/// - 谱系未知 ⇒ 沿用改造前的 `exp` 比较（[`should_update_snapshot`]）。
+///
+/// 指纹取 **JWT + refresh token**：只比 `exp` 会漏掉「同一 JWT 换了续期材料」
+/// 这一代，旧快照里的 RT 之后会被上游判「已轮换」。
+fn autosave_update_reason(
+    variant: TraeVariant,
+    user_id: &str,
+    live_dir: &Path,
+    snapshot_dir: Option<&Path>,
+) -> Option<&'static str> {
+    let Some(snapshot_dir) = snapshot_dir else {
+        return Some("缺快照");
+    };
+    let live_exp = credential_sync::credential_exp_in_dir_any(live_dir, variant);
+    let snapshot_exp = credential_sync::credential_exp_in_dir_any(snapshot_dir, variant);
+
+    // 指纹要 JWT + refresh token 一起算；任一侧读不出就走既有兼容回落。
+    let (Ok(live), Ok(snapshot)) = (
+        icube::cloudide_auth_info_from_dir(live_dir, variant),
+        icube::cloudide_auth_info_from_dir(snapshot_dir, variant),
+    ) else {
+        return should_update_snapshot(live_exp, snapshot_exp, true).then_some("实时凭据更新");
+    };
+
+    let live_fp = credential_lineage::fingerprint(&live.token, Some(&live.refresh_token));
+    let snapshot_fp =
+        credential_lineage::fingerprint(&snapshot.token, Some(&snapshot.refresh_token));
+    let order = credential_lineage::LineageSnapshot::load_for(variant).order_source(
+        user_id,
+        &live_fp,
+        live_exp,
+        &snapshot_fp,
+        snapshot_exp,
+    );
+    match order {
+        credential_lineage::SourceOrder::Newer => Some("实时凭据是快照的后代"),
+        // 同代 / 前代 / 独立会话：一律不动。
+        credential_lineage::SourceOrder::Same
+        | credential_lineage::SourceOrder::Older
+        | credential_lineage::SourceOrder::Divergent => None,
+        // 谱系给不出结论：沿用改造前的 `exp` 回落，**不能一律不动** ——
+        // 「实时可解、旧快照可解密但缺到期时间」正是原来能自动修复的场景，
+        // 一律跳过会让这类快照永远停在不可用状态（审查 P2）。
+        credential_lineage::SourceOrder::Unknown => {
+            should_update_snapshot(live_exp, snapshot_exp, true).then_some("快照缺少到期时间")
+        }
     }
 }
 
@@ -5583,5 +5798,322 @@ mod tests {
         assert!(should_update_snapshot(Some(100), None, true));
         assert!(!should_update_snapshot(None, Some(100), true));
         assert!(!should_update_snapshot(None, None, true));
+    }
+
+    // -----------------------------------------------------------------------
+    // 回滚结果可信（§12.2）
+    // -----------------------------------------------------------------------
+
+    /// 回滚后必须**核对现场**，不能只看「恢复动作跑完了」。
+    ///
+    /// 可证伪：去掉 `verify_rollback_scene` 直接报 ok ⇒ 第 ②、④ 条红。
+    #[test]
+    fn rollback_scene_must_match_the_pre_switch_state() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let now = chrono::Utc::now().timestamp();
+        let client = platform::detect_data_dir_for(variant).expect("临时 APPDATA 下应能定位目录");
+        let last = paths::profiles_dir_for(variant).join(LAST_SLOT);
+
+        let seed = |root: &Path, uid: &str| {
+            let global = root.join("User").join("globalStorage");
+            std::fs::create_dir_all(&global).unwrap();
+            std::fs::write(
+                global.join("storage.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    icube::CLOUDIDE_KEY:
+                        icube::test_support::synthetic_cloudide_envelope(uid, now + 3600),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        // ① 切换前是 A、回滚后也是 A ⇒ 成功。
+        seed(&last, "rollback-a");
+        seed(&client, "rollback-a");
+        let ok = verify_rollback_scene(&client, variant, 3, RollbackSource::CurrentSwitch)
+            .expect("同账号应判成功");
+        assert!(ok.contains("rollback-a"), "{ok}");
+
+        // ② 切换前是 A、回滚后却是 B ⇒ 失败（恢复出来的是别人的内容）。
+        seed(&client, "rollback-b");
+        let mismatch = verify_rollback_scene(&client, variant, 3, RollbackSource::CurrentSwitch)
+            .expect_err("换人不算回滚");
+        assert!(
+            mismatch.contains("rollback-a") && mismatch.contains("rollback-b"),
+            "{mismatch}"
+        );
+
+        // ③ 切换前未登录、回滚后也未登录 ⇒ 成功（不强迫未登录现场有 UID）。
+        std::fs::remove_file(icube::storage_path_in_dir(&last)).unwrap();
+        std::fs::remove_file(icube::storage_path_in_dir(&client)).unwrap();
+        let logged_out = verify_rollback_scene(&client, variant, 2, RollbackSource::CurrentSwitch)
+            .expect("未登录现场应判成功");
+        assert!(logged_out.contains("未登录"), "{logged_out}");
+
+        // ④ 切换前未登录、回滚后却登录着 B ⇒ 失败。
+        seed(&client, "rollback-b");
+        let revived = verify_rollback_scene(&client, variant, 2, RollbackSource::CurrentSwitch)
+            .expect_err("凭空出现账号不算回滚");
+        assert!(revived.contains("rollback-b"), "{revived}");
+    }
+
+    /// 0 项恢复必须报失败（曾经报「已回滚（0 个文件）」）。
+    ///
+    /// 可证伪：把 `Ok(0)` 分支改回 ok ⇒ 断言红。
+    #[test]
+    fn rollback_reports_zero_restore_as_failure() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let client = platform::detect_data_dir_for(variant).expect("临时 APPDATA 下应能定位目录");
+        std::fs::create_dir_all(client.join("User").join("globalStorage")).unwrap();
+        // 槽位**存在但为空**（真机上对应「拷贝到一半 / 内容被清掉」的坏现场）：
+        // 目录都不存在时走的是另一条 Err 分支，覆盖不到 0 项恢复。
+        std::fs::create_dir_all(paths::profiles_dir_for(variant).join(LAST_SLOT)).unwrap();
+
+        let (steps, error) =
+            rollback_after_failed_switch(&client, variant, false, RollbackSource::CurrentSwitch);
+        let reason = error.expect("last 为空时必须报回滚失败");
+        assert!(reason.contains("0 项恢复"), "{reason}");
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.stage == "rollback" && step.status == "fail"),
+            "回滚步骤必须标 fail，实际: {:?}",
+            steps
+                .iter()
+                .map(|step| (step.stage, step.status))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// 同一份 last 分别作为本次现场或历史兜底时，恢复结果必须准确说明来源。
+    #[test]
+    fn rollback_reports_current_and_historical_sources() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let now = chrono::Utc::now().timestamp();
+        let client = platform::detect_data_dir_for(variant).expect("临时客户端目录");
+        let last = paths::profiles_dir_for(variant).join(LAST_SLOT);
+        seed_login_with_rt(&last, "historical-owner", now + 3600, "rt-last");
+
+        for (source, expected, unexpected) in [
+            (
+                RollbackSource::CurrentSwitch,
+                "已恢复本次切换前状态",
+                "历史备份状态",
+            ),
+            (
+                RollbackSource::Historical,
+                "已恢复历史备份状态",
+                "已恢复本次切换前状态",
+            ),
+        ] {
+            seed_login_with_rt(&client, "failed-target", now + 3600, "rt-target");
+            let (steps, error) = rollback_after_failed_switch(&client, variant, false, source);
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(
+                client_login_uid_in(&client, variant).as_deref(),
+                Some("historical-owner")
+            );
+            let message = &steps
+                .iter()
+                .find(|step| step.status == "ok")
+                .unwrap()
+                .message;
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains(unexpected), "{message}");
+            assert!(message.starts_with(source.restored_summary()), "{message}");
+        }
+    }
+
+    /// 历史兜底缺失或校验失败时，步骤和返回错误均不得冒充本次现场。
+    #[test]
+    fn rollback_failure_preserves_historical_provenance() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let client = platform::detect_data_dir_for(variant).expect("临时客户端目录");
+        let (steps, error) =
+            rollback_after_failed_switch(&client, variant, false, RollbackSource::Historical);
+        let error = error.expect("缺少 last 必须报错");
+        assert!(error.contains("恢复历史备份状态失败"), "{error}");
+        assert!(!error.contains("切换前"), "{error}");
+        assert_eq!(steps.last().unwrap().message, error);
+
+        let now = chrono::Utc::now().timestamp();
+        let last = paths::profiles_dir_for(variant).join(LAST_SLOT);
+        seed_login_with_rt(&last, "historical-owner", now + 3600, "rt-last");
+        seed_login_with_rt(&client, "wrong-owner", now + 3600, "rt-wrong");
+        let mismatch = verify_rollback_scene(&client, variant, 1, RollbackSource::Historical)
+            .expect_err("不一致的历史现场不能报成功");
+        assert!(
+            mismatch.contains("历史备份状态中的 historical-owner"),
+            "{mismatch}"
+        );
+        assert!(!mismatch.contains("切换前"), "{mismatch}");
+    }
+
+    // -----------------------------------------------------------------------
+    // 自动补存判代（§12.3）
+    // -----------------------------------------------------------------------
+
+    /// 铺一份带**指定 refresh token** 的登录态：同 `exp` 也能造出不同代次。
+    fn seed_login_with_rt(root: &Path, uid: &str, exp: i64, refresh_token: &str) {
+        let token = icube::test_support::bare_jwt(uid, exp);
+        let plain = format!(
+            r#"{{"token":"{token}","refreshToken":"{refresh_token}","host":"https://api.trae.cn","userRegion":"cn","userId":"{uid}","expiredAt":{exp},"account":"acc-{uid}"}}"#
+        );
+        let global = root.join("User").join("globalStorage");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(
+            global.join("storage.json"),
+            serde_json::to_vec(&serde_json::json!({
+                icube::CLOUDIDE_KEY: icube::test_support::seal(plain.as_bytes()),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn fingerprint_of(uid: &str, exp: i64, refresh_token: &str) -> String {
+        credential_lineage::fingerprint(
+            &icube::test_support::bare_jwt(uid, exp),
+            Some(refresh_token),
+        )
+    }
+
+    /// 自动补存**先看谱系、再看 `exp`**（§12.3）。
+    ///
+    /// 可证伪：改回只比 `exp` ⇒ 第 ② 条红；把「前代」也放行 ⇒ 第 ④ 条红。
+    #[test]
+    fn autosave_uses_lineage_before_expiry() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "autosave-lineage";
+        let live = platform::detect_data_dir_for(variant).expect("临时 APPDATA 下应能定位目录");
+        let snapshot = paths::profiles_dir_for(variant).join(uid);
+
+        // ① 缺快照 ⇒ 保存（补缺能力不能丢）。
+        seed_login_with_rt(&live, uid, 1000, "rt-live");
+        assert_eq!(
+            autosave_update_reason(variant, uid, &live, None),
+            Some("缺快照")
+        );
+
+        // ② 实时是快照的**后代**、到期时间反而更早 ⇒ 仍要更新。
+        //    （只比 `exp` 的旧实现会跳过，症状是快照永远停在旧一代。）
+        seed_login_with_rt(&snapshot, uid, 2000, "rt-snap");
+        let snap_fp = fingerprint_of(uid, 2000, "rt-snap");
+        let live_fp = fingerprint_of(uid, 1000, "rt-live");
+        credential_lineage::record_for(
+            variant,
+            uid,
+            &snap_fp,
+            None,
+            "adopt:snapshot",
+            Some(2000),
+            None,
+        )
+        .unwrap();
+        credential_lineage::record_for(
+            variant,
+            uid,
+            &live_fp,
+            Some(&snap_fp),
+            "exchange",
+            Some(1000),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            autosave_update_reason(variant, uid, &live, Some(&snapshot)),
+            Some("实时凭据是快照的后代")
+        );
+
+        // ③ 同代（同一份 JWT + RT）⇒ 不写，避免每次聚焦整目录拷贝。
+        seed_login_with_rt(&snapshot, uid, 1000, "rt-live");
+        assert_eq!(
+            autosave_update_reason(variant, uid, &live, Some(&snapshot)),
+            None
+        );
+
+        // ④ 实时是**前代**（快照是它的后代）⇒ 不覆盖。
+        seed_login_with_rt(&snapshot, uid, 2000, "rt-new");
+        let newer_fp = fingerprint_of(uid, 2000, "rt-new");
+        credential_lineage::record_for(
+            variant,
+            uid,
+            &newer_fp,
+            Some(&live_fp),
+            "exchange",
+            Some(2000),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            autosave_update_reason(variant, uid, &live, Some(&snapshot)),
+            None
+        );
+
+        // ⑤ 旧快照可解密但**缺到期时间**、谱系也没登记 ⇒ 仍要修复。
+        //    `order_source` 给不出结论时若一律跳过，这类快照会永远停在不可用状态
+        //    （审查 P2：兼容回落不能丢）。
+        let global = snapshot.join("User").join("globalStorage");
+        std::fs::create_dir_all(&global).unwrap();
+        let plain = format!(
+            r#"{{"token":"not-a-jwt","refreshToken":"rt-no-exp","host":"https://api.trae.cn","userId":"{uid}","account":"acc-{uid}"}}"#
+        );
+        std::fs::write(
+            global.join("storage.json"),
+            serde_json::to_vec(&serde_json::json!({
+                icube::CLOUDIDE_KEY: icube::test_support::seal(plain.as_bytes()),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            autosave_update_reason(variant, uid, &live, Some(&snapshot)),
+            Some("快照缺少到期时间")
+        );
+    }
+
+    /// 独立登录会话**不按到期时间自动选胜者**（§12.3）。
+    #[test]
+    fn autosave_does_not_choose_between_independent_sessions() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "autosave-divergent";
+        let live = platform::detect_data_dir_for(variant).expect("临时 APPDATA 下应能定位目录");
+        let snapshot = paths::profiles_dir_for(variant).join(uid);
+
+        seed_login_with_rt(&live, uid, 3000, "rt-oauth");
+        seed_login_with_rt(&snapshot, uid, 1000, "rt-manual");
+        credential_lineage::record_for(
+            variant,
+            uid,
+            &fingerprint_of(uid, 3000, "rt-oauth"),
+            None,
+            "oauth",
+            Some(3000),
+            None,
+        )
+        .unwrap();
+        credential_lineage::record_for(
+            variant,
+            uid,
+            &fingerprint_of(uid, 1000, "rt-manual"),
+            None,
+            "manual",
+            Some(1000),
+            None,
+        )
+        .unwrap();
+
+        // 实时 `exp` 更大，但两条会话互不为祖先：不写。
+        assert_eq!(
+            autosave_update_reason(variant, uid, &live, Some(&snapshot)),
+            None
+        );
     }
 }

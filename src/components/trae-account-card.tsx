@@ -242,6 +242,45 @@ export function TraeStatusChips({
   const credentialSide = account.jwtStatus === "expired" || account.cooldownType === "SessionDead";
   const state: CheckinChipState = checkinState ?? (account.checkedToday ? "checked" : "unknown");
 
+  /* 快照状态徽章（§12.4）：四种状态各说「下一步做什么」。
+     `current` / `newer` 不需要提示 —— 切换用的就是它；`undefined`（旧后端缺字段）
+     按未知处理：不画徽章，也不据此推断「可切换」。 */
+  const snapshotChip = (() => {
+    if (credentialSide) return null;
+    switch (account.snapshotState) {
+      case "stale":
+        return {
+          variant: "warning" as const,
+          content: t("trae.comp.card.chip.snapshotStale"),
+          tip: t("trae.comp.card.snapshotStaleTip", {
+            time: account.snapshotSavedAt ?? "—",
+          }),
+        };
+      case "divergent":
+        return {
+          variant: "warning" as const,
+          content: t("trae.comp.card.chip.snapshotDivergent"),
+          tip: t("trae.comp.card.snapshotDivergentTip", {
+            time: account.snapshotSavedAt ?? "—",
+          }),
+        };
+      case "missing":
+        return {
+          variant: "outline" as const,
+          content: t("trae.comp.card.chip.snapshotMissing"),
+          tip: t("trae.comp.card.snapshotMissingTip"),
+        };
+      case "unverifiable":
+        return {
+          variant: "outline" as const,
+          content: t("trae.comp.card.chip.snapshotUnverifiable"),
+          tip: t("trae.comp.card.snapshotUnverifiableTip"),
+        };
+      default:
+        return null;
+    }
+  })();
+
   return (
     <>
       {credentialSide
@@ -284,23 +323,11 @@ export function TraeStatusChips({
             tab: "credential",
           })
         : null}
-      {!credentialSide &&
-      (account.snapshotState === "stale" || account.snapshotState === "divergent")
+      {snapshotChip
         ? chip({
-            variant: "warning",
-            content: t(
-              account.snapshotState === "stale"
-                ? "trae.comp.card.chip.snapshotStale"
-                : "trae.comp.card.chip.snapshotDivergent",
-            ),
-            tip: t(
-              account.snapshotState === "stale"
-                ? "trae.comp.card.snapshotStaleTip"
-                : "trae.comp.card.snapshotDivergentTip",
-              {
-                time: account.snapshotSavedAt ?? "—",
-              },
-            ),
+            variant: snapshotChip.variant,
+            content: snapshotChip.content,
+            tip: snapshotChip.tip,
             tab: "credential",
           })
         : null}

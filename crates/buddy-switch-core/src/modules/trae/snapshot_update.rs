@@ -27,12 +27,11 @@
 //! 5. 写前留档（storage.json 与 state.vscdb 各一份，实时目录用 `-live` 标记）；
 //!    提交后**读回复核**，复核失败回滚到留档。
 //!
-//! ## 真机验证
+//! ## 已验证范围
 //!
-//! 封出来的信封已被真机验证接受（E-a 通过，2026-12-08；见
-//! `docs/history/trae-snapshot-patch-experiment-2026-12-08.md`）。
-//! E-b（客户端到期前自行续期后仍保持登录）为长期观察。失败时本模块
-//! **响亮报错**，切换流程回落到原有的「人工确认后强制切换」。
+//! 封出来的信封在 2026-12-08 的客户端实测中被接受（未登出、真实请求正常）。
+//! 该结论只覆盖单次写入：到期续期与跨机场景未验证，不作为保证。
+//! 失败时本模块**响亮报错**，切换流程回落到原有的「人工确认后强制切换」。
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -368,20 +367,22 @@ fn patch_state_dir(
             原子替换，且旧 WAL/SHM/Journal 一并清掉（它们记录的是旧库事务）。 */
             let db_new = source_db
                 .with_file_name(format!("state.vscdb.new-{}", uuid::Uuid::new_v4().simple()));
+            // ★ 提交阶段任何提前返回都要删掉临时库：以前只在 rename 失败分支手写清理，
+            //   而辅助文件清理失败（`?`）会直接跳出闭包、绕过清理，反复重试就积累
+            //   整份数据库副本（审查 P3）。rename 成功后路径已不存在，Drop 是空操作。
+            let _db_new_guard = TempFileGuard(db_new.clone());
             std::fs::copy(&staging_db, &db_new)
                 .map_err(|error| format!("暂存 state.vscdb 到目标目录失败: {error}"))?;
             for suffix in ["-wal", "-shm", "-journal"] {
-                let _ = std::fs::remove_file(
-                    target_dir
+                remove_aux_file(
+                    &target_dir
                         .join("User")
                         .join("globalStorage")
                         .join(format!("state.vscdb{suffix}")),
-                );
+                )?;
             }
-            if let Err(error) = std::fs::rename(&db_new, &source_db) {
-                let _ = std::fs::remove_file(&db_new);
-                return Err(format!("提交 state.vscdb 失败: {error}"));
-            }
+            std::fs::rename(&db_new, &source_db)
+                .map_err(|error| format!("提交 state.vscdb 失败: {error}"))?;
         }
         // 凭据最后写，并且是原子替换（temp + rename）。
         crate::modules::trae::store::atomic_write_text(&storage_path, &patched_storage)
@@ -511,6 +512,19 @@ struct StagingGuard<'a>(&'a StagedPatch);
 impl Drop for StagingGuard<'_> {
     fn drop(&mut self) {
         self.0.cleanup();
+    }
+}
+
+/// 提交阶段的临时数据库文件：**任何提前返回都删掉**（Drop）。
+///
+/// 以前只在 `rename` 失败分支手写清理；辅助文件清理失败会直接跳出闭包、
+/// 绕过清理，反复重试就积累整份数据库副本（审查 P3）。
+/// `rename` 成功后路径已不存在，Drop 里的 `NotFound` 正是期望结果。
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -735,10 +749,14 @@ fn backup_state_db(
 /// 否则旧事务会回放到还原后的主库上）。返回第一个还原失败原因。
 fn restore_state_db(target_dir: &Path, backup_dir: &Path) -> Result<(), String> {
     let global = target_dir.join("User").join("globalStorage");
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let _ = std::fs::remove_file(global.join(format!("state.vscdb{suffix}")));
-    }
     let mut first_error: Option<String> = None;
+    // ★ 备份里没有的辅助文件必须确认已清掉（旧事务会回放到还原后的主库上）。
+    //   只有「本来就不存在」可以忽略；访问拒绝等错误要如实上报（§12.2）。
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if let Err(error) = remove_aux_file(&global.join(format!("state.vscdb{suffix}"))) {
+            first_error.get_or_insert(error);
+        }
+    }
     for suffix in ["", "-wal", "-shm"] {
         let from = backup_dir.join(format!("state.vscdb{suffix}"));
         if from.is_file() {
@@ -750,6 +768,19 @@ fn restore_state_db(target_dir: &Path, backup_dir: &Path) -> Result<(), String> 
     match first_error {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+/// 删除 SQLite 辅助文件（`-wal` / `-shm` / `-journal`）。
+///
+/// 只有**文件不存在**可以当成功：`remove_file` 的 `NotFound` 是幂等语义的一部分。
+/// 访问拒绝 / 占用等错误必须传播 —— 静默失败会留下旧事务，客户端下次打开时把它
+/// 回放到新主库上，症状是「换完凭据又被旧会话覆盖」（§12.2）。
+fn remove_aux_file(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("清理 {} 失败: {error}", path.display())),
     }
 }
 
@@ -1066,5 +1097,57 @@ mod tests {
         let error = update_snapshot_credentials_locked(TraeVariant::TraeWork, uid)
             .expect_err("缺 serverData 必须拒绝");
         assert!(error.contains("不完整"), "{error}");
+    }
+
+    /// 提交被辅助文件阻断时，回滚不能留下整份临时数据库副本。
+    #[test]
+    fn failed_aux_cleanup_removes_temporary_database() {
+        let _env = TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "1000000000000207";
+        seed_account(uid, 2000, Some("rt-new"));
+        let slot = seed_complete_snapshot(uid, 1000);
+        let global = slot.join("User").join("globalStorage");
+        // 目录不会被复制进暂存或留档，故错误只会在提交阶段删除辅助文件时触发。
+        std::fs::create_dir(global.join("state.vscdb-shm")).expect("创建阻断目录");
+        let account = account::find_for(variant, uid).expect("账号存在");
+        let fingerprint =
+            credential_lineage::fingerprint(&account.jwt, account.refresh_token.as_deref());
+
+        let error = patch_state_dir(variant, uid, &slot, &account, None, &fingerprint, "", false)
+            .expect_err("辅助文件无法清理时必须终止提交");
+        assert!(error.contains("state.vscdb-shm"), "{error}");
+        let leftovers: Vec<_> = std::fs::read_dir(&global)
+            .expect("读取快照目录")
+            .map(|entry| entry.expect("读取目录项").file_name())
+            .filter(|name| name.to_string_lossy().starts_with("state.vscdb.new-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "提交失败遗留临时数据库: {leftovers:?}"
+        );
+    }
+
+    /// 辅助文件清理：只有「不存在」可以忽略，其它错误必须传播（§12.2）。
+    ///
+    /// 可证伪：把 `remove_aux_file` 改回 `let _ = remove_file` ⇒ 第二条断言红。
+    #[test]
+    fn aux_file_cleanup_only_ignores_missing_files() {
+        let dir = std::env::temp_dir().join(format!("bs-aux-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("state.vscdb-wal");
+        assert!(
+            remove_aux_file(&missing).is_ok(),
+            "不存在必须当成功（幂等）"
+        );
+
+        // 用目录占位：删文件会失败（Windows 拒绝访问 / Unix EISDIR），必须上报。
+        let blocked = dir.join("state.vscdb-shm");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let error = remove_aux_file(&blocked).expect_err("删不掉就必须报错");
+        assert!(error.contains("state.vscdb-shm"), "{error}");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

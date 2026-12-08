@@ -109,6 +109,13 @@ export const zh = {
   "trae.comp.card.chip.snapshotDivergent": "凭据不同源",
   "trae.comp.card.snapshotDivergentTip":
     "客户端登录快照（{time} 保存）与账号库不属于同一条登录会话，无法判断新旧。切换后可能需要重新登录；请先在 Trae 客户端确认该账号的登录状态并「保存登录态」",
+  // 缺快照 / 读不出：卡片上就说清「下一步做什么」，不要等到用户点了切换才讲（§12.4）。
+  "trae.comp.card.chip.snapshotMissing": "待在客户端登录",
+  "trae.comp.card.snapshotMissingTip":
+    "该账号还没有登录态快照。请在对应客户端登录该账号并完全退出，再回到本页 —— 会自动补存；之后即可切换",
+  "trae.comp.card.chip.snapshotUnverifiable": "登录态无法确认",
+  "trae.comp.card.snapshotUnverifiableTip":
+    "读不出客户端登录态（客户端可能正在运行，或凭据文件被占用）。请关闭客户端后点「刷新」重试；仍读不出时可以继续切换，但可能要在客户端重新登录",
   // ---- 冷却态 → 用户动作（唯一口径，见 src/lib/trae-cooldown.ts） ----
   "trae.comp.card.cooldown.hint.sessionDead":
     "上游已作废这个会话（12153）。请重新登录；凭据换新后这条标记会自动消失，也可在菜单里「解除冷却」",
@@ -250,7 +257,7 @@ export const zh = {
   // trae-import-accounts-dialog.tsx —— 导入账号
   // =====================================================================
   "trae.comp.import.title": "导入账号",
-  "trae.comp.import.desc": "选择 Trae 账号备份 JSON，勾选要导入的账号。",
+  "trae.comp.import.desc": "选择 Trae 账号备份 JSON，勾选要导入的账号。普通备份不含客户端登录态，换机后可能需要重新登录。",
   "trae.comp.import.uid": "UID · {uid}",
   "trae.comp.import.item": "第 {index} 项",
   "trae.comp.import.chooseFile": "选择文件",
@@ -271,7 +278,7 @@ export const zh = {
   // =====================================================================
   "trae.comp.carrier.detected": "检测到登录态迁移包（账号 {uid}）",
   "trae.comp.carrier.meta": "来源 {app} · 导出于 {time}",
-  "trae.comp.carrier.explain": "导入后会在本机落成该账号的登录态快照，之后可尝试直接点「切换」；跨机效果尚未完成真机验证。",
+  "trae.comp.carrier.explain": "导入后会在本机落成该账号的登录态快照，之后可尝试直接点「切换」；跨机效果尚未完成验证。",
   "trae.comp.carrier.noSessionDb": "迁移包里没有会话库（state.vscdb）。若本机曾登录过其他账号，切换后可能被客户端判为不一致而登出——建议回到源机重新导出。",
   "trae.comp.carrier.import": "导入登录态",
   "trae.comp.carrier.importing": "导入中…",
@@ -279,7 +286,7 @@ export const zh = {
   "trae.comp.carrier.skipped": "本机已有该账号的快照，未覆盖（只增不改）",
   "trae.comp.carrier.doneBtn": "完成",
   "trae.comp.carrier.createdAccount": "已在账号库中新增该账号（凭据取自迁移包）",
-  "trae.comp.export.packLogin": "同时打包登录态（可在另一台电脑直接使用）",
+  "trae.comp.export.packLogin": "同时打包登录态（跨机效果尚未完成验证）",
   "trae.comp.export.packLoginHint": "需先关闭 Trae 客户端，且只能打包「当前正登录着的那个账号」；仅可勾选一个账号。",
   "trae.comp.export.carrierPacked": "已打包登录态（设备 {device} · {files} 个文件）",
 
@@ -287,7 +294,7 @@ export const zh = {
   // trae-export-accounts-dialog.tsx —— 导出账号
   // =====================================================================
   "trae.comp.export.title": "导出账号",
-  "trae.comp.export.desc": "勾选要导出的 Trae 账号，导出为 JSON 文件。",
+  "trae.comp.export.desc": "勾选要导出的 Trae 账号，导出为 JSON 文件。普通备份不含客户端登录态，换机后可能需要重新登录。",
   "trae.comp.export.uid": "UID · {uid}",
   "trae.comp.export.reveal.windows": "在资源管理器中显示",
   "trae.comp.export.reveal.linux": "在文件管理器中显示",

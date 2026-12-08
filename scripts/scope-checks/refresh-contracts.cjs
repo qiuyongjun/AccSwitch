@@ -454,13 +454,31 @@ check("★ Trae 切换前凭据代次检查：旧快照不得写回客户端（2
   }
 
   const card = readCode("src/components/trae-account-card.tsx");
-  if (!/account\.snapshotState === "stale"/.test(card)) {
-    throw new Error("账号卡片/表格没有「快照较旧」标签 —— 用户只能等到切换后才发现");
+  /* 2026-12-08（§12.4）：快照徽章由「两个 if」改成按状态取值，判据随实现改为
+     `switch (account.snapshotState)` 下的四个 case —— 意图不变：卡片必须自己
+     说出「快照较旧 / 待在客户端登录 / 登录态无法确认」，不能等切换后才暴露。 */
+  for (const state of ["stale", "missing", "unverifiable"]) {
+    if (!new RegExp(`case "${state}":`).test(card)) {
+      throw new Error(
+        `账号卡片/表格没有「${state}」快照标签 —— 用户只能等到切换后才发现`,
+      );
+    }
+  }
+  if (!/switch \(account\.snapshotState\)/.test(card)) {
+    throw new Error("账号卡片的快照徽章没有按 snapshotState 分支");
   }
   for (const locale of ["zh", "en"]) {
     const text = readCode(`src/locales/domains/traeComponents.${locale}.ts`);
     if (!text.includes("trae.comp.card.chip.snapshotStale")) {
       throw new Error(`traeComponents.${locale} 缺少「快照较旧」词条`);
+    }
+    for (const key of [
+      "trae.comp.card.chip.snapshotMissing",
+      "trae.comp.card.chip.snapshotUnverifiable",
+    ]) {
+      if (!text.includes(key)) {
+        throw new Error(`traeComponents.${locale} 缺少「${key}」词条`);
+      }
     }
   }
   return "预检在关客户端之前 · 旧快照默认拒绝 · 新快照采纳进账号库 · 卡片有标签";

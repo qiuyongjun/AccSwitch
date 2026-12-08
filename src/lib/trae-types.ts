@@ -781,6 +781,13 @@ export interface TraeSwitchOutcome {
   success: boolean;
   steps: TraeSwitchStep[];
   error: string | null;
+  /**
+   * 登录态已恢复、但客户端没能启动时的说明（部分完成）。
+   *
+   * `null` / 缺省 = 全量完成。与 `error` 互斥：恢复失败走 `error`，
+   * 这里只放「账号已经切好了」的情形（§12.2）。
+   */
+  launchError?: string | null;
 }
 
 /** 设备标识重置报告。 */

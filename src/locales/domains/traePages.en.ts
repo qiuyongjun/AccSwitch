@@ -24,9 +24,14 @@ export const en = {
     "This account has an older client login snapshot (snapshot saved {snapshot}, account library updated {account}). This does not mean the current client sign-in is invalid. Switching will restore older credentials and may require signing in again. Check this account's sign-in state in the Trae client and save the login state first; continue only if you want to switch.",
   "trae.page.accounts.snapshotDivergentNotice":
     "This account's client login snapshot (saved {snapshot}) and the account library belong to different sign-in sessions, so their order cannot be determined. Switching may restore an invalidated session and may require signing in again. Check this account's sign-in state in the Trae client and save the login state first; continue only if you want to switch.",
+  "trae.page.accounts.snapshotMissingNotice":
+    "This account has no login snapshot yet. Before switching, the app first tries an automatic save: if it succeeds the switch continues; if it fails the switch stops before the client is closed. If it stops, sign in to this account in the matching client, quit it completely, then come back and retry.",
+  "trae.page.accounts.snapshotUnverifiableNotice":
+    "The login snapshot for this account cannot be verified (client credentials unreadable; the client may be running or files are locked). You can still switch, but the client may ask you to sign in again. Quit the client and retry on this page to improve the odds.",
   "trae.page.accounts.actionSaveLogin": "Save sign-in state",
   "trae.page.accounts.saveLoginNoProgram": "This account is not signed in on any Trae client, so its sign-in state cannot be saved",
   "trae.page.accounts.autosaveSaved": "Sign-in state saved automatically for {names}",
+  "trae.page.accounts.autosaveFailed": "Could not save the sign-in state automatically",
   "trae.page.accounts.actionRefreshJwt": "Refresh JWT",
   "trae.page.accounts.actionThaw": "Clear cooldown",
   "trae.page.accounts.actionDelete": "Delete account",
@@ -153,6 +158,8 @@ export const en = {
 
   // ---- Account add / import / delete feedback ----
   "trae.page.accounts.accountAdded": "Account added",
+  "trae.page.accounts.accountAddedNoSnapshot":
+    "No login snapshot for this account on this machine yet — sign in to it in the matching client, quit the client, then return here to switch",
   "trae.page.accounts.autoRenewSuffix": " · auto-renew supported",
   "trae.page.accounts.exportedCount": "Exported {count} accounts",
   "trae.page.accounts.importDone": "Import finished",

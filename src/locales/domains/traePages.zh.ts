@@ -31,11 +31,17 @@ export const zh = {
     "该账号的客户端登录快照较旧（快照保存于 {snapshot}，账号库更新于 {account}），不代表当前客户端登录已失效。切换会恢复较旧的凭据，可能需要重新登录。建议先在 Trae 客户端确认该账号的登录状态并「保存登录态」；确实要切换请继续。",
   "trae.page.accounts.snapshotDivergentNotice":
     "该账号的客户端登录快照（保存于 {snapshot}）与账号库属于不同的登录会话，无法判断新旧。切换可能恢复一条已作废的会话，可能需要重新登录。建议先在 Trae 客户端确认该账号的登录状态并「保存登录态」；确实要切换请继续。",
+  // 缺快照 / 读不出：在**关闭客户端之前**就把「会发生什么、下一步做什么」讲清楚（§12.4）。
+  "trae.page.accounts.snapshotMissingNotice":
+    "该账号还没有登录态快照。切换前会先尝试自动补存：补存成功就继续切换，补存失败会在关闭客户端之前中止。若中止，请先在对应客户端登录该账号并完全退出，再回到本页重试。",
+  "trae.page.accounts.snapshotUnverifiableNotice":
+    "无法确认该账号的登录态快照（读不出客户端凭据，客户端可能正在运行或文件被占用）。可以继续切换，但客户端可能要求重新登录；关闭客户端后回到本页重试可提高成功率。",
   "trae.page.accounts.actionSaveLogin": "保存登录态",
   // 保存的目标只能是「该账号此刻登录着的程序位」；一个都没有时如实报错，不静默跳过。
   "trae.page.accounts.saveLoginNoProgram": "该账号当前没有登录在任何 Trae 客户端上，无法保存登录态",
   // 自动补存：用户不需要知道「登录态快照」是什么，只在真的补存成功时轻提示一次。
   "trae.page.accounts.autosaveSaved": "已自动保存 {names} 的登录态",
+  "trae.page.accounts.autosaveFailed": "登录态自动保存失败",
   "trae.page.accounts.actionRefreshJwt": "刷新 JWT",
   "trae.page.accounts.actionThaw": "解除冷却",
   "trae.page.accounts.actionDelete": "删除账号",
@@ -175,6 +181,9 @@ export const zh = {
 
   // ---- 账号增删改提示 ----
   "trae.page.accounts.accountAdded": "已添加账号",
+  // 「账号已添加」≠「客户端已经可用」：确实缺快照时补一句客户端首登（§12.4）。
+  "trae.page.accounts.accountAddedNoSnapshot":
+    "本机还没有该账号的登录态快照 —— 在对应客户端登录该账号并完全退出后回到本页，即可切换",
   "trae.page.accounts.autoRenewSuffix": " · 支持自动续期",
   "trae.page.accounts.exportedCount": "已导出 {count} 个账号",
   "trae.page.accounts.importDone": "导入完成",
