@@ -744,9 +744,15 @@ fn import_local_inner(
         .find(|account| resolve_user_id(account) == uid)
     {
         Some(existing) => {
+            // 明文兜底来源没有 refresh token：JWT 一旦变化就**不能保留旧 RT** ——
+            // 否则拼出「新 JWT + 旧 RT」的混合凭据，而且本函数随后会把它登记成
+            // 可信链根，绕过更新器的成对检测（评审 P1，2026-12-08）。
+            let jwt_changed = jwt::normalize(&existing.jwt) != jwt::normalize(jwt_value);
             existing.jwt = jwt_value.to_string();
-            if let Some(refresh_token) = refresh_token {
-                existing.refresh_token = Some(refresh_token.to_string());
+            match refresh_token {
+                Some(refresh_token) => existing.refresh_token = Some(refresh_token.to_string()),
+                None if jwt_changed => existing.refresh_token = None,
+                None => {}
             }
             existing.user_id = Some(uid.to_string());
             existing.updated_at = Some(now);
@@ -4585,6 +4591,50 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             lineage.chain_root_source(&uid, &fp).as_deref(),
             Some("local-import")
         );
+    }
+
+    /// ★ 明文兜底来源没有 refresh token：JWT 变化时必须清掉旧 RT，
+    /// 绝不留「新 JWT + 旧 RT」的混合对（评审 P1，2026-12-08）。
+    #[test]
+    fn local_import_without_refresh_token_clears_stale_rt_on_jwt_change() {
+        with_temp_home(|| {
+            let variant = TraeVariant::TraeWork;
+            let uid = "1000000000000301";
+            let mut file = load_accounts_for(variant);
+            let mut account = raw(uid, "QYJ");
+            account.jwt = jwt_with_exp(uid, 100);
+            account.refresh_token = Some("rt-old".into());
+            file.accounts.push(account);
+            save_accounts_for(variant, &file).expect("造账号");
+
+            // 新 JWT、无 RT ⇒ 旧 RT 必须清掉。
+            import_local_inner(variant, uid, &jwt_with_exp(uid, 200), None, None)
+                .expect("导入应成功");
+            let stored = find_for(variant, uid).expect("账号应还在");
+            assert_eq!(jwt::parse(&stored.jwt).exp_timestamp, Some(200));
+            assert!(
+                stored.refresh_token.is_none(),
+                "缺 RT 且 JWT 变化 ⇒ 必须清掉旧 RT，不能拼混合凭据"
+            );
+
+            // 同一 JWT 再导入（无 RT）⇒ 成对关系未变，保留原 RT。
+            let mut file = load_accounts_for(variant);
+            let account = file
+                .accounts
+                .iter_mut()
+                .find(|account| resolve_user_id(account) == uid)
+                .expect("账号应还在");
+            account.refresh_token = Some("rt-keep".into());
+            save_accounts_for(variant, &file).unwrap();
+            import_local_inner(variant, uid, &jwt_with_exp(uid, 200), None, None)
+                .expect("重复导入应成功");
+            let stored = find_for(variant, uid).expect("账号应还在");
+            assert_eq!(
+                stored.refresh_token.as_deref(),
+                Some("rt-keep"),
+                "JWT 未变时保留 RT 不构成混合对"
+            );
+        });
     }
 
     /// ★ 链的顺序、端点与签名路径 —— **依据是客户端 1.107.1 源码**，不是「固化协议」。

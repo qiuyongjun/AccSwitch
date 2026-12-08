@@ -184,6 +184,7 @@ pub(crate) fn update_snapshot_credentials_locked(
         refresh_exp,
         &account_fp,
         "",
+        false,
     )?;
     Ok(outcome(
         true,
@@ -236,6 +237,7 @@ fn sync_live_dir_locked(
         refresh_exp,
         expected_account_fp,
         "-live",
+        true,
     )?;
     Ok(true)
 }
@@ -258,6 +260,10 @@ impl StagedPatch {
 /// 暂存（可能包含整库复制）期间后台续期 / OAuth 可能推进账号库，
 /// 提交前与复核时都必须再比对，绝不能用旧副本覆盖新一代。
 ///
+/// `live_guard = true`（目标是客户端实时目录）时，提交前还会**重新检查**
+/// 客户端进程与目标文件：用户可能在我们暂存期间启动 Trae，账号库指纹
+/// 发现不了这种变化（评审 P2，2026-12-08）。
+///
 /// `backup_tag` 只影响留档目录名（快照为空串、实时目录为 `-live`），
 /// 两处留档不会互相覆盖。
 fn patch_state_dir(
@@ -268,10 +274,13 @@ fn patch_state_dir(
     refresh_exp: Option<i64>,
     expected_account_fp: &str,
     backup_tag: &str,
+    live_guard: bool,
 ) -> Result<(), String> {
     // 凭据成套性：目标目录的设备身份必须与账号库绑定一致，否则写入后
     // 客户端续期会因设备不匹配失败（评审 P1，2026-12-08）。
     ensure_device_compat(variant, user_id, target_dir)?;
+    // 记录暂存开始时的目标文件指纹（仅实时目录需要；快照槽位不受客户端影响）。
+    let initial_fingerprint = live_guard.then(|| state_dir_fingerprint(target_dir));
 
     let storage_path = icube::storage_path_in_dir(target_dir);
     let storage_text = std::fs::read_to_string(&storage_path)
@@ -338,8 +347,18 @@ fn patch_state_dir(
         None
     };
 
-    // ★ 提交前复核（评审 P1，2026-12-08）：暂存期间账号库可能已推进到新一代。
+    // ★ 提交前复核（评审 P1/P2，2026-12-08）：
+    // ① 账号库可能已推进到新一代；② 实时目录可能已被启动的客户端改写。
+    // 两者都在**第一次修改目标文件之前**检查，发现变化就放弃。
     ensure_account_still_current(variant, user_id, expected_account_fp)?;
+    if let Some(initial_fingerprint) = initial_fingerprint {
+        if platform::is_running_for(variant) {
+            return Err("客户端在更新期间启动了，已放弃写入实时目录".into());
+        }
+        if state_dir_fingerprint(target_dir) != initial_fingerprint {
+            return Err("实时登录态在更新期间被客户端改写，已放弃写入".into());
+        }
+    }
 
     let commit = (|| -> Result<(), String> {
         if has_db {
@@ -452,6 +471,38 @@ fn ensure_account_still_current(
         return Err("账号库在更新期间又推进了一代，已放弃写入".into());
     }
     Ok(())
+}
+
+/// 登录态文件的轻量指纹（大小 + mtime）：用于发现「暂存期间文件被改写」。
+///
+/// 只用于实时目录的提交前复核：客户端启动会重写这些文件，而账号库指纹
+/// 对客户端的动作一无所知（评审 P2，2026-12-08）。
+fn state_dir_fingerprint(target_dir: &Path) -> String {
+    use std::fmt::Write as _;
+    let global = target_dir.join("User").join("globalStorage");
+    let mut out = String::new();
+    for name in [
+        "storage.json",
+        "state.vscdb",
+        "state.vscdb-wal",
+        "state.vscdb-shm",
+    ] {
+        match std::fs::metadata(global.join(name)) {
+            Ok(metadata) => {
+                let modified = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or(0);
+                let _ = write!(out, "{name}:{}:{modified};", metadata.len());
+            }
+            Err(_) => {
+                let _ = write!(out, "{name}:-;");
+            }
+        }
+    }
+    out
 }
 
 /// 暂存目录的 RAII 清理。
@@ -970,6 +1021,29 @@ mod tests {
         let error = update_snapshot_credentials_locked(TraeVariant::TraeWork, uid)
             .expect_err("无 refresh token 必须拒绝");
         assert!(error.contains("refresh token"), "{error}");
+    }
+
+    /// 实时目录指纹必须能发现「暂存期间客户端改写」（评审 P2）。
+    #[test]
+    fn live_state_fingerprint_detects_client_writes() {
+        let _env = TempEnv::empty();
+        let uid = "1000000000000206";
+        seed_account(uid, 2000, Some("rt-new"));
+        let slot = seed_complete_snapshot(uid, 1000);
+        let before = state_dir_fingerprint(&slot);
+        assert_eq!(before, state_dir_fingerprint(&slot), "未改动时指纹必须稳定");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let path = icube::storage_path_in_dir(&slot);
+        let mut value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["clientWrote"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_ne!(
+            before,
+            state_dir_fingerprint(&slot),
+            "文件被改写后指纹必须变化（否则提交前复核形同虚设）"
+        );
     }
 
     /// 不完整的快照不进补丁（半份登录态没有可写的底子）。

@@ -391,6 +391,7 @@ mod tests {
     /// 当前这一对已登记、或该 RT 首次出现，都不算。
     #[test]
     fn refresh_pair_conflict_detects_mixed_pairs_only() {
+        let _env = TempEnv::empty();
         let uid = "u-mixed";
         let old_rt_fp = refresh_fingerprint("drt-old");
         record_for(

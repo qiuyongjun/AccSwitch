@@ -997,27 +997,24 @@ pub fn reset_device_for(variant: TraeVariant) -> Result<Value, String> {
 /// **不让整条命令失败** —— 账号库此刻已经并完并落盘了，此时报「失败」会让用户
 /// 以为什么都没发生（而那正是最需要他看到报告的时候）。
 pub fn merge_legacy_regions() -> Result<Value, String> {
+    // 锁先行（评审 P2，2026-12-08）：账号库合并一旦落盘**无法回滚**。若先合并、
+    // 再因快照锁冲突返回整体失败，用户就会丢掉「已合并」的报告与备份路径。
+    // 因此先拿齐进程锁与跨进程锁 —— 拿不到时尚未发生任何写入。
+    let _guard = profile::profile_op_lock();
+    let mut leases = Vec::new();
+    for variant in [TraeVariant::default(), TraeVariant::GlobalTraeMerged] {
+        match crate::modules::trae::profile_lease::try_acquire(variant, "merge_legacy") {
+            Ok(Some(lease)) => leases.push(lease),
+            Ok(None) => return Err("另一个进程正在操作 Trae 登录态，请稍后重试".to_string()),
+            Err(error) => return Err(error),
+        }
+    }
+    let _leases = leases;
+
     let report = super::region_migrate::merge_legacy_cn_into_region()?;
     // 搬运快照 = 写快照槽位：与保存 / 删除 / 切换 / 自动恢复共用操作锁，
     // 避免「刚删除的槽位被一次页面加载迁移重新复制回来」（2026-12-07 评审 P2）。
-    let snapshots = {
-        let _guard = profile::profile_op_lock();
-        // 迁移同样会写/搬快照槽位：与切换 / 保存 / 删除 / 导入走同一条跨进程互斥。
-        // 国内/国际两个合并版目录都在搬运范围内，两把租约都要拿。
-        let mut leases = Vec::new();
-        for variant in [TraeVariant::default(), TraeVariant::GlobalTraeMerged] {
-            match crate::modules::trae::profile_lease::try_acquire(
-                variant,
-                "merge_legacy_snapshots",
-            ) {
-                Ok(Some(lease)) => leases.push(lease),
-                Ok(None) => return Err("另一个进程正在操作 Trae 登录态，请稍后重试".to_string()),
-                Err(error) => return Err(error),
-            }
-        }
-        let _leases = leases;
-        super::snapshot_migrate::carry_merged_snapshots()
-    };
+    let snapshots = super::snapshot_migrate::carry_merged_snapshots();
     let mut value = report.to_json();
     if let Some(object) = value.as_object_mut() {
         object.insert("snapshots".to_string(), snapshots.to_json());
