@@ -115,6 +115,7 @@
 | [`perf-audit-2026-09-24-review.md`](history/perf-audit-2026-09-24-review.md) | 上者的逐条复核（第二遍） |
 | [`trae-login-materialize-probe-2026-09-29.md`](history/trae-login-materialize-probe-2026-09-29.md) | 探针实测：账号库凭据无法忠实写入 Trae 客户端 |
 | [`trae-import-without-login-2026-11-13.md`](history/trae-import-without-login-2026-11-13.md) | 逆向调研：`account`/`iCubeServerData` 两个缺口可解，导入账号可免重新登录（待真机验证 E1–E3） |
+| [`trae-snapshot-patch-experiment-2026-12-08.md`](history/trae-snapshot-patch-experiment-2026-12-08.md) | 快照补丁真机验证：E-a 通过（客户端接受封回信封、未登出、真实请求正常）；E-b 转长期观察 |
 | [`reference-changexbc-workbuddy-switch.md`](history/reference-changexbc-workbuddy-switch.md) | 外部同产品实现的调研记录 |
 | [`reference-workbuddy-manager.md`](history/reference-workbuddy-manager.md) | 外部同栈项目的调研记录 |
 | [`CLEANUP-2026-10-13.md`](history/CLEANUP-2026-10-13.md) | 上一轮工作区清理报告（含当时的引用扫描证据） |

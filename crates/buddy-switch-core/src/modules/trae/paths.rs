@@ -388,6 +388,20 @@ pub fn checkin_summary_file_for(variant: TraeVariant) -> PathBuf {
     scoped_file("checkin_summary.json", variant)
 }
 
+/// 凭据代次谱系文件（默认变体，兼容壳）。
+pub fn credential_lineage_file() -> PathBuf {
+    credential_lineage_file_for(TraeVariant::default())
+}
+
+/// 凭据代次谱系文件（按变体分家）。
+///
+/// 记录「哪一代凭据由哪一代推进而来」（指纹 + 前驱），供 `credential_sync`
+/// 区分「同一条登录会话的旧代」与「另一条登录会话」。见
+/// [`super::credential_lineage`]。
+pub fn credential_lineage_file_for(variant: TraeVariant) -> PathBuf {
+    scoped_file("credential_lineage.json", variant)
+}
+
 /// 今日已签到台账文件（默认变体，兼容壳）。
 pub fn checkin_ledger_file() -> PathBuf {
     checkin_ledger_file_for(TraeVariant::default())

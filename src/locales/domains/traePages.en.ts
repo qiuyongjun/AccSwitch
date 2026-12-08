@@ -22,6 +22,8 @@ export const en = {
   "trae.page.accounts.switchLoadingManual": "{line} will not be restarted",
   "trae.page.accounts.snapshotStaleNotice":
     "This account has an older client login snapshot (snapshot saved {snapshot}, account library updated {account}). This does not mean the current client sign-in is invalid. Switching will restore older credentials and may require signing in again. Check this account's sign-in state in the Trae client and save the login state first; continue only if you want to switch.",
+  "trae.page.accounts.snapshotDivergentNotice":
+    "This account's client login snapshot (saved {snapshot}) and the account library belong to different sign-in sessions, so their order cannot be determined. Switching may restore an invalidated session and may require signing in again. Check this account's sign-in state in the Trae client and save the login state first; continue only if you want to switch.",
   "trae.page.accounts.actionSaveLogin": "Save sign-in state",
   "trae.page.accounts.saveLoginNoProgram": "This account is not signed in on any Trae client, so its sign-in state cannot be saved",
   "trae.page.accounts.autosaveSaved": "Sign-in state saved automatically for {names}",

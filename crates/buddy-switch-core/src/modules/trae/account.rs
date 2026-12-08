@@ -666,6 +666,8 @@ fn add_manual_inner(
         remark: None,
     });
     save_accounts_for(variant, &accounts)?;
+    // 手动粘贴的 JWT 是一条新链的起点（没有可继承的前驱）。
+    record_credential_generation(variant, uid, None, jwt_value, None, "manual");
 
     // 分组关系写在**另一个文件**里，与账号库不同步：顺序固定「先账号、后分组」，
     // 中途失败留下的是「账号在、未分组」——可见且可修，好过「分组有、账号没」。
@@ -712,6 +714,7 @@ pub fn import_local_for(variant: TraeVariant) -> Result<RawAccount, String> {
             variant,
             &login.user_id,
             &login.authorization,
+            login.refresh_token.as_deref(),
             login.device_id.as_deref(),
         )
     })?;
@@ -724,10 +727,16 @@ fn import_local_inner(
     variant: TraeVariant,
     uid: &str,
     jwt_value: &str,
+    // 客户端来源的 refresh token：**与 JWT 成套落库**（评审 P1，2026-12-08）。
+    // 明文兜底来源没有 RT，此时保留既有 RT，但登记为链根（不与旧链相连）。
+    refresh_token: Option<&str>,
     device_id: Option<&str>,
 ) -> Result<RawAccount, String> {
     let mut accounts = load_accounts_checked_for(variant)?;
     let now = store::now_iso();
+    let refresh_token = refresh_token
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
 
     let record = match accounts
         .accounts
@@ -736,6 +745,9 @@ fn import_local_inner(
     {
         Some(existing) => {
             existing.jwt = jwt_value.to_string();
+            if let Some(refresh_token) = refresh_token {
+                existing.refresh_token = Some(refresh_token.to_string());
+            }
             existing.user_id = Some(uid.to_string());
             existing.updated_at = Some(now);
             existing.clone()
@@ -745,7 +757,7 @@ fn import_local_inner(
                 name: format!("账号{}", &uid[uid.len().saturating_sub(6)..]),
                 user_id: Some(uid.to_string()),
                 jwt: jwt_value.to_string(),
-                refresh_token: None,
+                refresh_token: refresh_token.map(str::to_string),
                 added_at: Some(now.clone()),
                 updated_at: Some(now),
                 remark: None,
@@ -760,6 +772,16 @@ fn import_local_inner(
     // 「本来正确的绑定」清掉 —— 后者会让续期退回「猜活跃目录」，且用户无从察觉。
     bind_device(&mut accounts, uid, device_id);
     save_accounts_for(variant, &accounts)?;
+    // 本机导入代表「客户端当前这次登录」：登记为**独立链根**，不把被覆盖的旧记录
+    // 冒充成前驱（否则旧快照会被误判为可自动更新，评审 P1，2026-12-08）。
+    record_credential_generation(
+        variant,
+        uid,
+        None,
+        jwt_value,
+        record.refresh_token.as_deref(),
+        "local-import",
+    );
     Ok(record)
 }
 
@@ -1407,6 +1429,8 @@ pub(crate) struct ExchangedToken {
     /// 的私钥续期。调用方写回令牌时必须把它一并写回账号绑定，否则下一次续期会拿
     /// 旧设备签名，被上游判 `20403/20405`。
     pub(crate) device_id: Option<String>,
+    /// 本代 refresh token 的到期时间（响应带回时才有；快照补丁用）。
+    pub(crate) refresh_expires_at: Option<i64>,
 }
 
 /// refresh 交换的失败详情。
@@ -1840,13 +1864,14 @@ async fn exchange_token_with_secret(
     let mut last_error: Option<RefreshExchangeError> = None;
     for plan in &variants {
         match try_refresh_variant(plan, header_device_id.as_deref()).await {
-            Ok((access_token, refresh_token, _body)) => {
+            Ok((access_token, refresh_token, body)) => {
                 return Ok(ExchangedToken {
                     jwt: jwt::authorization_header(&access_token),
                     refresh_token,
                     device_id: secret
                         .as_ref()
                         .map(|secret| secret.credential.device_id.clone()),
+                    refresh_expires_at: find_refresh_expires_at(&body),
                 });
             }
             Err(error) => {
@@ -2044,6 +2069,56 @@ fn find_token_value(value: &Value, keys: &[&str]) -> Option<String> {
     }
 }
 
+/// refresh 到期时间的候选键（响应里可能是 ISO 字符串、epoch 秒或毫秒）。
+const REFRESH_EXPIRE_KEYS: &[&str] = &["RefreshExpireAt", "refreshExpireAt", "refresh_expire_at"];
+
+/// 从 exchange 响应里取本代 refresh token 的到期时间（取不到 ⇒ `None`）。
+fn find_refresh_expires_at(value: &Value) -> Option<i64> {
+    find_value_by_keys(value, REFRESH_EXPIRE_KEYS).and_then(parse_epoch_any)
+}
+
+/// 在 JSON 树中递归查找指定键（大小写不敏感）的首个值（不管类型）。
+fn find_value_by_keys<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => {
+            for key in keys {
+                if let Some(found) = map.get(*key) {
+                    return Some(found);
+                }
+            }
+            for (key, candidate) in map {
+                if keys.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+                    return Some(candidate);
+                }
+            }
+            map.values()
+                .find_map(|candidate| find_value_by_keys(candidate, keys))
+        }
+        Value::Array(items) => items.iter().find_map(|item| find_value_by_keys(item, keys)),
+        _ => None,
+    }
+}
+
+/// ISO-8601 / epoch 秒 / epoch 毫秒 → Unix 秒。
+fn parse_epoch_any(value: &Value) -> Option<i64> {
+    if let Some(text) = value.as_str() {
+        let text = text.trim();
+        if let Ok(datetime) = chrono::DateTime::parse_from_rfc3339(text) {
+            return Some(datetime.timestamp());
+        }
+        return Some(normalize_epoch_value(text.parse::<i64>().ok()?));
+    }
+    value.as_i64().map(normalize_epoch_value)
+}
+
+fn normalize_epoch_value(raw: i64) -> i64 {
+    if raw > 10_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    }
+}
+
 /// 收集 JSON 的键路径（**只有键名、不含值**），用于「找不到 token」时的诊断。
 fn key_paths(value: &Value) -> Vec<String> {
     fn walk(value: &Value, prefix: &str, depth: usize, out: &mut Vec<String>) {
@@ -2192,6 +2267,15 @@ fn login_with_exchanged_inner(
     // 「活跃目录里的那一条」未必是这台）。
     bind_device(&mut accounts, uid, device_id);
     save_accounts_for(variant, &accounts)?;
+    // 新登录 = 新会话：以**硬根**登记（不与上一份凭据的链相连）。
+    record_credential_generation(
+        variant,
+        uid,
+        None,
+        exchanged_jwt,
+        record.refresh_token.as_deref(),
+        "oauth",
+    );
     Ok((record, exchanged_jwt.to_string()))
 }
 
@@ -2629,7 +2713,7 @@ fn force_adopt_credentials_for(
     accounts_txn(variant, || {
         let mut accounts = load_accounts_checked_for(variant)?;
         let refresh_token = refresh_token.filter(|token| !token.trim().is_empty());
-        {
+        let new_refresh = {
             let target = accounts
                 .accounts
                 .iter_mut()
@@ -2645,7 +2729,8 @@ fn force_adopt_credentials_for(
                 target.refresh_token = Some(refresh_token.to_string());
             }
             target.updated_at = Some(store::now_iso());
-        }
+            target.refresh_token.clone()
+        };
         if let (Some(_), Some(device_id)) = (
             refresh_token,
             device_id
@@ -2657,6 +2742,15 @@ fn force_adopt_credentials_for(
                 .insert(user_id.to_string(), device_id.to_string());
         }
         save_accounts_for(variant, &accounts)?;
+        // 采纳/恢复不是血缘续期：登记为链根（父节点不可知，不能拿被覆盖记录冒充）。
+        record_credential_generation(
+            variant,
+            user_id,
+            None,
+            jwt_value,
+            new_refresh.as_deref(),
+            "probe",
+        );
         Ok(true)
     })
 }
@@ -2758,6 +2852,9 @@ fn commit_candidate_exchange(
         refresh_to_write.clone(),
         exchanged.device_id.as_deref(),
         expected_store,
+        exchanged.refresh_expires_at,
+        // 谱系前驱 = **实际发起 exchange 的候选材料**（不是被覆盖的账号库记录）。
+        Some((candidate.jwt.as_str(), candidate.refresh_token.as_deref())),
     )
     .map_err(CandidateExchangeFailure::Transient)?;
     if !wrote {
@@ -3117,6 +3214,9 @@ where
     /* 发起 exchange 时的账号库一代：网络等待期间客户端同步 / OAuth 重登可能写入
     新会话，写回必须在事务内比对它、不一致就放弃旧响应（评审 P1，2026-12-07）。 */
     let store_fingerprint = (account.jwt.clone(), account.refresh_token.clone());
+    // 谱系前驱 = 本次 exchange **实际使用**的账号库材料。
+    let parent_jwt = account.jwt.clone();
+    let parent_refresh = account.refresh_token.clone();
     let refresh_token = account
         .refresh_token
         .as_ref()
@@ -3145,6 +3245,8 @@ where
         exchanged.refresh_token,
         exchanged.device_id.as_deref(),
         Some(&store_fingerprint),
+        exchanged.refresh_expires_at,
+        Some((parent_jwt.as_str(), parent_refresh.as_deref())),
     )
     .map_err(JwtRefreshFailure::Transient)?;
     if !wrote {
@@ -3267,6 +3369,9 @@ fn release_refresh_gate(
 /// 探针 / 网络等待期间闸门外的采纳（客户端同步、OAuth 重登）可能已写入新会话，
 /// 事务内指纹不一致时**不覆盖**并返回 `Ok(false)`，由调用方放弃旧响应重读
 /// （评审 P1，2026-12-07）。普通续期传 `None`（无条件写回）。
+/// `parent` 是**本次 exchange 实际使用的那份材料** `(jwt, refresh_token)`：
+/// 谱系必须登记「实际前驱 → 新代」，不能用被覆盖的账号库记录冒充父节点
+/// （恢复候选 B 与账号库 A 不同链时，那会把两条会话误连，评审 P1，2026-12-08）。
 fn apply_refreshed_tokens_for(
     variant: TraeVariant,
     user_id: &str,
@@ -3274,11 +3379,13 @@ fn apply_refreshed_tokens_for(
     rotated_refresh_token: Option<String>,
     device_id: Option<&str>,
     expected_store: Option<&(String, Option<String>)>,
+    refresh_expires_at: Option<i64>,
+    parent: Option<(&str, Option<&str>)>,
 ) -> Result<bool, String> {
     // ★ 续期回写是**最容易丢数据**的一处：批量续期并发 3 条，每条都在网络回来之后
     //   整份读改写。没有事务时后写者会把前一条刚轮换的 refresh_token 顶回旧值，
     //   下一次续期必然失败，而两边都报成功。
-    accounts_txn(variant, || {
+    let wrote = accounts_txn(variant, || {
         apply_refreshed_tokens_inner(
             variant,
             user_id,
@@ -3286,8 +3393,15 @@ fn apply_refreshed_tokens_for(
             rotated_refresh_token.as_deref(),
             device_id,
             expected_store,
+            refresh_expires_at,
+            parent,
         )
-    })
+    })?;
+    if wrote {
+        // 账号库已推进到新一代 ⇒ 顺手把快照收敛过来（非阻塞；失败只留日志）。
+        crate::modules::trae::credential_sync::converge_snapshot_after_advance(variant, user_id);
+    }
+    Ok(wrote)
 }
 
 fn apply_refreshed_tokens_inner(
@@ -3297,6 +3411,8 @@ fn apply_refreshed_tokens_inner(
     rotated_refresh_token: Option<&str>,
     device_id: Option<&str>,
     expected_store: Option<&(String, Option<String>)>,
+    refresh_expires_at: Option<i64>,
+    parent: Option<(&str, Option<&str>)>,
 ) -> Result<bool, String> {
     let mut accounts = load_accounts_checked_for(variant)?;
     let target = accounts
@@ -3324,8 +3440,74 @@ fn apply_refreshed_tokens_inner(
             .device_bindings
             .insert(user_id.to_string(), device_id.to_string());
     }
+    let new_refresh = target.refresh_token.clone();
     save_accounts_for(variant, &accounts)?;
+    record_credential_generation(
+        variant,
+        user_id,
+        parent,
+        new_jwt,
+        new_refresh.as_deref(),
+        "exchange",
+    );
+    // 续期响应带回 refresh 到期时间时补进谱系：快照补丁要按它写
+    // `refreshExpiredAt`，否则只能沿用快照里的旧值。
+    if let Some(refresh_expires_at) = refresh_expires_at {
+        let fingerprint =
+            crate::modules::trae::credential_lineage::fingerprint(new_jwt, new_refresh.as_deref());
+        if let Err(error) = crate::modules::trae::credential_lineage::record_refresh_expiry(
+            variant,
+            user_id,
+            &fingerprint,
+            refresh_expires_at,
+        ) {
+            store::append_log(
+                &paths::switcher_log_file_for(variant),
+                &format!("登记 refresh 到期时间失败: user={user_id} 原因={error}"),
+            );
+        }
+    }
     Ok(true)
+}
+
+/// 登记一次凭据换代（**best-effort**：失败只留日志，不影响主写入）。
+///
+/// `previous` 是**实际发起本次推进的父凭据** `(jwt, refresh_token)`：
+/// 血缘续期（exchange）必须传实际使用的材料；采纳 / 导入 / OAuth 登录 / 手动添加
+/// 不是血缘续期，传 `None`（链根）。谱系只记录指纹与前驱，不落任何令牌原文；
+/// 判定口径见 [`crate::modules::trae::credential_lineage`]。
+pub(crate) fn record_credential_generation(
+    variant: TraeVariant,
+    user_id: &str,
+    previous: Option<(&str, Option<&str>)>,
+    new_jwt: &str,
+    new_refresh: Option<&str>,
+    source: &str,
+) {
+    let fingerprint = |jwt_value: &str, refresh: Option<&str>| {
+        crate::modules::trae::credential_lineage::fingerprint(jwt_value, refresh)
+    };
+    let predecessor = previous
+        .filter(|(jwt_value, _)| !jwt_value.trim().is_empty())
+        .map(|(jwt_value, refresh)| fingerprint(jwt_value, refresh));
+    let refresh_fp = new_refresh
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(crate::modules::trae::credential_lineage::refresh_fingerprint);
+    if let Err(error) = crate::modules::trae::credential_lineage::record_for(
+        variant,
+        user_id,
+        &fingerprint(new_jwt, new_refresh),
+        predecessor.as_deref(),
+        source,
+        jwt::parse(new_jwt).exp_timestamp,
+        refresh_fp.as_deref(),
+    ) {
+        store::append_log(
+            &paths::switcher_log_file_for(variant),
+            &format!("登记凭据谱系失败: user={user_id} 原因={error}"),
+        );
+    }
 }
 
 /// 把**客户端快照里更新的一代**令牌写回账号库（只写账号库，不碰客户端）。
@@ -3342,6 +3524,8 @@ pub(crate) fn adopt_snapshot_tokens_for(
     refresh_token: &str,
     // 快照侧代次（JWT exp；`None` = 无法比较 ⇒ 拒绝采纳）。
     snapshot_exp: Option<i64>,
+    // 采纳来源（`snapshot` / `live`），登记谱系用。
+    source: &str,
 ) -> Result<bool, String> {
     accounts_txn(variant, || {
         let mut accounts = load_accounts_checked_for(variant)?;
@@ -3350,15 +3534,23 @@ pub(crate) fn adopt_snapshot_tokens_for(
             .iter_mut()
             .find(|account| resolve_user_id(account) == user_id)
             .ok_or("账号不存在")?;
-        // ★ 事务内复核代次（2026-12-05 安全审计 P1）：外层判据读到「快照更新」之后、
-        //   本事务拿到锁之前，后台续期可能已把账号库推进到更新的一代。
-        //   此时快照不再是「更新的一代」，写入就是回滚 —— 放弃。
-        let current_exp = crate::modules::trae::jwt::parse(&target.jwt).exp_timestamp;
-        let still_newer = matches!(
-            (snapshot_exp, current_exp),
-            (Some(snapshot), Some(current)) if snapshot > current
+        // ★ 事务内复核代次（2026-12-05 安全审计 P1 / 2026-12-08 评审 P1）：
+        //   外层判据读到「来源更新」之后、本事务拿到锁之前，后台续期 / OAuth 重登
+        //   可能已把账号库推进到更新的一代（甚至是另一条会话）。
+        //   用**统一代次规则**（完整凭据组指纹 + 谱系）复核，只接受严格 `Newer`；
+        //   `Divergent` / 同代 / 旧代一律放弃，绝不用旧来源覆盖新会话。
+        let current_fp = crate::modules::trae::credential_lineage::fingerprint(
+            &target.jwt,
+            target.refresh_token.as_deref(),
         );
-        if !still_newer {
+        let source_fp = crate::modules::trae::credential_lineage::fingerprint(
+            new_jwt,
+            (!refresh_token.trim().is_empty()).then_some(refresh_token),
+        );
+        let current_exp = crate::modules::trae::jwt::parse(&target.jwt).exp_timestamp;
+        let order = crate::modules::trae::credential_lineage::LineageSnapshot::load_for(variant)
+            .order_source(user_id, &source_fp, snapshot_exp, &current_fp, current_exp);
+        if order != crate::modules::trae::credential_lineage::SourceOrder::Newer {
             return Ok(false);
         }
         target.jwt = new_jwt.to_string();
@@ -3367,6 +3559,15 @@ pub(crate) fn adopt_snapshot_tokens_for(
         }
         target.updated_at = Some(store::now_iso());
         save_accounts_for(variant, &accounts)?;
+        // 采纳不是血缘续期：登记为链根（外来材料的父节点不可知）。
+        record_credential_generation(
+            variant,
+            user_id,
+            None,
+            new_jwt,
+            (!refresh_token.trim().is_empty()).then_some(refresh_token),
+            source,
+        );
         Ok(true)
     })
 }
@@ -4349,6 +4550,43 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
         out
     }
 
+    /// ★ 本机导入必须把 refresh token 与 JWT **成套**落库，并登记为独立链根
+    ///（评审 P1，2026-12-08：只导 JWT、保留旧 RT 会拼出从未存在过的一对凭据）。
+    #[cfg(windows)]
+    #[test]
+    fn local_import_persists_refresh_token_as_a_set() {
+        let env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let exp = chrono::Utc::now().timestamp() + 3600;
+        let dirs = crate::modules::trae::icube::test_support::write_cloudide_only_user_data(
+            &env.appdata(),
+            exp,
+        );
+        let record = import_local_for(variant).expect("本机导入应成功");
+        let uid = resolve_user_id(&record);
+        assert!(!uid.is_empty(), "导入记录必须能解析出 uid");
+        assert!(
+            dirs.iter().any(|(dir_uid, _)| dir_uid == &uid),
+            "导入的账号必须来自铺好的登录态目录"
+        );
+        let stored = find_for(variant, &uid).expect("账号应已落库");
+        assert_eq!(
+            stored.refresh_token.as_deref(),
+            Some(format!("rt-{uid}").as_str()),
+            "iCube 信封里的 refresh token 必须与 JWT 一起落库"
+        );
+        // 谱系：本次导入登记为链根（source = local-import），不与被覆盖记录相连。
+        let lineage = crate::modules::trae::credential_lineage::LineageSnapshot::load_for(variant);
+        let fp = crate::modules::trae::credential_lineage::fingerprint(
+            &stored.jwt,
+            stored.refresh_token.as_deref(),
+        );
+        assert_eq!(
+            lineage.chain_root_source(&uid, &fp).as_deref(),
+            Some("local-import")
+        );
+    }
+
     /// ★ 链的顺序、端点与签名路径 —— **依据是客户端 1.107.1 源码**，不是「固化协议」。
     ///
     /// 端点分两类（2026-10-22 缺陷的一半）：新路径打 `account_base`（CN =
@@ -4843,6 +5081,8 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
                 Some("rt-new".into()),
                 None,
                 None,
+                None,
+                None,
             )
             .expect("写回不应失败");
             let stored = find_for(variant, uid).expect("账号应还在");
@@ -4853,7 +5093,7 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             );
 
             // 上游没轮换（None）⇒ **保留**旧值，不得清空。
-            apply_refreshed_tokens_for(variant, uid, &make_jwt(uid), None, None, None)
+            apply_refreshed_tokens_for(variant, uid, &make_jwt(uid), None, None, None, None, None)
                 .expect("写回不应失败");
             let stored = find_for(variant, uid).expect("账号应还在");
             assert_eq!(
@@ -4892,6 +5132,8 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
                 Some("rt-new".into()),
                 Some("dev-new"),
                 None,
+                None,
+                None,
             )
             .expect("写回不应失败");
             assert_eq!(
@@ -4900,7 +5142,7 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
                 "新 refresh token 属于 dev-new，绑定必须成套更新"
             );
 
-            apply_refreshed_tokens_for(variant, uid, &make_jwt(uid), None, None, None)
+            apply_refreshed_tokens_for(variant, uid, &make_jwt(uid), None, None, None, None, None)
                 .expect("写回不应失败");
             assert_eq!(
                 bound_device_id(variant, uid).as_deref(),
@@ -4958,6 +5200,8 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
                 uid,
                 concurrent_jwt,
                 Some("rt-concurrent".into()),
+                None,
+                None,
                 None,
                 None,
             )
@@ -5027,6 +5271,8 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
                 Some("rt-fresher".into()),
                 None,
                 None,
+                None,
+                None,
             )
             .expect("并发写回");
 
@@ -5038,6 +5284,8 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
                 Some("rt-stale".into()),
                 None,
                 Some(&fingerprint),
+                None,
+                None,
             )
             .expect("事务不应失败");
             assert!(!wrote, "账号库已推进时旧响应不得覆盖");
@@ -5096,6 +5344,7 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
                         jwt,
                         refresh_token: Some("rt-fresh".into()),
                         device_id: None,
+                        refresh_expires_at: None,
                     })
                 }
             }
@@ -5138,6 +5387,7 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
                     jwt: exchanged_jwt,
                     refresh_token: Some("rt-exchanged".into()),
                     device_id: None,
+                    refresh_expires_at: None,
                 })
             },
         ));
@@ -5154,6 +5404,8 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
             uid,
             fresher_jwt,
             Some("rt-fresher".into()),
+            None,
+            None,
             None,
             None,
         )
@@ -5395,6 +5647,7 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
                 &jwt_with_exp(uid, 200),
                 "rt-snapshot",
                 Some(200),
+                "snapshot",
             )
             .expect("采纳不应报错");
             assert!(!wrote, "快照已不再更新时必须放弃写入");
@@ -5413,6 +5666,7 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
                 &jwt_with_exp(uid, 400),
                 "rt-snapshot-new",
                 Some(400),
+                "snapshot",
             )
             .expect("采纳不应报错");
             assert!(wrote, "快照更新时必须采纳");

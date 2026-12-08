@@ -106,6 +106,9 @@ export const zh = {
   "trae.comp.card.chip.snapshotStale": "快照较旧",
   "trae.comp.card.snapshotStaleTip":
     "客户端登录快照（{time} 保存）的凭据比账号库旧，不代表当前客户端登录已失效。切换后可能需要重新登录；请先在 Trae 客户端确认该账号的登录状态并「保存登录态」",
+  "trae.comp.card.chip.snapshotDivergent": "凭据不同源",
+  "trae.comp.card.snapshotDivergentTip":
+    "客户端登录快照（{time} 保存）与账号库不属于同一条登录会话，无法判断新旧。切换后可能需要重新登录；请先在 Trae 客户端确认该账号的登录状态并「保存登录态」",
   // ---- 冷却态 → 用户动作（唯一口径，见 src/lib/trae-cooldown.ts） ----
   "trae.comp.card.cooldown.hint.sessionDead":
     "上游已作废这个会话（12153）。请重新登录；凭据换新后这条标记会自动消失，也可在菜单里「解除冷却」",

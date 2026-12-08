@@ -18,20 +18,25 @@
 //!
 //! ## 判据
 //!
-//! 两侧都比 JWT `exp`（优先解 JWT，其次用信封里的 `expiredAt`）：
-//! - 对方 `exp` < 账号库 `exp` ⇒ **Stale**（切换会把旧令牌写回客户端，不等于已过期）；
-//! - 对方 `exp` > 账号库 `exp` ⇒ **Newer**（可采纳进账号库）；
-//! - 相等 ⇒ **Current**；缺一侧 / 解不开 ⇒ **Unverifiable**。
+//! 代次判定以**凭据谱系**为准（[`credential_lineage`]：令牌指纹 + 前驱链）：
+//! - 指纹相同 ⇒ **Current**；
+//! - 谱系里快照是账号库的祖先 ⇒ **Stale**（切换会把旧令牌写回客户端，不等于已过期）；
+//! - 反之 ⇒ **Newer**（可采纳进账号库）；
+//! - 两侧都登记过却互不为祖先 ⇒ **Divergent**（两条独立会话，**不得按 `exp` 排序**）；
+//! - 谱系未登记（升级前的历史数据）⇒ 回落 JWT `exp` 比较（优先解 JWT，其次信封
+//!   `expiredAt`），即改造前行为；缺一侧 / 解不开 ⇒ **Unverifiable**。
 //!
 //! ## 边界
 //!
 //! - **只读本地文件，不发网络**；预检与同步都不会消费任何 refresh token。
 //! - **采纳只写账号库**，绝不写客户端文件 —— 「用令牌合成客户端登录态」在
 //!   2026-09-29 实测中已被否定（客户端还要求 `iCubeServerData` 等富对象）。
+//!   账号库 → 快照/实时目录的回写走 [`super::snapshot_update`]（留档 + 复核 + 回滚）。
 //! - `Debug` 不打印令牌：本模块只暴露到期时间与状态。
 use serde_json::{json, Value};
 
 use crate::modules::trae::account;
+use crate::modules::trae::credential_lineage;
 use crate::modules::trae::icube;
 use crate::modules::trae::jwt;
 use crate::modules::trae::paths;
@@ -47,6 +52,9 @@ pub enum SnapshotCredentialState {
     Stale { snapshot_exp: i64, account_exp: i64 },
     /// 快照比账号库新：客户端自己刷新过，可采纳进账号库。
     Newer { snapshot_exp: i64, account_exp: i64 },
+    /// 两侧各属**不同的登录会话**（指纹不同、谱系互不继承）：
+    /// 不得按到期时间判断新旧，切换前必须人工确认。
+    Divergent,
     /// 快照或账号记录不存在。
     Missing,
     /// 快照解不开 / 缺少可比较的 JWT 到期时间。
@@ -60,6 +68,7 @@ impl SnapshotCredentialState {
             Self::Current => "current",
             Self::Stale { .. } => "stale",
             Self::Newer { .. } => "newer",
+            Self::Divergent => "divergent",
             Self::Missing => "missing",
             Self::Unverifiable => "unverifiable",
         }
@@ -92,6 +101,9 @@ impl SnapshotCredentialInfo {
 }
 
 /// 纯判据：两侧到期时间 → 代次关系。**可单测**，不做任何 I/O。
+///
+/// 只作为**谱系未知时**的回落（升级前没有登记记录的历史数据）；
+/// 谱系已知时一律走 [`classify_with_lineage`]。
 fn classify(snapshot_exp: Option<i64>, account_exp: Option<i64>) -> SnapshotCredentialState {
     match (snapshot_exp, account_exp) {
         (Some(snapshot), Some(account)) if snapshot < account => SnapshotCredentialState::Stale {
@@ -104,6 +116,44 @@ fn classify(snapshot_exp: Option<i64>, account_exp: Option<i64>) -> SnapshotCred
         },
         (Some(_), Some(_)) => SnapshotCredentialState::Current,
         _ => SnapshotCredentialState::Unverifiable,
+    }
+}
+
+/// 谱系感知的代次判据：指纹优先，`exp` 只在谱系未知时兜底。
+///
+/// 判定顺序由 [`credential_lineage::LineageSnapshot::order_source`] 统一给出
+/// （分类、采纳选择、事务内复核共用同一套规则）：
+/// 1. 指纹相同 ⇒ 同一代；
+/// 2. 谱系里存在祖先关系 ⇒ `Stale` / `Newer`（**不看 `exp`**）；
+/// 3. 两条**硬会话边界**不同的链 ⇒ `Divergent`（不按 `exp` 排序）；
+/// 4. 其余未知 ⇒ 回落 [`classify`]（`exp` 比较，即改造前行为）。
+fn classify_with_lineage(
+    lineage: &credential_lineage::LineageSnapshot,
+    user_id: &str,
+    snapshot_fp: &str,
+    snapshot_exp: Option<i64>,
+    account_fp: &str,
+    account_exp: Option<i64>,
+) -> SnapshotCredentialState {
+    use credential_lineage::SourceOrder;
+    match lineage.order_source(user_id, snapshot_fp, snapshot_exp, account_fp, account_exp) {
+        SourceOrder::Same => SnapshotCredentialState::Current,
+        SourceOrder::Older => match (snapshot_exp, account_exp) {
+            (Some(snapshot_exp), Some(account_exp)) => SnapshotCredentialState::Stale {
+                snapshot_exp,
+                account_exp,
+            },
+            _ => SnapshotCredentialState::Unverifiable,
+        },
+        SourceOrder::Newer => match (snapshot_exp, account_exp) {
+            (Some(snapshot_exp), Some(account_exp)) => SnapshotCredentialState::Newer {
+                snapshot_exp,
+                account_exp,
+            },
+            _ => SnapshotCredentialState::Unverifiable,
+        },
+        SourceOrder::Divergent => SnapshotCredentialState::Divergent,
+        SourceOrder::Unknown => classify(snapshot_exp, account_exp),
     }
 }
 
@@ -132,6 +182,18 @@ fn snapshot_saved_at(dir: &std::path::Path) -> Option<String> {
 pub fn inspect_for(variant: TraeVariant, user_id: &str) -> SnapshotCredentialInfo {
     let account = account::find_for(variant, user_id);
     inspect_with_account(variant, user_id, account.as_ref())
+}
+
+/// 对照**客户端实时登录态**与账号库（只读；不校验客户端是否在运行）。
+///
+/// 区分于快照：实时目录是客户端下次启动直接读取的那一份。工具在客户端
+/// 关闭期间推进了凭据后，需要按同一套口径判断它是否也该更新。
+pub(crate) fn inspect_live_for(variant: TraeVariant, user_id: &str) -> SnapshotCredentialInfo {
+    let account = account::find_for(variant, user_id);
+    match icube::login_state_dir_for(variant).filter(|dir| dir.is_dir()) {
+        Some(dir) => inspect_dir_with_account(&dir, variant, user_id, account.as_ref()),
+        None => missing_info(account.as_ref()),
+    }
 }
 
 /// [`inspect_for`] 的**免重复读账号库**版本（列表渲染时已经拿到了记录）。
@@ -218,7 +280,18 @@ fn inspect_dir_with_account(
     let snapshot_exp = jwt::parse(&info.token)
         .exp_timestamp
         .or_else(|| normalize_epoch_seconds(info.expired_at));
-    let state = classify(snapshot_exp, account_exp);
+    // 代次判定优先走谱系（完整凭据组指纹 + 前驱链），`exp` 只作谱系未知时的回落。
+    let state = match account.filter(|record| !record.jwt.trim().is_empty()) {
+        Some(record) => classify_with_lineage(
+            &credential_lineage::LineageSnapshot::load_for(variant),
+            user_id,
+            &credential_lineage::fingerprint(&info.token, Some(&info.refresh_token)),
+            snapshot_exp,
+            &credential_lineage::fingerprint(&record.jwt, record.refresh_token.as_deref()),
+            account_exp,
+        ),
+        None => classify(snapshot_exp, account_exp),
+    };
 
     SnapshotCredentialInfo {
         state,
@@ -254,32 +327,12 @@ pub(crate) fn credential_material_in_dir_any(
 /// 目录里登录凭据的 JWT 到期时间（**不校验 uid**；解不出 ⇒ `None`）。
 ///
 /// 自动补存要用它比较「客户端实时状态」与「已有快照」的新旧；
-/// 需要确认归属时用 [`credential_exp_in_dir`]。
+/// 需要确认归属时用 [`credential_material_in_dir_any`]。
 pub(crate) fn credential_exp_in_dir_any(
     dir: &std::path::Path,
     variant: TraeVariant,
 ) -> Option<i64> {
     credential_material_in_dir_any(dir, variant).and_then(|(_, exp, _)| exp)
-}
-
-/// 目录里的凭据若属于目标账号，返回其 JWT `exp`（用于跨来源比较）。
-fn credential_exp_in_dir(
-    dir: &std::path::Path,
-    variant: TraeVariant,
-    user_id: &str,
-) -> Option<i64> {
-    let info = icube::cloudide_auth_info_from_dir(dir, variant).ok()?;
-    let uid = info
-        .user_id
-        .clone()
-        .filter(|uid| !uid.is_empty())
-        .or_else(|| jwt::parse(&info.token).user_id);
-    if uid.as_deref() != Some(user_id) {
-        return None;
-    }
-    jwt::parse(&info.token)
-        .exp_timestamp
-        .or_else(|| normalize_epoch_seconds(info.expired_at))
 }
 
 /// 采纳来源（日志 / 诊断用）。
@@ -312,7 +365,7 @@ pub(crate) fn adopt_newer_tokens_for(variant: TraeVariant, user_id: &str) -> Res
         return Ok(false);
     }
     let dir = paths::profile_dir_for(variant, user_id).ok_or("快照目录不存在")?;
-    adopt_from_dir(variant, user_id, &dir)
+    adopt_from_dir(variant, user_id, &dir, CredentialSource::Snapshot)
 }
 
 /// **自动同步入口**：在「快照」与「客户端实时登录态」里取比账号库更新、
@@ -327,10 +380,13 @@ pub(crate) fn adopt_newest_available_for(
     let Some(account) = account::find_for(variant, user_id) else {
         return Ok(None);
     };
-    let Some(account_exp) = jwt::parse(&account.jwt).exp_timestamp else {
-        // 账号库到期时间解析不出 ⇒ 无可比较基线，保持保守（不采）。
+    if account.jwt.trim().is_empty() {
         return Ok(None);
-    };
+    }
+    let account_exp = jwt::parse(&account.jwt).exp_timestamp;
+    let account_fp =
+        credential_lineage::fingerprint(&account.jwt, account.refresh_token.as_deref());
+    let lineage = credential_lineage::LineageSnapshot::load_for(variant);
     let sources = [
         (
             CredentialSource::Snapshot,
@@ -341,25 +397,38 @@ pub(crate) fn adopt_newest_available_for(
             icube::login_state_dir_for(variant),
         ),
     ];
-    let snapshot_exp = sources[0]
-        .1
-        .as_deref()
-        .and_then(|dir| credential_exp_in_dir(dir, variant, user_id));
-    let live_exp = sources[1]
-        .1
-        .as_deref()
-        .and_then(|dir| credential_exp_in_dir(dir, variant, user_id));
+    // ★ 候选选择与分类共用同一套代次规则（`order_source`）：后代即使 `exp`
+    //   相等/更早也属「更新」（评审 P2，2026-12-08）；不同登录会话单独留给
+    //   `adopt_from_dir` 的守卫响亮拒绝。
+    let mut candidates: Vec<(CredentialSource, Option<i64>)> = Vec::new();
+    for (source, dir) in sources.iter() {
+        let Some(dir) = dir.as_ref() else { continue };
+        let Some((token, refresh_token, exp)) =
+            credential_material_with_refresh(dir, variant, user_id)
+        else {
+            continue;
+        };
+        let fp = credential_lineage::fingerprint(&token, Some(&refresh_token));
+        match lineage.order_source(user_id, &fp, exp, &account_fp, account_exp) {
+            credential_lineage::SourceOrder::Newer | credential_lineage::SourceOrder::Divergent => {
+                candidates.push((*source, exp));
+            }
+            _ => {}
+        }
+    }
+    // 到期时间降序：先试「最可能有效」的一份；`None` 排最后。
+    candidates.sort_by(|left, right| right.1.cmp(&left.1));
     // ★ 逐个尝试，而不是只选一个：某个来源可能因设备绑定 / 账号不符而**不可采纳**，
     //   但另一来源（例如客户端实时目录）仍然有效。只挑「到期最晚」再校验，会让
     //   一个不可采纳的快照挡住可用的实时凭据（评审 P2，2026-12-07）。
     let mut last_error: Option<String> = None;
-    for source in newer_sources(account_exp, snapshot_exp, live_exp) {
+    for (source, _) in candidates {
         let dir = match source {
             CredentialSource::Snapshot => sources[0].1.as_deref(),
             CredentialSource::LiveClient => sources[1].1.as_deref(),
         };
         let Some(dir) = dir else { continue };
-        match adopt_from_dir(variant, user_id, dir) {
+        match adopt_from_dir(variant, user_id, dir, source) {
             Ok(true) => return Ok(Some(source)),
             // 事务内复核发现账号库已被推进到更新一代：另一来源更旧，不再尝试。
             Ok(false) => return Ok(None),
@@ -372,24 +441,28 @@ pub(crate) fn adopt_newest_available_for(
     }
 }
 
-/// 双来源取舍（纯函数）：只保留**比账号库新**的来源，按到期时间**降序**。
-fn newer_sources(
-    account_exp: i64,
-    snapshot_exp: Option<i64>,
-    live_exp: Option<i64>,
-) -> Vec<CredentialSource> {
-    let mut out: Vec<(CredentialSource, i64)> = [
-        (CredentialSource::Snapshot, snapshot_exp),
-        (CredentialSource::LiveClient, live_exp),
-    ]
-    .into_iter()
-    .filter_map(|(source, exp)| {
-        exp.filter(|exp| *exp > account_exp)
-            .map(|exp| (source, exp))
-    })
-    .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1));
-    out.into_iter().map(|(source, _)| source).collect()
+/// 读取某目录里属于目标账号的完整凭据材料 `(裸 token, refresh token, exp)`。
+///
+/// 目录里的 uid 必须与目标一致；缺 refresh token 的来源仍返回（空串），
+/// 由采纳守卫按代次规则处理。
+fn credential_material_with_refresh(
+    dir: &std::path::Path,
+    variant: TraeVariant,
+    user_id: &str,
+) -> Option<(String, String, Option<i64>)> {
+    let info = icube::cloudide_auth_info_from_dir(dir, variant).ok()?;
+    let uid = info
+        .user_id
+        .clone()
+        .filter(|uid| !uid.is_empty())
+        .or_else(|| jwt::parse(&info.token).user_id);
+    if uid.as_deref() != Some(user_id) {
+        return None;
+    }
+    let exp = jwt::parse(&info.token)
+        .exp_timestamp
+        .or_else(|| normalize_epoch_seconds(info.expired_at));
+    Some((info.token, info.refresh_token, exp))
 }
 
 /// 从指定目录采纳更新一代（仅写账号库）。目录既可以是快照槽位，也可以是客户端实时目录。
@@ -397,6 +470,7 @@ fn adopt_from_dir(
     variant: TraeVariant,
     user_id: &str,
     dir: &std::path::Path,
+    source: CredentialSource,
 ) -> Result<bool, String> {
     let info = icube::cloudide_auth_info_from_dir(dir, variant)
         .map_err(|error| format!("读取登录态凭据失败: {error:?}"))?;
@@ -423,16 +497,108 @@ fn adopt_from_dir(
         .exp_timestamp
         .or_else(|| normalize_epoch_seconds(info.expired_at));
 
+    // ★ 不同登录会话不得自动采纳：按统一代次规则（`order_source`）判定为
+    //   `Divergent` 时拒绝（两条硬会话边界不同的链互不继承，评审 P1，2026-12-08）。
+    //   新链的起点（OAuth 重登 / 导入 / 手动）会以硬根登记，因此不会被误放行。
+    let source_fp = credential_lineage::fingerprint(&info.token, Some(&info.refresh_token));
+    if let Some(record) = accounts
+        .accounts
+        .iter()
+        .find(|record| account::resolve_user_id(record) == user_id)
+        .filter(|record| !record.jwt.trim().is_empty())
+    {
+        let account_fp =
+            credential_lineage::fingerprint(&record.jwt, record.refresh_token.as_deref());
+        if source_fp != account_fp {
+            let lineage = credential_lineage::LineageSnapshot::load_for(variant);
+            let account_exp = jwt::parse(&record.jwt).exp_timestamp;
+            if lineage.order_source(user_id, &source_fp, snapshot_exp, &account_fp, account_exp)
+                == credential_lineage::SourceOrder::Divergent
+            {
+                return Err("登录态与账号库不是同一条登录会话，拒绝自动采纳".into());
+            }
+        }
+    }
+
     // ★ 代次判据在上面算过一次，**落盘事务内还会复核**（见
     //   `account::adopt_snapshot_tokens_for`）：两步之间后台续期可能写入更新的一代，
     //   无条件覆盖会把新令牌换回旧令牌 —— 事务内复核不过即放弃（`Ok(false)`）。
-    account::adopt_snapshot_tokens_for(
+    let wrote = account::adopt_snapshot_tokens_for(
         variant,
         user_id,
         &info.token,
         &info.refresh_token,
         snapshot_exp,
+        source.as_str(),
+    )?;
+    if wrote {
+        // 采纳成功 ⇒ 账号库已领先于快照，顺手收敛（非阻塞、失败只留日志）。
+        converge_snapshot_after_advance(variant, user_id);
+    }
+    Ok(wrote)
+}
+
+/// 切换被「不同登录会话」的旧快照拦住时的**整句原因**（后端守卫与前端提示同源）。
+pub fn divergent_switch_message(user_id: &str) -> String {
+    format!(
+        "账号 {user_id} 的客户端登录快照与账号库不是同一条登录会话（各自来自不同的登录/续期链），\
+         无法按代次判断新旧；切换可能恢复一条已作废的会话。\
+         请先在 Trae 客户端确认该账号的登录状态并「保存登录态」，或确认后强制切换。"
     )
+}
+
+/// 账号库被推进后，**尽力**把快照收敛到同一代（快照槽位 + 必要时实时目录）。
+///
+/// 非阻塞：切换 / 保存 / 自动补存正在跑时直接跳过 —— 它们自己会处理快照，
+/// 这里等锁只会把后台续期拖慢。失败只留日志（下一轮续期 / 切换还会再试），
+/// 绝不影响已经成功的账号库写入。
+///
+/// 「无快照 / 账号无 refresh token」属于**无事可做**（JWT-only 账号的回写会被
+/// 成套性守卫拒绝），直接静默返回，避免每轮续期都记一条失败日志。
+pub(crate) fn converge_snapshot_after_advance(variant: TraeVariant, user_id: &str) {
+    if paths::profile_dir_for(variant, user_id)
+        .filter(|dir| dir.is_dir())
+        .is_none()
+    {
+        return;
+    }
+    let Some(record) = account::find_for(variant, user_id) else {
+        return;
+    };
+    if record
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .is_none()
+    {
+        return;
+    }
+    let Some(_guard) = crate::modules::trae::profile::try_profile_op_lock() else {
+        return;
+    };
+    // 跨进程租约：拿不到（另一进程正在写登录态）就跳过，下一轮再试。
+    // 同进程可重入（保存流程内部触发的采纳会嵌套到这里）。
+    let Ok(Some(_lease)) = crate::modules::trae::profile_lease::try_acquire(variant, "converge")
+    else {
+        return;
+    };
+    match crate::modules::trae::snapshot_update::update_snapshot_credentials_locked(
+        variant, user_id,
+    ) {
+        Ok(outcome) if outcome.updated => store::append_log(
+            &paths::switcher_log_file_for(variant),
+            &format!(
+                "已用账号库凭据自动更新快照: user={user_id}（{}）",
+                outcome.message
+            ),
+        ),
+        Ok(_) => {}
+        Err(error) => store::append_log(
+            &paths::switcher_log_file_for(variant),
+            &format!("自动更新快照失败: user={user_id} 原因={error}"),
+        ),
+    }
 }
 
 /// 切换被旧快照拦住时的**整句原因**（后端守卫与前端提示同源）。
@@ -498,33 +664,114 @@ mod tests {
         );
     }
 
-    /// 双来源取舍：只保留「比账号库新」的来源，按到期时间降序（逐个尝试）。
-    ///
-    /// 变异：去掉「> account_exp」过滤 ⇒ 最后一条红（旧来源会被尝试，等于回滚令牌）。
+    fn fp(token: &str) -> String {
+        credential_lineage::fingerprint(token, None)
+    }
+
+    /// 谱系已知时，方向由前驱链决定，**而不是 `exp` 大小**。
     #[test]
-    fn newer_sources_only_keeps_generations_newer_than_account_in_desc_order() {
-        use CredentialSource::{LiveClient, Snapshot};
+    fn lineage_direction_overrides_exp_order() {
+        let uid = "u-lineage-order";
+        let lineage = credential_lineage::LineageSnapshot::from_records(vec![
+            generation(uid, "old", None, "exchange"),
+            generation(uid, "new", Some("old"), "exchange"),
+        ]);
+        // 快照=旧代但 exp 更晚（400 > 200）：exp 会误判「快照更新」，谱系判定为 Stale。
         assert_eq!(
-            newer_sources(100, Some(200), None),
-            vec![Snapshot],
-            "只有快照更新时只尝试快照"
+            classify_with_lineage(&lineage, uid, &fp("old"), Some(400), &fp("new"), Some(200)),
+            SnapshotCredentialState::Stale {
+                snapshot_exp: 400,
+                account_exp: 200
+            }
         );
-        assert_eq!(newer_sources(100, None, Some(200)), vec![LiveClient]);
+        // 反向：快照是后代 ⇒ Newer，同样不看 exp。
         assert_eq!(
-            newer_sources(100, Some(200), Some(300)),
-            vec![LiveClient, Snapshot],
-            "两处都新时实时目录优先，失败后仍会尝试快照"
+            classify_with_lineage(&lineage, uid, &fp("new"), Some(200), &fp("old"), Some(400)),
+            SnapshotCredentialState::Newer {
+                snapshot_exp: 200,
+                account_exp: 400
+            }
         );
+        // 后代 exp 相等/更早也是 Newer（P2-8：分类与采纳共用同一套规则）。
         assert_eq!(
-            newer_sources(100, Some(300), Some(300)),
-            vec![Snapshot, LiveClient],
-            "同代时快照在前（稳定顺序）"
+            classify_with_lineage(&lineage, uid, &fp("new"), Some(200), &fp("old"), Some(200)),
+            SnapshotCredentialState::Newer {
+                snapshot_exp: 200,
+                account_exp: 200
+            }
         );
-        assert!(
-            newer_sources(100, Some(100), Some(50)).is_empty(),
-            "不比账号库新的来源一律不得回灌"
+        // 同指纹 ⇒ Current（不看 exp）。
+        assert_eq!(
+            classify_with_lineage(&lineage, uid, &fp("new"), Some(200), &fp("new"), Some(999)),
+            SnapshotCredentialState::Current
         );
-        assert!(newer_sources(100, None, None).is_empty());
+    }
+
+    /// 两条硬会话边界（OAuth / 导入）的链 ⇒ Divergent，**不得按 exp 排序**；
+    /// 客户端观测链（adopt）在谱系未知时按 exp 回落。
+    #[test]
+    fn divergent_sessions_are_reported_instead_of_exp_ordered() {
+        let uid = "u-divergent";
+        let lineage = credential_lineage::LineageSnapshot::from_records(vec![
+            generation(uid, "chain-a", None, "oauth"),
+            generation(uid, "chain-b", None, "import"),
+        ]);
+        assert_eq!(
+            classify_with_lineage(
+                &lineage,
+                uid,
+                &fp("chain-a"),
+                Some(100),
+                &fp("chain-b"),
+                Some(300)
+            ),
+            SnapshotCredentialState::Divergent
+        );
+        // 任一侧未登记（升级前的历史数据）⇒ 回落 exp 比较，保持改造前行为。
+        assert_eq!(
+            classify_with_lineage(
+                &lineage,
+                uid,
+                &fp("never-seen"),
+                Some(100),
+                &fp("chain-b"),
+                Some(300)
+            ),
+            SnapshotCredentialState::Stale {
+                snapshot_exp: 100,
+                account_exp: 300
+            }
+        );
+        // 两条客户端观测（adopt）根：不构成硬会话边界，按 exp 回落。
+        let observed = credential_lineage::LineageSnapshot::from_records(vec![
+            generation(uid, "g1", None, "adopt:snapshot"),
+            generation(uid, "g2", None, "adopt:live"),
+        ]);
+        assert_eq!(
+            classify_with_lineage(&observed, uid, &fp("g2"), Some(300), &fp("g1"), Some(100)),
+            SnapshotCredentialState::Newer {
+                snapshot_exp: 300,
+                account_exp: 100
+            }
+        );
+    }
+
+    fn generation(
+        uid: &str,
+        token: &str,
+        predecessor: Option<&str>,
+        source: &str,
+    ) -> credential_lineage::CredentialGeneration {
+        credential_lineage::CredentialGeneration {
+            user_id: uid.to_string(),
+            fingerprint: fp(token),
+            predecessor: predecessor.map(fp),
+            source: source.to_string(),
+            token_exp: None,
+            refresh_exp: None,
+            refresh_fp: None,
+            recorded_at: "2026-12-08T00:00:00".to_string(),
+        }
     }
 
     /// 毫秒形态的 `expiredAt` 必须归一成秒，否则「毫秒 vs 秒」会把所有快照判成更新。

@@ -29,6 +29,8 @@ export const zh = {
   "trae.page.accounts.switchLoadingManual": "{line} 不会被重启",
   "trae.page.accounts.snapshotStaleNotice":
     "该账号的客户端登录快照较旧（快照保存于 {snapshot}，账号库更新于 {account}），不代表当前客户端登录已失效。切换会恢复较旧的凭据，可能需要重新登录。建议先在 Trae 客户端确认该账号的登录状态并「保存登录态」；确实要切换请继续。",
+  "trae.page.accounts.snapshotDivergentNotice":
+    "该账号的客户端登录快照（保存于 {snapshot}）与账号库属于不同的登录会话，无法判断新旧。切换可能恢复一条已作废的会话，可能需要重新登录。建议先在 Trae 客户端确认该账号的登录状态并「保存登录态」；确实要切换请继续。",
   "trae.page.accounts.actionSaveLogin": "保存登录态",
   // 保存的目标只能是「该账号此刻登录着的程序位」；一个都没有时如实报错，不静默跳过。
   "trae.page.accounts.saveLoginNoProgram": "该账号当前没有登录在任何 Trae 客户端上，无法保存登录态",

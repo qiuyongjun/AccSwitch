@@ -1150,6 +1150,8 @@ async fn try_exchange_variant(
             refresh_token: Some(refresh),
             // AuthCode 路径不发 DeviceProof；设备绑定由调用方在落库时单独写入。
             device_id: None,
+            // AuthCode 响应未解析 refresh 到期时间（快照补丁会沿用旧值）。
+            refresh_expires_at: None,
         }),
         (Some(_), None) => Err(format!(
             "{tag}: 响应缺少 RefreshToken（该账号将无法自动续期，已拒绝写库）"

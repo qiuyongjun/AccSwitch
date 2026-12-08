@@ -368,6 +368,13 @@ pub fn carrier_import_text_for(variant: TraeVariant, text: &str) -> Result<Value
     //（2026-12-07 评审 P2：快照写入与删除必须串行，自动恢复的探针--写入之间
     // 不能再被一次「删槽位 + 导入同 UID 快照」穿过）。
     let _guard = profile::profile_op_lock();
+    // 跨进程互斥：另一进程（后台 server）不得同时恢复 / 删除 / 迁移同一槽位
+    //（评审 P2，2026-12-08：所有快照变更入口必须走同一条互斥）。
+    let _lease = match crate::modules::trae::profile_lease::try_acquire(variant, "carrier_import") {
+        Ok(Some(lease)) => lease,
+        Ok(None) => return Err("另一个进程正在操作 Trae 登录态，请稍后重试".into()),
+        Err(error) => return Err(error),
+    };
     let carrier = crate::modules::trae::carrier::read_carrier_text(text)?;
     // ① 先做纯解析：密文形态不对 / uid 对不上时在这里失败，
     //    此刻磁盘上还什么都没有，不需要任何回滚。
@@ -856,6 +863,11 @@ pub fn backup_profile(user_id: &str) -> Result<Value, String> {
 /// `profiles/<user_id>/` 下 —— 少了守卫，快照污染与 `save_login` 完全一样。
 pub fn backup_profile_for(variant: TraeVariant, user_id: &str) -> Result<Value, String> {
     let _guard = profile::profile_op_lock();
+    let _lease = match crate::modules::trae::profile_lease::try_acquire(variant, "backup_profile") {
+        Ok(Some(lease)) => lease,
+        Ok(None) => return Err("另一个进程正在操作 Trae 登录态，请稍后重试".into()),
+        Err(error) => return Err(error),
+    };
     profile::ensure_save_target_matches_client(variant, user_id)?;
     let files = profile::backup_to_slot_for(variant, user_id)?;
     Ok(json!({ "slot": user_id, "fileCount": files }))
@@ -872,6 +884,12 @@ pub fn restore_profile(user_id: &str) -> Result<Value, String> {
 /// 用指定槽位的快照覆盖客户端登录态（按变体分家）。
 pub fn restore_profile_for(variant: TraeVariant, user_id: &str) -> Result<Value, String> {
     let _guard = profile::profile_op_lock();
+    let _lease = match crate::modules::trae::profile_lease::try_acquire(variant, "restore_profile")
+    {
+        Ok(Some(lease)) => lease,
+        Ok(None) => return Err("另一个进程正在操作 Trae 登录态，请稍后重试".into()),
+        Err(error) => return Err(error),
+    };
     let files = profile::restore_from_slot_for(variant, user_id)?;
     Ok(json!({ "slot": user_id, "fileCount": files }))
 }
@@ -888,6 +906,11 @@ pub fn delete_profile(slot: &str) -> Result<Value, String> {
 /// 快照」绕过验证，锁是最外层的互斥）。
 pub fn delete_profile_for(variant: TraeVariant, slot: &str) -> Result<Value, String> {
     let _guard = profile::profile_op_lock();
+    let _lease = match crate::modules::trae::profile_lease::try_acquire(variant, "delete_profile") {
+        Ok(Some(lease)) => lease,
+        Ok(None) => return Err("另一个进程正在操作 Trae 登录态，请稍后重试".into()),
+        Err(error) => return Err(error),
+    };
     profile::delete_slot_for(variant, slot)?;
     Ok(json!({ "slot": slot }))
 }
@@ -931,7 +954,8 @@ pub fn parse_switch_options(params: &Value) -> Result<SwitchOptions, String> {
 /// 切换前预检：快照凭据与账号库的**代次对照**（不关客户端、不写任何文件）。
 ///
 /// 前端在弹出切换确认之前调一次；返回 `state === "stale"` 时把「快照较旧」
-/// 的警示与日期一起展示给用户，并默认不切换。
+/// 的警示与日期一起展示给用户，`state === "divergent"` 时展示「不同登录会话」
+/// 的警示；两种情况都默认不切换。
 pub fn switch_preflight_for(variant: TraeVariant, user_id: &str) -> Result<Value, String> {
     let uid = user_id.trim();
     if uid.is_empty() {
@@ -978,6 +1002,20 @@ pub fn merge_legacy_regions() -> Result<Value, String> {
     // 避免「刚删除的槽位被一次页面加载迁移重新复制回来」（2026-12-07 评审 P2）。
     let snapshots = {
         let _guard = profile::profile_op_lock();
+        // 迁移同样会写/搬快照槽位：与切换 / 保存 / 删除 / 导入走同一条跨进程互斥。
+        // 国内/国际两个合并版目录都在搬运范围内，两把租约都要拿。
+        let mut leases = Vec::new();
+        for variant in [TraeVariant::default(), TraeVariant::GlobalTraeMerged] {
+            match crate::modules::trae::profile_lease::try_acquire(
+                variant,
+                "merge_legacy_snapshots",
+            ) {
+                Ok(Some(lease)) => leases.push(lease),
+                Ok(None) => return Err("另一个进程正在操作 Trae 登录态，请稍后重试".to_string()),
+                Err(error) => return Err(error),
+            }
+        }
+        let _leases = leases;
         super::snapshot_migrate::carry_merged_snapshots()
     };
     let mut value = report.to_json();

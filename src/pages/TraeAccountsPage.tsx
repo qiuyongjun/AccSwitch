@@ -515,7 +515,8 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
      * 切换前预检（快照凭据 vs 账号库）。
      *
      * `null` = 预检失败 / 旧后端没返回 —— 按「未知」处理，不阻断切换；
-     * `state === "stale"` 时确认框里加一条警示，确认后带 `allowStaleSnapshot` 强制切换。
+     * `state === "stale"` / `"divergent"` 时确认框里加一条警示，确认后带
+     * `allowStaleSnapshot` 强制切换。
      */
     preflight: TraeSwitchPreflight | null;
   } | null>(null);
@@ -3254,9 +3255,18 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     </Dialog>
   );
 
-  /** 目标快照比账号库旧：确认框里必须把「切换后可能要重新登录」讲在前面。 */
-  const switchStalePreflight =
-    switchConfirm?.preflight?.state === "stale" ? switchConfirm.preflight : null;
+  /**
+   * 目标快照与账号库不一致（旧代 / 不同登录会话）：确认框里必须把风险讲在前面。
+   *
+   * `stale` 用「快照保存于 X / 账号库更新于 Y」讲代次；
+   * `divergent`（两条独立会话）无法给出先后，只讲来源与保存时刻。
+   */
+  const switchCredentialWarning =
+    switchConfirm?.preflight &&
+    (switchConfirm.preflight.state === "stale" ||
+      switchConfirm.preflight.state === "divergent")
+      ? switchConfirm.preflight
+      : null;
 
   return (
     <div className="mx-auto w-full max-w-[1240px] px-7 pt-[26px] pb-[60px]">
@@ -3774,15 +3784,21 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         clientLabel={switchConfirm?.label ?? ""}
         isCli={false}
         notice={
-          switchStalePreflight ? (
+          switchCredentialWarning ? (
             <Alert variant="warning">
               <AlertTriangle aria-hidden="true" />
               <AlertDescription>
-                {t("trae.page.accounts.snapshotStaleNotice", {
-                  snapshot: switchStalePreflight.snapshotSavedAt ?? "—",
-                  account:
-                    switchStalePreflight.accountUpdatedAt?.replace("T", " ").slice(0, 16) ?? "—",
-                })}
+                {switchCredentialWarning.state === "divergent"
+                  ? t("trae.page.accounts.snapshotDivergentNotice", {
+                      snapshot: switchCredentialWarning.snapshotSavedAt ?? "—",
+                    })
+                  : t("trae.page.accounts.snapshotStaleNotice", {
+                      snapshot: switchCredentialWarning.snapshotSavedAt ?? "—",
+                      account:
+                        switchCredentialWarning.accountUpdatedAt
+                          ?.replace("T", " ")
+                          .slice(0, 16) ?? "—",
+                    })}
               </AlertDescription>
             </Alert>
           ) : undefined
@@ -3797,7 +3813,8 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
               target.label,
               restart,
               target.name,
-              target.preflight?.state === "stale",
+              target.preflight?.state === "stale" ||
+                target.preflight?.state === "divergent",
             );
           }
         }}

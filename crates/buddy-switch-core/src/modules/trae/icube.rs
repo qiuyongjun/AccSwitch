@@ -356,6 +356,34 @@ pub fn tc_decrypt(b64: &str, mode: TcMode) -> Result<String, IcubeError> {
 #[cfg(test)]
 static TC_DECRYPT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// 生产侧 `tc` 信封**加密**（[`tc_decrypt`] 的严格逆运算，随机盐）。
+///
+/// 形态与客户端 `byteCrypto` 一致：
+/// `magic(6B) ‖ random(32B) ‖ AES-128-CBC_PKCS7( SHA512(plain) ‖ plain )`，
+/// key/iv 由 random + pepper 派生 —— 与解密共用 [`derive_keys`]。
+///
+/// 只给「快照补丁」用（把账号库的新一代凭据封回客户端认的信封形态）；
+/// 产出是否被客户端接受**必须真机验证**（见 `docs/history/trae-import-without-login-2026-11-13.md`）。
+pub(crate) fn tc_encrypt(plain: &str, mode: TcMode) -> Result<String, String> {
+    use cbc::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+    use rand_core::{OsRng, RngCore};
+    type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+
+    let mut random = [0u8; RANDOM_LEN];
+    OsRng.fill_bytes(&mut random);
+    let (key, iv) = derive_keys(&random, &mode.pepper());
+    let mut body = Vec::with_capacity(SHA512_LEN + plain.len());
+    body.extend_from_slice(&sha512(plain.as_bytes()));
+    body.extend_from_slice(plain.as_bytes());
+    let encrypted =
+        Aes128CbcEnc::new((&key).into(), (&iv).into()).encrypt_padded_vec_mut::<Pkcs7>(&body);
+    let mut raw = Vec::with_capacity(HEADER_LEN + RANDOM_LEN + encrypted.len());
+    raw.extend_from_slice(&TC_HEADER);
+    raw.extend_from_slice(&random);
+    raw.extend_from_slice(&encrypted);
+    Ok(base64::engine::general_purpose::STANDARD.encode(raw))
+}
+
 /// 从 storage.json 对象里取某个键并解密。
 ///
 /// **两个键共用这一条**（因此也共用 [`tc_decrypt`]）。抽出来是为了让
@@ -1639,6 +1667,22 @@ mod tests {
         let plain = device_plain_with_both_keys();
         let envelope = seal(plain.as_bytes());
         assert_eq!(tc_decrypt(&envelope, TcMode::Aes).unwrap(), plain);
+    }
+
+    /// 生产加密必须与生产解密严格互逆；随机盐保证两次密文不同；
+    /// 两种模式的 pepper 不同，互解必须失败。
+    #[test]
+    fn tc_encrypt_round_trips_with_random_salt() {
+        let plain = r#"{"token":"abc","refreshToken":"rt","userId":"42"}"#;
+        let first = tc_encrypt(plain, TcMode::Aes).expect("加密");
+        let second = tc_encrypt(plain, TcMode::Aes).expect("加密");
+        assert_ne!(first, second, "随机盐：两次加密不得相同");
+        assert_eq!(tc_decrypt(&first, TcMode::Aes).expect("解密"), plain);
+        assert_eq!(tc_decrypt(&second, TcMode::Aes).expect("解密"), plain);
+        assert!(
+            tc_decrypt(&first, TcMode::AesPrivate).is_err(),
+            "pepper 不同必须解不开（防止模式写错还能静默通过）"
+        );
     }
 
     // -- 身份 / 凭证的解析语义 ----------------------------------------------

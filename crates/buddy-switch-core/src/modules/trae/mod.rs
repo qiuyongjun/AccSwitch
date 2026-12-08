@@ -92,6 +92,7 @@
 pub mod account;
 pub mod carrier;
 pub mod checkin;
+pub mod credential_lineage;
 pub mod credential_sync;
 pub mod credits;
 pub mod device;
@@ -109,6 +110,7 @@ pub mod oauth_result_page;
 pub mod paths;
 pub mod platform;
 pub mod profile;
+pub mod profile_lease;
 /// 区域 × 程序两根正交轴（区域=持久化轴、程序=执行轴）。
 ///
 /// 见模块头说明；这是把「产品线」单轴升级为双轴的落地层。
@@ -119,6 +121,7 @@ pub mod settings;
 /// 客户端**合并**（issue #20）后，把遗留程序线的登录态快照搬进合并版槽位
 /// （幂等、只增不改、由客户端自己的 `migration-job.json` 门控）。
 pub mod snapshot_migrate;
+pub mod snapshot_update;
 pub mod store;
 /// 测试专用的环境隔离与 fixture 构造（`cfg(test)` 下才编译，生产代码零引用）。
 #[cfg(test)]

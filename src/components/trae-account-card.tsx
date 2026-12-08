@@ -284,13 +284,23 @@ export function TraeStatusChips({
             tab: "credential",
           })
         : null}
-      {!credentialSide && account.snapshotState === "stale"
+      {!credentialSide &&
+      (account.snapshotState === "stale" || account.snapshotState === "divergent")
         ? chip({
             variant: "warning",
-            content: t("trae.comp.card.chip.snapshotStale"),
-            tip: t("trae.comp.card.snapshotStaleTip", {
-              time: account.snapshotSavedAt ?? "—",
-            }),
+            content: t(
+              account.snapshotState === "stale"
+                ? "trae.comp.card.chip.snapshotStale"
+                : "trae.comp.card.chip.snapshotDivergent",
+            ),
+            tip: t(
+              account.snapshotState === "stale"
+                ? "trae.comp.card.snapshotStaleTip"
+                : "trae.comp.card.snapshotDivergentTip",
+              {
+                time: account.snapshotSavedAt ?? "—",
+              },
+            ),
             tab: "credential",
           })
         : null}

@@ -41,6 +41,7 @@ use crate::modules::trae::icube;
 use crate::modules::trae::jwt;
 use crate::modules::trae::paths;
 use crate::modules::trae::platform;
+use crate::modules::trae::profile_lease;
 use crate::modules::trae::region::TraeRegion;
 use crate::modules::trae::store;
 use crate::modules::trae::variant::TraeVariant;
@@ -280,6 +281,11 @@ pub struct LocalLogin {
     pub user_id: String,
     /// **完整**请求头值，**恒含** `Cloud-IDE-JWT ` 前缀。
     pub authorization: String,
+    /// 同一来源里的 refresh token（iCube 信封携带；旧版明文来源没有）。
+    ///
+    /// **必须与 `authorization` 成套落库**：只写新 JWT、保留旧 RT 会拼出一组
+    /// 从未存在过的凭据（评审 P1，2026-12-08）。
+    pub refresh_token: Option<String>,
     /// 同一 `source_dir` 里的设备身份（`icube-dc` 键内嵌）；取不到为 `None`。
     pub device_id: Option<String>,
     /// 实际读取的那个 userData 目录（给用户自证「读的是哪个目录」）。
@@ -293,6 +299,10 @@ impl std::fmt::Debug for LocalLogin {
         f.debug_struct("LocalLogin")
             .field("user_id", &self.user_id)
             .field("authorization", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("device_id", &self.device_id)
             .field("source_dir", &self.source_dir)
             .field("source", &self.source)
@@ -455,10 +465,13 @@ fn local_login_from_dir(data_dir: &Path, variant: TraeVariant) -> Result<LocalLo
     let source_dir = data_dir.to_path_buf();
 
     // ── 主来源：iCube 登录态副本（tc 信封；Trae Work 唯一可用的来源） ──────────
-    if let Some((user_id, authorization)) = icube_login_candidate_from_dir(data_dir, variant)? {
+    if let Some((user_id, authorization, refresh_token)) =
+        icube_login_candidate_from_dir(data_dir, variant)?
+    {
         return Ok(LocalLogin {
             user_id,
             authorization,
+            refresh_token,
             device_id,
             source_dir,
             source: "iCube 登录态副本",
@@ -552,6 +565,8 @@ fn local_login_from_dir(data_dir: &Path, variant: TraeVariant) -> Result<LocalLo
     Ok(LocalLogin {
         user_id: uid,
         authorization: crate::modules::trae::jwt::authorization_header(&token),
+        // 明文兜底来源不含 refresh token：导入方按「保留既有 RT + 登记为链根」处理。
+        refresh_token: None,
         device_id,
         source_dir,
         source,
@@ -596,7 +611,7 @@ fn extract_local_jwt_from_dir(
 fn icube_login_candidate_from_dir(
     data_dir: &Path,
     variant: TraeVariant,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<(String, String, Option<String>)>, String> {
     let Ok(info) = icube::cloudide_auth_info_from_dir(data_dir, variant) else {
         return Ok(None);
     };
@@ -619,7 +634,11 @@ fn icube_login_candidate_from_dir(
         .filter(|value| !value.is_empty())
         .or_else(|| jwt::user_id_of(&header_value))
         .ok_or_else(|| "在 iCube 登录态副本中找到凭据，但无法确定账号归属".to_string())?;
-    Ok(Some((uid, header_value)))
+    // refresh token 与 JWT **成套**返回：调用方必须成对落库（评审 P1，2026-12-08）。
+    let refresh_token = Some(info.refresh_token)
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty());
+    Ok(Some((uid, header_value, refresh_token)))
 }
 
 /// 找不到凭据时，产出**可操作**的诊断信息（而不是一句笼统的"没找到"）。
@@ -1946,6 +1965,29 @@ where
         return outcome;
     }
 
+    // 跨进程租约：后台 server 正在恢复 / 保存登录态时直接失败（不排队）。
+    let _lease = match profile_lease::try_acquire(variant, "switch") {
+        Ok(Some(lease)) => lease,
+        Ok(None) => {
+            let message = "另一个进程正在操作 Trae 登录态，请稍后重试".to_string();
+            emit(
+                &mut outcome,
+                SwitchStep::new("fatal", "fail", message.clone()),
+            );
+            outcome.error = Some(message);
+            return outcome;
+        }
+        Err(error) => {
+            let message = format!("无法获取登录态操作租约: {error}");
+            emit(
+                &mut outcome,
+                SwitchStep::new("fatal", "fail", message.clone()),
+            );
+            outcome.error = Some(message);
+            return outcome;
+        }
+    };
+
     // 1. 预检查：目标快照必须存在，否则后面的「关闭客户端」会造成一个无法恢复的中间态。
     //
     // ★ 失败原因**分两支**，且判据与 step 6 的恢复目标**同源**（同一个
@@ -2012,24 +2054,74 @@ where
             snapshot_exp,
             account_exp,
         } => {
-            if !options.allow_stale_snapshot {
-                let message =
-                    credential_sync::stale_switch_message(&target, snapshot_exp, account_exp);
-                emit(
+            // 先尝试用账号库**当前一代**就地更新快照（只写槽位，不碰客户端）。
+            // 成功则快照已与账号库同代，直接切换；失败/不适用再走原的人工确认路径。
+            match crate::modules::trae::snapshot_update::update_snapshot_credentials_locked(
+                variant, &target,
+            ) {
+                Ok(patch) if patch.updated => emit(
                     &mut outcome,
-                    SwitchStep::new("credential", "fail", message.clone()),
-                );
-                outcome.error = Some(message);
-                return outcome;
-            }
-            emit(
-                &mut outcome,
-                SwitchStep::new(
-                    "credential",
-                    "skip",
-                    "快照凭据比账号库旧（已按用户确认强制切换）",
+                    SwitchStep::new("credential", "ok", patch.message),
                 ),
-            );
+                Ok(patch) => {
+                    emit(
+                        &mut outcome,
+                        SwitchStep::new("credential", "skip", patch.message),
+                    );
+                    if !options.allow_stale_snapshot {
+                        let message = credential_sync::stale_switch_message(
+                            &target,
+                            snapshot_exp,
+                            account_exp,
+                        );
+                        emit(
+                            &mut outcome,
+                            SwitchStep::new("credential", "fail", message.clone()),
+                        );
+                        outcome.error = Some(message);
+                        return outcome;
+                    }
+                    emit(
+                        &mut outcome,
+                        SwitchStep::new(
+                            "credential",
+                            "skip",
+                            "快照凭据比账号库旧（已按用户确认强制切换）",
+                        ),
+                    );
+                }
+                Err(error) => {
+                    emit(
+                        &mut outcome,
+                        SwitchStep::new(
+                            "credential",
+                            "skip",
+                            format!("自动更新快照失败（不阻断人工确认）: {error}"),
+                        ),
+                    );
+                    if !options.allow_stale_snapshot {
+                        let message = credential_sync::stale_switch_message(
+                            &target,
+                            snapshot_exp,
+                            account_exp,
+                        );
+                        emit(
+                            &mut outcome,
+                            SwitchStep::new("credential", "fail", message.clone()),
+                        );
+                        outcome.error = Some(message);
+                        return outcome;
+                    }
+                    emit(
+                        &mut outcome,
+                        SwitchStep::new(
+                            "credential",
+                            "skip",
+                            "快照凭据比账号库旧（已按用户确认强制切换）",
+                        ),
+                    );
+                }
+            }
         }
         SnapshotCredentialState::Newer { .. } => {
             match credential_sync::adopt_newer_tokens_for(variant, &target) {
@@ -2050,6 +2142,27 @@ where
                     ),
                 ),
             }
+        }
+        SnapshotCredentialState::Divergent => {
+            // 两侧各属不同的登录会话：按 exp 无法判断新旧，**不得自动放行**。
+            // 与 Stale 同一条人工确认路径（`allowStaleSnapshot`），但文案讲清原因。
+            if !options.allow_stale_snapshot {
+                let message = credential_sync::divergent_switch_message(&target);
+                emit(
+                    &mut outcome,
+                    SwitchStep::new("credential", "fail", message.clone()),
+                );
+                outcome.error = Some(message);
+                return outcome;
+            }
+            emit(
+                &mut outcome,
+                SwitchStep::new(
+                    "credential",
+                    "skip",
+                    "快照与账号库不是同一条登录会话（已按用户确认强制切换）",
+                ),
+            );
         }
         SnapshotCredentialState::Current => emit(
             &mut outcome,
@@ -2620,6 +2733,11 @@ pub fn save_current_login(user_id: &str) -> Result<u64, String> {
 /// 只在该客户端**本来就在运行**时才重新拉起 —— 不给用户凭空开一个窗口。
 pub fn save_current_login_for(variant: TraeVariant, user_id: &str) -> Result<u64, String> {
     let _profile_guard = profile_op_lock();
+    let _lease = match profile_lease::try_acquire(variant, "save_login") {
+        Ok(Some(lease)) => lease,
+        Ok(None) => return Err("另一个进程正在操作 Trae 登录态，请稍后重试".into()),
+        Err(error) => return Err(error),
+    };
     ensure_save_target_matches_client(variant, user_id)?;
 
     // ★★ 先确认「确实有东西可备份」，**再**决定要不要关客户端（2026-09-29 修正）。
@@ -2712,6 +2830,11 @@ pub fn save_current_login_for(variant: TraeVariant, user_id: &str) -> Result<u64
 /// 客户端还在跑时不要调用 [`save_current_login_for`] 兜底：那会关掉并重启客户端。
 pub fn autosave_login_for(variant: TraeVariant) -> Result<Option<(String, u64)>, String> {
     let _profile_guard = profile_op_lock();
+    // 跨进程租约拿不到（后台 server 正在写）⇒ 本轮跳过，下一轮再试。
+    let _lease = match profile_lease::try_acquire(variant, "autosave") {
+        Ok(Some(lease)) => lease,
+        Ok(None) | Err(_) => return Ok(None),
+    };
     autosave_login_locked(variant)
 }
 

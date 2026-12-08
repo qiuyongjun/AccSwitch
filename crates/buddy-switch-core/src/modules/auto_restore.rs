@@ -453,6 +453,14 @@ where
         let Some(_guard) = acquire_lock() else {
             return None; // 有切换 / 保存在进行：本轮跳过，绝不交错写
         };
+        // 跨进程租约：后台 server 与桌面端同时操作登录态时，后到者跳过本轮。
+        let Some(_lease) =
+            crate::modules::trae::profile_lease::try_acquire(variant, "auto_restore")
+                .ok()
+                .flatten()
+        else {
+            return None;
+        };
         // ★ 锁内复核：等待探针期间客户端可能被启动、目标账号可能被切换。
         if trae_platform::is_running_for(variant) {
             return None;

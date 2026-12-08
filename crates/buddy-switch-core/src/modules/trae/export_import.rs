@@ -255,6 +255,46 @@ pub fn import_accounts_for(
         // ★ 冲突哨兵必须逐字上抛（与 WB 侧同一纪律，见 `accounts_txn::error_message`）。
         account::save_accounts_for(variant, &file)
             .map_err(|e| accounts_txn::error_message(e, "保存账号库失败"))?;
+        // 导入 = 新链起点：外机/备份里的凭据与本地旧会话互不继承，
+        // 登记后「快照 vs 账号库」的判定才不会按 exp 把两条链当成前后代。
+        // best-effort：谱系失败不影响导入本身。
+        if let Ok(array) = parse_accounts_json(text) {
+            for &index in indexes {
+                let Some(item) = array.get(index) else {
+                    continue;
+                };
+                let Ok(parsed) = serde_json::from_value::<account::RawAccount>(item.clone()) else {
+                    continue;
+                };
+                let uid = account::resolve_user_id(&parsed);
+                if uid.is_empty() {
+                    continue;
+                }
+                if let Some(merged) = file
+                    .accounts
+                    .iter()
+                    .find(|record| account::resolve_user_id(record) == uid)
+                {
+                    // 只在导入**真的生效**时登记（导入记录没有 JWT 会被
+                    // TokenPolicy::Require 跳过，此时本地旧令牌不应被标成新链起点）。
+                    if parsed.jwt.trim().is_empty()
+                        || crate::modules::trae::jwt::normalize(&parsed.jwt)
+                            != crate::modules::trae::jwt::normalize(&merged.jwt)
+                    {
+                        continue;
+                    }
+                    // 导入 = 新的硬会话边界：以链根登记（不与本地旧链相连）。
+                    account::record_credential_generation(
+                        variant,
+                        &uid,
+                        None,
+                        &merged.jwt,
+                        merged.refresh_token.as_deref(),
+                        "import",
+                    );
+                }
+            }
+        }
         Ok(result)
     })
 }

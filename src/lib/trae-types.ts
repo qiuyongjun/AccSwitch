@@ -437,6 +437,7 @@ export type TraeSnapshotState =
   | "current"
   | "stale"
   | "newer"
+  | "divergent"
   | "missing"
   | "unverifiable";
 
@@ -445,6 +446,8 @@ export type TraeSnapshotState =
  *
  * `state === "stale"` 表示目标快照比账号库旧：切换默认被后端拒绝，前端应展示
  * 「快照保存于 X / 账号库更新于 Y」并让用户显式确认后再强制切换。
+ * `state === "divergent"` 表示两侧属于不同的登录会话（谱系互不继承），
+ * 同样默认拒绝，但文案讲「不同源」而不是日期先后。
  */
 export interface TraeSwitchPreflight {
   state: TraeSnapshotState;

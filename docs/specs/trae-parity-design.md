@@ -828,11 +828,58 @@ graph TD
 
 本轮沿用 `AccountWorkbench`、`AccountTable`、`AccountBatchBar`、`AccountMoreMenu`、`AccountDetailDrawer` 及现有 shadcn/Radix 组件。平台页面负责 API 调用和数据适配，共用组件不直接判断平台或调用 API。保持既有登录、切换、重启确认、回收站、凭据保密及账号库归属规则。
 
-**Trae 快照提示（2026-12-07）**：`snapshotState = stale` 只表示快照 JWT 到期时间早于账号库，
-不能据此断言快照已经到期或被上游作废。卡片与切换提示统一称「快照较旧」，保留到期时间对照、
-切换前确认及强制切换规则。用户可先在对应客户端登录目标账号并「保存登录态」更新快照；
-即使快照仍有效，若其到期时间早于账号库，保存后仍会提示较旧。判据见
-`crates/buddy-switch-core/src/modules/trae/credential_sync.rs`。
+**Trae 快照提示（2026-12-07；谱系升级 2026-12-08）**：`snapshotState` 的代次判定以
+`trae/credential_lineage.json` 的**指纹 + 前驱链**为准：同指纹 = 同代；账号库是快照的后代 = `stale`；
+反之 = `newer`；两侧都登记过却互不为祖先 = `divergent`（两条独立登录会话，**不得按到期时间排序**）。
+谱系未登记的历史数据回落 JWT `exp` 比较，即改造前的行为。`stale` / `divergent` 都只表示
+「切换会恢复与账号库不一致的一代」，不能据此断言快照已经到期或被上游作废。卡片与切换提示分别称
+「快照较旧」「凭据不同源」，均保留切换前确认及强制切换规则；用户可先在对应客户端登录目标账号并
+「保存登录态」更新快照。判据见
+`crates/buddy-switch-core/src/modules/trae/credential_sync.rs` 与
+`crates/buddy-switch-core/src/modules/trae/credential_lineage.rs`。
+
+**快照更新器（2026-12-08，阶段 2）**：切换预检发现 `stale` 时，先尝试用账号库**当前一代**
+就地更新目标快照（`snapshot_update`）：重新封装 `cloudide` 信封（`tc_encrypt`，保留
+`account` 富对象与 uid/host）、清掉 `state.vscdb` 里 UserInfoManager 的
+`iCubeAuthInfo://*` 缓存，全部改动先进暂存目录并校验，再成套提交；写前留档
+（`storage.json` 与 `state.vscdb` 各一份）、写后读回复核，复核失败回滚。
+成功后切换继续；失败/不适用时回落到「人工确认后强制切换」。只处理 `stale`；
+`divergent`（不同登录会话）不自动处理。账号库被**采纳 / 续期**推进后，
+后台还会非阻塞地自动收敛快照（`credential_sync::converge_snapshot_after_advance`）：
+切换 / 保存正在跑时跳过，失败只留日志、不阻断主写入 —— 「快照较旧」因此成为
+短暂的同步状态而非长期提示。**客户端未运行、但实时目录仍属于该账号**时，更新器
+先同步实时目录再更新快照：直接启动 Trae 读取的是实时目录，只修快照挡不住启动
+降级；客户端运行中则仍跳过，由客户端自己的保存流程接管。
+桌面端与后台 server 的登录态操作（切换 / 保存 / 补存 / 恢复 / 自动恢复 / 收敛 /
+删除快照 / 迁移包导入 / 旧快照迁移）共用**跨进程互斥**：
+`profiles[_<variant>]/.profile_op_lease.json` 上取**操作系统文件锁**
+（`File::try_lock`；进程死亡锁自动释放，无需 pid 探测或 TTL 接管）；
+锁同进程可重入（引用计数共享同一句柄），拿不到就失败或跳过本轮，
+绝不与另一进程的整目录复制交错。
+封出的信封已于 2026-12-08 真机验证 **E-a 通过**（客户端接受、未登出、
+真实请求正常；见 [`history/trae-snapshot-patch-experiment-2026-12-08.md`](../history/trae-snapshot-patch-experiment-2026-12-08.md)）；
+E-b（客户端到期前自行续期后仍保持登录）为长期观察。
+
+**2026-12-08 评审修订（8 条）**：① 谱系指纹覆盖 **JWT + refresh token**
+（只轮换续期材料也算新代）；② 分类 / 采纳选择 / 事务内复核共用
+`credential_lineage::order_source`（后代不再要求 `exp` 更大；硬会话边界
+OAuth/导入/手动 roots 之间的分叉才判 `divergent`）；③ 续期登记的前驱 =
+**实际发起 exchange 的材料**，采纳/导入/OAuth 登录登记为链根；
+④ 快照提交先原子替换缓存库、最后原子替换 `storage.json`，DB **整组**
+（主库 + WAL + SHM）留档与回滚；⑤ 提交前与复核时比对**完整凭据组指纹**，
+写入前校验目标目录设备身份与账号库绑定配套（无法确认即拒绝）；
+⑥ 采纳事务内按同一代次规则复核，堵住「检查后 OAuth 写入新会话」的窗口。
+
+**2026-12-08 第二轮评审（6 条）**：① **本机导入成套**——`LocalLogin` 携带
+tc 信封里的 refresh token，与 JWT 一起落库，并登记为**独立链根**（不再把被覆盖
+的旧记录冒充前驱）；历史「只导 JWT、保留旧 RT」拼出的混合对由更新器拒绝
+（谱系记录 refresh 指纹，检测「同一 RT 曾与另一个 JWT 成对登记」）；
+② Qoder 客户端与账号库的到期时间比较前统一 `normalize_expiry_ms`
+（客户端导入允许秒值）；③ 跨进程互斥改为 **OS 文件锁**（见上），双进程测试可证；
+④ DB 留档清理按**目录 mtime** 排序并**保护本次刚创建的留档**，回滚失败如实
+上报（不再静默假称「已回滚」）；⑤ Qoder 客户端登录态**读不出来**（Unreadable）
+⇒ 停止联网轮换并报错，只有「明确没有该账号」才继续；⑥ 删除快照 / 迁移包导入 /
+旧快照迁移全部接入同一把进程锁 + 跨进程锁。
 
 | 能力 | WorkBuddy | Trae | Qoder | 统一规则 |
 |:--|:--|:--|:--|:--|

@@ -72,6 +72,9 @@ export const en = {
   "trae.comp.card.chip.snapshotStale": "Older snapshot",
   "trae.comp.card.snapshotStaleTip":
     "The client login snapshot (saved {time}) has older credentials than the account library. This does not mean the current client sign-in is invalid. Switching may require signing in again; check this account's sign-in state in the Trae client and save the login state first.",
+  "trae.comp.card.chip.snapshotDivergent": "Different session",
+  "trae.comp.card.snapshotDivergentTip":
+    "The client login snapshot (saved {time}) and the account library belong to different sign-in sessions, so their order cannot be determined. Switching may require signing in again; check this account's sign-in state in the Trae client and save the login state first.",
   // ---- Cooldown state → user action (single source, see src/lib/trae-cooldown.ts) ----
   "trae.comp.card.cooldown.hint.sessionDead":
     "The upstream invalidated this session (12153). Sign in again; the marker clears itself once the credential changes. You can also use \"Clear cooldown\" in the menu.",
