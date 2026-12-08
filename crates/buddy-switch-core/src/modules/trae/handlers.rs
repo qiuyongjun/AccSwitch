@@ -1853,14 +1853,17 @@ mod tests {
     /// ⇒ 每次跑测试都会在用户桌面上弹出文件管理器窗口。故这里只钉住「Err 必须可读且指名变体」。
     #[test]
     fn open_data_dir_is_structured_unsupported_off_windows() {
-        let dir = std::env::temp_dir().join(format!("trae-opendir-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let _guard = crate::modules::config::HomeOverrideGuard::set(&dir);
+        /* ★ 必须隔离 **APPDATA**（`TempEnv` 同时管 home 与 APPDATA）：
+        `select_data_dir_for` 读的是 APPDATA，只隔离 BUDDY_SWITCH_HOME 时，
+        真机装了 Trae 就会拿到**真实目录**并由 Windows 分支 `spawn explorer` ——
+        每次跑全量测试都会在用户桌面上弹文件管理器（2026-12-08 实报：
+        「经常自动打开 %APPDATA%\\TRAE SOLO CN」）。 */
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
 
         let value = match open_data_dir(TraeVariant::TraeWork) {
             Ok(value) => value,
             Err(error) => {
-                // 「没找到数据目录」是**合法结果**（本机没装 Trae 时必然走到这里）。
+                // 空 APPDATA 下 Windows 必然走到这里（没有任何候选目录）。
                 // 但必须响亮、可读、且点名是哪个变体，不能是空串或 panic。
                 assert!(
                     error.contains("未找到"),
@@ -1874,8 +1877,8 @@ mod tests {
             }
         };
         if cfg!(windows) {
-            // 真装了 Trae 才可能走到这里；能拿到 ok+path 就够（实际打开是宿主副作用）。
-            assert!(value.get("ok").is_some() || value.get("capability").is_some());
+            // 隔离环境下不应再有 Ok（没有真实目录可打开）。
+            panic!("Windows 隔离环境不应拿到可打开的目录：{value}");
         } else {
             assert_eq!(value["capability"], "open_data_dir");
             assert_eq!(value["supportedOn"], "Windows");
