@@ -805,13 +805,18 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
             if (seq !== autoSaveSeqRef.current || autoSaveVariantRef.current !== scope) return;
             toast.success(t("trae.page.accounts.autosaveSaved", { names }));
           }
-          /* 真正的失败才提示；客户端运行中 / 没有变化属于正常跳过，后端不报错。 */
-          for (const message of result.errors ?? []) {
-            if (autoSaveReportedRef.current.has(message)) continue;
-            autoSaveReportedRef.current.add(message);
+          /* 真正的失败才提示；客户端运行中 / 没有变化属于正常跳过，后端不报错。
+             同一轮可能有多条（两条产品线各一条）：**合并成一条**再弹 ——
+             共用 toast id 时逐条弹会互相覆盖，而它们已进过去重集合，
+             用户在本页生命周期内再也看不到前面的原因（审查 P2）。 */
+          const fresh = (result.errors ?? []).filter(
+            (message) => !autoSaveReportedRef.current.has(message),
+          );
+          if (fresh.length > 0) {
+            for (const message of fresh) autoSaveReportedRef.current.add(message);
             toast.warning(t("trae.page.accounts.autosaveFailed"), {
               id: "trae-autosave-failed",
-              description: message,
+              description: fresh.join(t("shared.punct.semicolon")),
             });
           }
         } catch {

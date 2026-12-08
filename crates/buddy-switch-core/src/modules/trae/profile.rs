@@ -6116,4 +6116,71 @@ mod tests {
             None
         );
     }
+
+    /// 完整顺序回归（审查 P2）：本机导入 A → 客户端续期出 B → 后台先采纳 B →
+    /// 自动补存比较 B 与快照 A，必须仍能更新。
+    ///
+    /// 可证伪：把采纳登记改回「链根」⇒ B 与 A（`local-import` 硬根）判 Divergent，
+    /// 断言红；症状是正常续期后快照永远停在 A，切换恢复旧凭据。
+    #[test]
+    fn autosave_updates_after_the_client_renewal_is_adopted_first() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "autosave-adopt-first";
+        let now = chrono::Utc::now().timestamp();
+        let live = platform::detect_data_dir_for(variant).expect("临时 APPDATA 下应能定位目录");
+        let snapshot = paths::profiles_dir_for(variant).join(uid);
+
+        // ① 本机导入 A：快照与账号库都是 A，A 登记为硬根（`local-import`）。
+        seed_login_with_rt(&snapshot, uid, now + 1000, "rt-a");
+        account::save_accounts_for(
+            variant,
+            &account::AccountsFile {
+                accounts: vec![account::RawAccount {
+                    name: "adopt-first".into(),
+                    user_id: Some(uid.into()),
+                    jwt: icube::test_support::bare_jwt(uid, now + 1000),
+                    refresh_token: Some("rt-a".into()),
+                    added_at: None,
+                    updated_at: None,
+                    remark: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        credential_lineage::record_for(
+            variant,
+            uid,
+            &fingerprint_of(uid, now + 1000, "rt-a"),
+            None,
+            "local-import",
+            Some(now + 1000),
+            None,
+        )
+        .unwrap();
+
+        // ② 客户端正常续期出 B（实时目录）。
+        seed_login_with_rt(&live, uid, now + 2000, "rt-b");
+
+        // ③ 后台先把 B 采纳进账号库（续期后的自动同步就走这条事务）。
+        //    直接调事务而不用 `adopt_newest_available_for`：后者会顺带把快照收敛成 B，
+        //    这里要留着一份 A 才能验证「采纳后 B 与 A 的代次关系」。
+        let wrote = account::adopt_snapshot_tokens_for(
+            variant,
+            uid,
+            &icube::test_support::bare_jwt(uid, now + 2000),
+            "rt-b",
+            Some(now + 2000),
+            "live",
+        )
+        .expect("采纳不应报错");
+        assert!(wrote, "B 比 A 新，必须被采纳");
+
+        // ④ 自动补存必须继续更新：B 是 A 的后代，不是独立会话。
+        assert_eq!(
+            autosave_update_reason(variant, uid, &live, Some(&snapshot)),
+            Some("实时凭据是快照的后代")
+        );
+    }
 }

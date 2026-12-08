@@ -3559,17 +3559,24 @@ pub(crate) fn adopt_snapshot_tokens_for(
         if order != crate::modules::trae::credential_lineage::SourceOrder::Newer {
             return Ok(false);
         }
+        let previous_jwt = target.jwt.clone();
+        let previous_refresh = target.refresh_token.clone();
         target.jwt = new_jwt.to_string();
         if !refresh_token.trim().is_empty() {
             target.refresh_token = Some(refresh_token.to_string());
         }
         target.updated_at = Some(store::now_iso());
         save_accounts_for(variant, &accounts)?;
-        // 采纳不是血缘续期：登记为链根（外来材料的父节点不可知）。
+        // ★ 采纳是**账号库被推进**，不是新会话的起点：把被替换的那一代登记为前驱。
+        //   登记成链根会让下一轮比较把「客户端续期出的后代」判成独立会话
+        //   （Divergent），自动补存于是不敢更新快照 —— 本机导入 + 客户端续期
+        //   这条正常路径会退化成「快照永远落后」（审查 P2）。
+        //   真正独立的会话在上面的 `Newer` 复核里已被拒绝（Divergent 不写库），
+        //   不会走到这里，因此保护不受影响。
         record_credential_generation(
             variant,
             user_id,
-            None,
+            Some((&previous_jwt, previous_refresh.as_deref())),
             new_jwt,
             (!refresh_token.trim().is_empty()).then_some(refresh_token),
             source,
