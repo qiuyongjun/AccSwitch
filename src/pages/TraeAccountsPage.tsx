@@ -69,7 +69,7 @@ import {
 } from "@/components/trae-account-card";
 import { isExpiryUrgent, summarizeExpiry } from "@/lib/credit-expiry";
 import { REFRESH_DONE_LABEL, useAccountRefreshBusy, type AccountRefreshKind } from "@/lib/account-refresh";
-import { mapWithConcurrency } from "@/lib/concurrency";
+import { useBatchTask } from "@/lib/use-batch-task";
 import { useSwitchProgress, waitForClientRunning } from "@/lib/switch-progress";
 import { TraeExportAccountsDialog } from "@/components/trae-export-accounts-dialog";
 import { TraeImportAccountsDialog } from "@/components/trae-import-accounts-dialog";
@@ -611,17 +611,25 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   const [batchBusy, setBatchBusy] = useState(false);
   /** 批量续期凭据进行中（与 `batchBusy` 分开：批量条要单独给「续期凭据」转圈）。 */
   const [renewBusy, setRenewBusy] = useState(false);
-  /** 当前批次的协作式中止句柄与进度（只对逐账号循环的动作有意义）。 */
-  const batchAbortRef = useRef<AbortController | null>(null);
   /** 当前签到任务 id（协作式取消用；`null` = 没有在跑的签到）。 */
   const checkinTaskIdRef = useRef<string | null>(null);
-  /** 统一取消入口：签到走任务 id（后端逐账号检查），逐账号循环走 AbortController。 */
+  /**
+   * 逐账号循环的批量任务（并发 3 + 间隔 150ms，本仓唯一执行器）。
+   *
+   * 取消、进度与卸载收尾由控制器统一处理；页面不再各自持有 `AbortController`。
+   */
+  const batchTask = useBatchTask();
+  /** 后端批签到任务的进度（事件驱动，与逐账号循环的进度分开，互不覆盖）。 */
+  const [checkinProgress, setCheckinProgress] = useState<{ done: number; total: number } | null>(
+    null,
+  );
+  const batchProgress = batchTask.progress ?? checkinProgress;
+  /** 统一取消入口：签到走任务 id（后端逐账号检查），逐账号循环走控制器。 */
   function cancelBatch() {
     const taskId = checkinTaskIdRef.current;
     if (taskId) void api.traeCheckinCancel(taskId);
-    batchAbortRef.current?.abort();
+    batchTask.cancel();
   }
-  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   /**
    * 组件是否仍挂载（切换产品线即卸载）。
    *
@@ -636,7 +644,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
       /* 卸载（切产品线）：中止尚未开始的逐账号任务，并取消后端批签到任务。 */
       const taskId = checkinTaskIdRef.current;
       if (taskId) void api.traeCheckinCancel(taskId);
-      batchAbortRef.current?.abort();
+      batchTask.cancel();
     };
   }, []);
   /**
@@ -858,9 +866,9 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
           setProgress(payload);
           /* 批量条进度只跟**当前任务**的事件走；单账号签到（无 taskId）只更新结果面板。 */
           if (!payload.taskId || payload.taskId !== currentTask) return;
-          if (payload.type === "start") setBatchProgress({ done: 0, total: payload.total });
+          if (payload.type === "start") setCheckinProgress({ done: 0, total: payload.total });
           else if (payload.type === "account") {
-            setBatchProgress((prev) => (prev ? { done: payload.index, total: prev.total } : prev));
+            setCheckinProgress((prev) => (prev ? { done: payload.index, total: prev.total } : prev));
           }
         });
       } catch {
@@ -1547,7 +1555,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     /* ★ 任务 id + 进度：签到是后端一次批处理，取消走 traeCheckinCancel(taskId)（只拦未开始项）。 */
     const taskId = `trae-checkin-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     checkinTaskIdRef.current = taskId;
-    setBatchProgress({ done: 0, total: targets.length });
+    setCheckinProgress({ done: 0, total: targets.length });
     try {
       const result = await api.traeCheckin({
         scope: "selected",
@@ -1608,29 +1616,8 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
       if (aliveRef.current) toast.error(t("trae.page.accounts.actionFailed", { label }), { description: api.asError(e) });
     } finally {
       checkinTaskIdRef.current = null;
-      setBatchProgress(null);
+      setCheckinProgress(null);
       setBatchBusy(false);
-    }
-  }
-
-  /**
-   * 批量执行器（与 WorkBuddy / Qoder **同一档位**：并发 3 + 间隔 150ms）。
-   * 返回与入参同序同长；被取消而没跑的项是 `undefined`（缺席 ≠ 失败）。
-   */
-  async function runBatch<T, R>(targets: T[], worker: (item: T) => Promise<R>): Promise<(R | undefined)[]> {
-    const controller = new AbortController();
-    batchAbortRef.current = controller;
-    setBatchProgress({ done: 0, total: targets.length });
-    try {
-      return await mapWithConcurrency(targets, worker, {
-        concurrency: 3,
-        gapMs: 150,
-        signal: controller.signal,
-        onProgress: (done, total) => setBatchProgress({ done, total }),
-      });
-    } finally {
-      batchAbortRef.current = null;
-      setBatchProgress(null);
     }
   }
 
@@ -1647,7 +1634,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     setBatchBusy(true);
     const label = t("trae.page.accounts.actionRefreshCredits");
     try {
-      const outcomes = await runBatch(targets, async (account) => {
+      const outcomes = await batchTask.run(targets, async (account) => {
         try {
           await api.traeRefreshCredits(account.userId, variant);
           return true;
@@ -1725,7 +1712,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     setRenewBusy(true);
     const label = t("trae.page.accounts.actionRefreshJwt");
     try {
-      const outcomes = await runBatch(targets, async (account) => {
+      const outcomes = await batchTask.run(targets, async (account) => {
         try {
           await api.traeRefreshJwt(account.userId, variant);
           return true;

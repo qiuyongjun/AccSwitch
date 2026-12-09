@@ -168,6 +168,15 @@ export function createSuite(name) {
       return this;
     },
     /**
+     * 匹配 `only` 的场景数。
+     *
+     * 入口用它在**导入后、执行前**跳过无关套件：既避免打印空标题，也让
+     * `--only` 的单场景复现不出现「别的套件没有匹配场景」这种噪声失败。
+     */
+    matchCount(only) {
+      return only ? cases.filter((item) => item.title.includes(only)).length : cases.length;
+    },
+    /**
      * 依次执行。
      *
      * @param {{ only?: string }} [options] `only` 为场景名子串，便于单独复现一条。
@@ -177,7 +186,8 @@ export function createSuite(name) {
       const picked = only ? cases.filter((item) => item.title.includes(only)) : cases;
       assert.ok(
         picked.length > 0,
-        `suite「${name}」没有匹配的场景${only ? `（--only ${only}）` : ""}`,
+        `suite「${name}」没有匹配的场景${only ? `（--only ${only}）` : ""}；` +
+          `已有：${cases.map((item) => item.title).join(" / ")}`,
       );
 
       let failed = 0;

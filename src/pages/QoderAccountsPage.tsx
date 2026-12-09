@@ -116,7 +116,7 @@ import {
   type CachedQoderCredit,
 } from "@/lib/credit-cache";
 import { REFRESH_DONE_LABEL, useAccountRefreshBusy, type AccountRefreshKind } from "@/lib/account-refresh";
-import { mapWithConcurrency } from "@/lib/concurrency";
+import { useBatchTask } from "@/lib/use-batch-task";
 import { useT } from "@/lib/i18n";
 import { platformDescriptor, platformOfPath, type Product } from "@/lib/platforms/registry";
 import { scopeOf, type Scope } from "@/lib/scope";
@@ -353,7 +353,7 @@ function QoderAccountsPanel({
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
-      batchAbortRef.current?.abort();
+      batchTask.cancel();
     };
   }, []);
 
@@ -969,35 +969,17 @@ function QoderAccountsPanel({
    */
   const BATCH_CONCURRENCY = 3;
   const BATCH_GAP_MS = 150;
-  /** 当前批次的协作式中止句柄（`null` = 没有在跑的批次）。 */
-  const batchAbortRef = useRef<AbortController | null>(null);
-  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
+  /**
+   * 逐账号循环的批量任务（并发 3 + 间隔 150ms，本仓唯一执行器）。
+   *
+   * 取消、进度与卸载收尾由控制器统一处理；页面不再各自持有 `AbortController`。
+   */
+  const batchTask = useBatchTask({ concurrency: BATCH_CONCURRENCY, gapMs: BATCH_GAP_MS });
+  const batchProgress = batchTask.progress;
 
   /** 中止当前批次：只拦**尚未开始**的账号，在途请求会跑完（协作式）。 */
   function cancelBatch() {
-    batchAbortRef.current?.abort();
-  }
-
-  /**
-   * 跑一批逐账号任务，带进度与协作式取消。
-   *
-   * 返回与入参**同序同长**；被取消而没跑的项是 `undefined`（缺席 ≠ 失败）。
-   */
-  async function runBatch<T, R>(targets: T[], worker: (item: T) => Promise<R>): Promise<(R | undefined)[]> {
-    const controller = new AbortController();
-    batchAbortRef.current = controller;
-    setBatchProgress({ done: 0, total: targets.length });
-    try {
-      return await mapWithConcurrency(targets, worker, {
-        concurrency: BATCH_CONCURRENCY,
-        gapMs: BATCH_GAP_MS,
-        signal: controller.signal,
-        onProgress: (done, total) => setBatchProgress({ done, total }),
-      });
-    } finally {
-      batchAbortRef.current = null;
-      setBatchProgress(null);
-    }
+    batchTask.cancel();
   }
 
   /**
@@ -1040,7 +1022,7 @@ function QoderAccountsPanel({
     try {
       const outcomes =
         runnable.length > 0
-          ? await runBatch(runnable, async (account) => {
+          ? await batchTask.run(runnable, async (account) => {
               try {
                 return { result: await api.qoderCheckinClaim(scope, account.uid) };
               } catch (e) {
@@ -1243,7 +1225,7 @@ function QoderAccountsPanel({
     setBusy(true);
     setRenewBusy(true);
     try {
-      const outcomes = await runBatch(targets, async (account) => {
+      const outcomes = await batchTask.run(targets, async (account) => {
         try {
           await renewAccount(account.uid);
           return true;

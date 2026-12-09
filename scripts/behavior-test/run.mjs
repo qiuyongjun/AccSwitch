@@ -55,10 +55,18 @@ async function main() {
       throw new Error(`${file} 未默认导出 createSuite(...) 的结果`);
     }
 
+    // 全局 `--only` 下跳过没有命中场景的套件：否则它会以「没有匹配的场景」
+    // 先失败，掩盖真正命中的那条。
+    if (only && suite.matchCount(only) === 0) continue;
+
     console.log(`\n[${suite.name}] ${file}`);
     const result = await suite.run({ only });
     total += result.total;
     failed += result.failed;
+  }
+
+  if (only && total === 0) {
+    throw new Error(`没有匹配的场景：--only ${only}`);
   }
 
   console.log(

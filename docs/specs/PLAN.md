@@ -2333,7 +2333,7 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 
 ## 9. 工程收敛实施计划（2026-12-09）
 
-> 状态：实施中（E01–E02 已交付，E03–E10 待实施）。
+> 状态：实施中（E01–E03 已交付，E04–E10 待实施）。
 > 目标：保持现有业务效果和接口兼容，降低维护成本，提高回归质量与排障效率。
 > 交付方式：不走 PR，按 §9.2 的提交批次逐次落到开发分支，每次提交独立可回退。
 > 本轮审查发现的缺陷由当前修复任务处理；以下新增文件、命令及接口均为拟新增。
@@ -2425,13 +2425,17 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 
 **接口**：`createBatchTaskController({ concurrency, gapMs, onProgress })` 提供 `run(targets, worker) / cancel() / dispose()`；`useBatchTask` 提供 `progress / run / cancel`。
 
-**取消语义**：用**批次令牌**（每次 `run` 递增序号）而不是 `AbortController`——worker 由平台传入，未必接受 signal，控制器无法真正中止在途请求。取消只把令牌置旧：未开始项不再启动，在途 Promise 照常完成但结果按令牌丢弃；`dispose()` = `cancel()` + 永久禁止写回。这是“卸载后不更新 React 状态”唯一可靠的实现方式。
+**取消语义**：用**批次令牌**（每次 `run` 递增序号）决定「谁能写进度」，底层仍把 `AbortController.signal` 交给 `mapWithConcurrency` 做协作式中止。worker 由平台传入、未必接受 signal，因此不能指望它中止在途请求：取消只让**未开始项不再启动**，在途请求照常跑完且**结果保留在返回数组里**——它们已经产生副作用（签到已领取、凭据已续期），改记 `undefined` 会让页面报「未处理」并在重试时重复执行。令牌只作废旧批次的**进度写回与收尾**；`dispose()` = 作废令牌 + 中止 + 永久禁止写回。这是「卸载后不更新 React 状态」唯一可靠的实现方式。
+
+**进度来源**：控制器的进度只覆盖**逐账号循环**。Trae 的批签到是后端任务（`trae-checkin-progress` 事件驱动），其进度留在页面的 `checkinProgress`，与循环进度按「循环优先」合并展示——两套来源写同一个 state 会互相清空（旧实现的真实缺陷）。
 
 **步骤与边界**：先验证控制器，再迁移两个执行外壳；保留页面忙态守卫。控制器只管理生命周期，平台继续负责成败分类、提示和重试目标。WorkBuddy 待试点稳定后逐动作接入。
 
 **验收**：并发 3、间隔 150ms 保持原值；结果同序同长、未开始项为 undefined；取消仅停止未开始项；旧批次不清掉新批次进度；卸载后不更新 React 状态；原有结果数量和重试集合保持一致。
 
 **入口**：`check:behavior -- --suite batch-task`、`check:hooks`、`check:scope`；使用可控时钟，避免真实等待多轮定时器。
+
+> **实施记录（2026-12-09）**：`batch-task.test.mjs` 共 5 个场景（并发上限与顺序、取消只拦未开始、旧批次不清新进度、dispose 后静默、150ms 间隔走定时器）。已做变异验证：去掉 `finally` 里的令牌判断后「旧批次不清新进度」按预期变红。两页的 `AbortController / runBatch / cancelBatch` 已删除，页面只保留忙态守卫与结果判定。
 
 ### 9.6 E04：读命令类型契约
 
