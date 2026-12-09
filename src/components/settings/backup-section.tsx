@@ -27,7 +27,7 @@
  * 的三方一致性多一处风险）。若后续补齐写文件命令，只需替换 `doExport` 的落地方式。
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Download,
@@ -216,6 +216,19 @@ export function BackupSection() {
    * 看到的就是错的「会改什么」。序号只让**最后一次**请求落地。
    */
   const previewSeq = useRef(0);
+  /**
+   * 这份预览是**按哪一份选择**算出来的。
+   *
+   * 用户先只勾账号看预览、再勾网关，屏幕上的计数属于旧选择；而 `runImport` 用的是
+   * 最新选择 —— 不使旧预览失效，就会「预览没看过网关、导入却覆盖了网关配置」。
+   */
+  const [previewFor, setPreviewFor] = useState("");
+  const selectionKey = useMemo(
+    () => JSON.stringify(buildSelectionState()),
+    [buildSelectionState],
+  );
+  const conflictRef = useRef(conflict);
+  conflictRef.current = conflict;
 
   /* ★ 卸载（关弹框）后，在飞的预览请求**一律作废**（2026-12-05 安全审计 P2）。
    *
@@ -358,7 +371,11 @@ export function BackupSection() {
     fileInputRef.current?.click();
   }
 
-  function runPreview(text: string, policy = conflict) {
+  function runPreview(
+    text: string,
+    policy = conflict,
+    key: string = selectionKey,
+  ) {
     const sequence = ++previewSeq.current;
     setReading(true);
     setPreviewError("");
@@ -368,6 +385,7 @@ export function BackupSection() {
         // 已被更新的预览请求取代（切了策略 / 又选了文件）⇒ 丢弃这份。
         if (sequence !== previewSeq.current) return;
         setPreview(res);
+        setPreviewFor(key);
       })
       .catch((e) => {
         if (sequence !== previewSeq.current) return;
@@ -416,10 +434,24 @@ export function BackupSection() {
     if (text) runPreview(text, policy);
   }
 
+  /* 导入范围变化 ⇒ 旧预览立即失效并自动重检。
+     否则「先只勾账号、再勾网关」时屏幕仍是旧计数，而导入用的是新选择 ——
+     用户会覆盖掉一份从未预览过的配置。取消损坏分区后也在这里自动恢复预览。 */
+  useEffect(() => {
+    if (!fileTextRef.current) return;
+    setPreview(null);
+    runPreview(fileTextRef.current, conflictRef.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在选择变化时重检
+  }, [selectionKey]);
+
+  /** 预览与当前选择不一致（含「正在重算、旧值还没清掉」的那一帧）⇒ 不许导入。 */
+  const previewStale = preview !== null && previewFor !== selectionKey;
+
   async function runImport() {
     const text = fileTextRef.current;
     // ★ `reading`：预览仍在重算（刚切了策略）⇒ 屏幕上的计数属于旧策略，不能开始写入。
-    if (!text || pending || reading) return;
+    //   `previewStale`：选择变了但新预览还没落地 ⇒ 同理。
+    if (!text || pending || reading || previewStale) return;
     setPending(true);
     setImportError("");
     try {
@@ -712,8 +744,8 @@ export function BackupSection() {
               onCancel={cancelPreview}
               onRun={() => void runImport()}
               pending={pending}
-              /* 预览重算中：卡片上的计数属于**上一个**策略 ⇒ 暂时不许开始导入。 */
-              recalculating={reading}
+              /* 预览重算中 / 选择已变但新预览未落地：卡片上的计数都不属于当前范围 ⇒ 不许导入。 */
+              recalculating={reading || previewStale}
             />
           ) : (
             <>
