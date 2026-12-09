@@ -1,0 +1,176 @@
+{
+  "schema": 1,
+  "recordedAt": "2026-12-09T04:00:38.776Z",
+  "commit": "f893bf98",
+  "mode": "webui-production-build + cdp-api-interception",
+  "note": "仅前端渲染与请求编排；不含 Tauri IPC、Rust 侧耗时与真实上游",
+  "url": "http://localhost:4173/s/qoder-cn/accounts",
+  "viewport": {
+    "width": 1440,
+    "height": 980
+  },
+  "runs": 3,
+  "settleMs": 900,
+  "platform": "win32",
+  "node": "v22.23.4",
+  "browser": "Edg/158.0.4370.61",
+  "unknownApi": [
+    "/api/accounts/list",
+    "/api/trae/profiles",
+    "/api/trae/variants"
+  ],
+  "samples": [
+    {
+      "count": 10,
+      "run": 1,
+      "fcp": 264,
+      "lcp": 536,
+      "dcl": 111,
+      "load": 113,
+      "bodyText": 1583,
+      "rendered": 10,
+      "heapMb": 7.6,
+      "apiRequests": 14,
+      "consoleErrors": 0,
+      "firstErrors": []
+    },
+    {
+      "count": 10,
+      "run": 2,
+      "fcp": 232,
+      "lcp": 480,
+      "dcl": 113,
+      "load": 115,
+      "bodyText": 1583,
+      "rendered": 10,
+      "heapMb": 7.6,
+      "apiRequests": 14,
+      "consoleErrors": 0,
+      "firstErrors": []
+    },
+    {
+      "count": 10,
+      "run": 3,
+      "fcp": 188,
+      "lcp": 448,
+      "dcl": 93,
+      "load": 94,
+      "bodyText": 1583,
+      "rendered": 10,
+      "heapMb": 7.5,
+      "apiRequests": 14,
+      "consoleErrors": 0,
+      "firstErrors": []
+    },
+    {
+      "count": 50,
+      "run": 1,
+      "fcp": 188,
+      "lcp": 472,
+      "dcl": 96,
+      "load": 97,
+      "bodyText": 6633,
+      "rendered": 50,
+      "heapMb": 15.3,
+      "apiRequests": 14,
+      "consoleErrors": 0,
+      "firstErrors": []
+    },
+    {
+      "count": 50,
+      "run": 2,
+      "fcp": 192,
+      "lcp": 488,
+      "dcl": 97,
+      "load": 98,
+      "bodyText": 6633,
+      "rendered": 50,
+      "heapMb": 15.3,
+      "apiRequests": 14,
+      "consoleErrors": 0,
+      "firstErrors": []
+    },
+    {
+      "count": 50,
+      "run": 3,
+      "fcp": 196,
+      "lcp": 476,
+      "dcl": 104,
+      "load": 106,
+      "bodyText": 6633,
+      "rendered": 50,
+      "heapMb": 15.3,
+      "apiRequests": 14,
+      "consoleErrors": 0,
+      "firstErrors": []
+    },
+    {
+      "count": 100,
+      "run": 1,
+      "fcp": 188,
+      "lcp": 532,
+      "dcl": 91,
+      "load": 92,
+      "bodyText": 12946,
+      "rendered": 100,
+      "heapMb": 24.8,
+      "apiRequests": 14,
+      "consoleErrors": 0,
+      "firstErrors": []
+    },
+    {
+      "count": 100,
+      "run": 2,
+      "fcp": 240,
+      "lcp": 508,
+      "dcl": 131,
+      "load": 132,
+      "bodyText": 12946,
+      "rendered": 100,
+      "heapMb": 24.9,
+      "apiRequests": 14,
+      "consoleErrors": 0,
+      "firstErrors": []
+    },
+    {
+      "count": 100,
+      "run": 3,
+      "fcp": 292,
+      "lcp": 644,
+      "dcl": 138,
+      "load": 141,
+      "bodyText": 12946,
+      "rendered": 100,
+      "heapMb": 24.9,
+      "apiRequests": 14,
+      "consoleErrors": 0,
+      "firstErrors": []
+    }
+  ],
+  "medians": {
+    "10": {
+      "fcp": 232,
+      "dcl": 111,
+      "lcp": 480,
+      "apiRequests": 14,
+      "heapMb": 7.6,
+      "rendered": 10
+    },
+    "50": {
+      "fcp": 192,
+      "dcl": 97,
+      "lcp": 476,
+      "apiRequests": 14,
+      "heapMb": 15.3,
+      "rendered": 50
+    },
+    "100": {
+      "fcp": 240,
+      "dcl": 131,
+      "lcp": 532,
+      "apiRequests": 14,
+      "heapMb": 24.9,
+      "rendered": 100
+    }
+  }
+}

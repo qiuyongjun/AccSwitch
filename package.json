@@ -19,6 +19,7 @@
     "check:pages-base": "node scripts/check-pages-base.cjs",
     "check:probe-store": "node scripts/probe-store-test/probe-store.test.mjs",
     "check:behavior": "node scripts/behavior-test/run.mjs",
+    "perf:accounts": "node scripts/perf/account-page-baseline.mjs",
     "check:rust": "cargo check --workspace --all-targets",
     "verify": "npm run build && npm run check:rust",
     "build": "tsc && npm run check:api && npm run check:api-types && npm run check:docker && npm run check:store-selectors && npm run check:hooks && npm run check:scope && npm run check:npm-platforms && npm run check:pages-base && npm run check:probe-store && npm run check:behavior && vite build",

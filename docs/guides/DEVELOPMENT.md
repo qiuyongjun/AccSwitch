@@ -214,15 +214,43 @@ docs/
 
 ```bash
 npm run check:api              # 前端 API 契约 ↔ 后端一致（routes / call / server / invoke 四个面）
+npm run check:api-types        # 已迁移命令的类型契约（负例靠 @ts-expect-error 钉住）
+npm run check:behavior         # 行为套件（真实模块 + 可控 Promise / 时钟）
 npm run check:store-selectors  # zustand 选择器
 npm run check:scope            # 作用域注册表 + 原型行为对照
 npm run check:npm-platforms    # npm 平台包与 CI 矩阵一致
 npx tsc --noEmit               # 前端类型
 ```
 
-`npm run build` 会按顺序把前四个门禁串起来再 `vite build`。**改任何命令面（新增/改名）必须跑 `check:api`** —— 新增一条命令要同步四处：`src/lib/api.ts` 的 `ROUTES` + `call()`、`src-tauri/src/lib.rs` 的 `generate_handler!`、`src-tauri/src/commands.rs`、`crates/buddy-switch-server/src/api.rs` 的 `.route`。
+`npm run build` 会按顺序把上述门禁串起来再 `vite build`。**改任何命令面（新增/改名）必须跑 `check:api`** —— 新增一条命令要同步四处：`src/lib/api.ts` 的 `ROUTES` + `call()`、`src-tauri/src/lib.rs` 的 `generate_handler!`、`src-tauri/src/commands.rs`、`crates/buddy-switch-server/src/api.rs` 的 `.route`。
 
 > Rust 侧：`cargo check --workspace` 能跑且包含 `src-tauri`；但 `cargo test --workspace` **必失败**（`src-tauri` 在测试配置下编不过），测试一律用 `-p` 排除它。cargo 必须串行（`-j 1`）并建议 `CARGO_INCREMENTAL=0`，否则并发写同一 target 会坏增量缓存并触发 rustc ICE。
+
+## 账号页性能采样（E08）
+
+`npm run perf:accounts` 用**生产构建 + 无头 Chromium** 测账号页的前端渲染：`/api/*` 由
+`scripts/perf/account-fixtures.mjs` 的合成数据拦截返回，账号数固定为 10 / 50 / 100。
+
+```bash
+# 1) 构建到临时目录（不碰 dist，避免触发批量删除护栏）
+npx vite build --outDir "%TEMP%/acc-perf-dist"
+# 2) 起预览服务（保持运行）
+npx vite preview --outDir "%TEMP%/acc-perf-dist" --port 4173 --strictPort
+# 3) 采样（Chrome 缺失时自动用 Edge；也可 --browser 指定）
+npm run perf:accounts -- --counts 10,50,100 --runs 3 \
+  --out scripts/perf/baselines/qoder-accounts-<日期>.json
+```
+
+口径与读法：
+
+- **只测前端**：不含 Tauri IPC、Rust 侧耗时与真实上游；别把这里的数字当「客户端启动速度」。
+- `rendered` 必须等于账号数。小于账号数说明页面停在空态 / 错误态，那次采样作废。
+- 堆占用在测量前强制 `gc()`；跨账号数比较才有意义。
+- 记录里有 commit / 模式 / 平台 / 浏览器版本 / 原始样本，复测时**同一台机器、同一构建方式**才可比。
+- 交互场景（返回账号页、切区、搜索排序、一键刷新）暂为手工采样：用同一份合成数据操作，
+  记录同样字段并标注 `tauri 手工采样`，**不得与 webui 自动采样混排**。
+
+基线示例：[`scripts/perf/baselines/qoder-accounts-2026-12-09.json`](../../scripts/perf/baselines/qoder-accounts-2026-12-09.json)。
 
 ## 隐私注意事项
 
