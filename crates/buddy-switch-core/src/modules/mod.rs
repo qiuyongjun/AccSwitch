@@ -1,4 +1,6 @@
 pub mod account;
+// 账号写操作的跨宿主服务层（E06）：桌面端与 webui 共用一份备注逻辑。
+pub mod account_service;
 // 账号库「读 → 改 → 写」的事务边界（进程内互斥 + 跨进程乐观校验）—— Qoder / Trae 共用。
 // 放在 `account` 之后、`activity` 之前：它只依赖 std，被各账号模块引用。
 pub mod accounts_txn;
