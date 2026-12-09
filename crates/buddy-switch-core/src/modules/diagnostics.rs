@@ -186,7 +186,7 @@ const MAX_ERROR_TOTAL_CHARS: usize = 1_600;
 /// 的产物，与运行日志「本机保留全路径」的规则相反。
 fn recent_errors() -> Value {
     let snapshot = runtime_log::read(&json!({ "level": "error", "limit": MAX_ERROR_LINES }));
-    let home = dirs::home_dir();
+    let roots = sanitize_roots();
     let mut lines: Vec<Value> = Vec::new();
     let mut used = 0usize;
 
@@ -201,7 +201,7 @@ fn recent_errors() -> Value {
         if message.is_empty() {
             continue;
         }
-        let line = sanitize_error_line(scope, message, home.as_deref());
+        let line = sanitize_error_line(scope, message, &roots);
         if line.is_empty() {
             continue;
         }
@@ -216,25 +216,47 @@ fn recent_errors() -> Value {
     json!({ "available": true, "count": lines.len(), "lines": lines })
 }
 
-/// 单行脱敏 + 截断：去掉换行、把家目录替换为 `~`、限制字符数。
-fn sanitize_error_line(scope: &str, message: &str, home: Option<&std::path::Path>) -> String {
+/// 诊断包里需要抹掉的路径根：系统家目录、工具家目录（`BUDDY_SWITCH_HOME`）、
+/// 实际数据目录。后者可能是 `D:\CustomerA\portable`，不在系统家目录下。
+fn sanitize_roots() -> Vec<std::path::PathBuf> {
+    let mut roots = vec![
+        config::home_dir(),
+        config::store_dir(),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home);
+    }
+    roots.retain(|path| !path.as_os_str().is_empty());
+    // 长路径先替换：先抹 `…/portable` 才不会留下 `D:\…` 残片。
+    roots.sort_by_key(|path| std::cmp::Reverse(path.as_os_str().len()));
+    roots.dedup();
+    roots
+}
+
+/// 单行脱敏 + 截断：去掉换行、把路径根替换为 `~`、限制字符数。
+fn sanitize_error_line(
+    scope: &str,
+    message: &str,
+    roots: &[std::path::PathBuf],
+) -> String {
     let mut text = message.replace(['\r', '\n'], " ");
-    if let Some(home) = home {
-        let raw = home.to_string_lossy();
+    for root in roots {
+        let raw = root.to_string_lossy();
         let base = raw.trim_end_matches(['/', '\\']);
-        if !base.is_empty() {
-            // 家目录在日志里可能以 `/` 或 `\` 出现：`BUDDY_SWITCH_HOME` 可以指向
-            // `C:/Users/Alice/portable`，而错误文案可能来自另一条路径拼接。三种写法都替换。
-            let mut variants = vec![
-                base.to_string(),
-                base.replace('\\', "/"),
-                base.replace('/', "\\"),
-            ];
-            variants.sort();
-            variants.dedup();
-            for variant in variants {
-                text = text.replace(&variant, "~");
-            }
+        if base.is_empty() {
+            continue;
+        }
+        // 同一路径可能以 `/` 或 `\` 出现（`BUDDY_SWITCH_HOME` 可写 `D:/CustomerA/...`），
+        // 三种写法都替换。
+        let mut variants = vec![
+            base.to_string(),
+            base.replace('\\', "/"),
+            base.replace('/', "\\"),
+        ];
+        variants.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        variants.dedup();
+        for variant in variants {
+            text = text.replace(&variant, "~");
         }
     }
     let scope = scope.trim();
@@ -294,29 +316,64 @@ mod tests {
         );
     }
 
-    /// 错误摘要：家目录必须替换成 `~`，且单行有界、无换行。
+    /// 错误摘要：所有路径根（系统家目录 + 自定义数据目录）都必须替换成 `~`，
+    /// 且单行有界、无换行。
     #[test]
     fn error_summary_strips_home_and_is_bounded() {
-        let home = std::path::Path::new(r"C:\Users\perf-user");
-        let mixed = home.display().to_string().replace('\\', "/");
+        let system = std::path::Path::new(r"C:\Users\perf-user");
+        let portable = std::path::Path::new(r"D:\CustomerA\portable");
+        let forward = system.display().to_string().replace('\\', "/");
         let message = format!(
-            r"失败于 {}\.buddy-switch\logs\a.log 与 {}/.buddy-switch：{}",
-            home.display(),
-            mixed,
+            r"失败于 {}\.buddy-switch 与 {}/.buddy-switch 与 {}\logs：{}",
+            system.display(),
+            forward,
+            portable.display(),
             "x".repeat(500)
         );
 
-        let line = sanitize_error_line("switch", &message, Some(home));
+        let line = sanitize_error_line(
+            "switch",
+            &message,
+            &[portable.to_path_buf(), system.to_path_buf()],
+        );
         assert!(
             !line.contains("perf-user"),
             "诊断包不得出现用户名 / 家目录：{line}"
         );
-        assert!(line.contains('~'), "家目录应被替换成 ~：{line}");
+        assert!(
+            !line.contains("CustomerA"),
+            "BUDDY_SWITCH_HOME 指向的自定义目录也必须脱敏：{line}"
+        );
+        assert!(line.contains('~'), "路径根应被替换成 ~：{line}");
         assert!(
             line.chars().count() <= MAX_ERROR_LINE_CHARS + 1,
             "单行应有界（含省略号）"
         );
         assert!(!line.contains('\n'), "摘要是逐行格式，不得含换行");
+    }
+
+    /// 路径根集合必须包含**配置的数据目录**，而不只是系统家目录。
+    ///
+    /// 反例（改坏会红）：`sanitize_roots` 只取 `dirs::home_dir()` ⇒
+    /// `BUDDY_SWITCH_HOME=D:\CustomerA\portable` 时，该目录下的错误路径不会被抹掉。
+    #[test]
+    fn sanitize_roots_include_configured_data_dir() {
+        let dir = tempfile::Builder::new()
+            .prefix("buddy-switch-diagnostics-roots-")
+            .tempdir()
+            .expect("建临时目录");
+        // `HomeOverrideGuard::set()` 内部已经持有 env 锁，外面不要再 `env_lock()`（会自锁）。
+        let _guard = crate::modules::config::HomeOverrideGuard::set(dir.path());
+
+        let roots = sanitize_roots();
+        assert!(
+            roots.contains(&crate::modules::config::home_dir()),
+            "必须包含 BUDDY_SWITCH_HOME：{roots:?}"
+        );
+        assert!(
+            roots.contains(&crate::modules::config::store_dir()),
+            "必须包含实际数据目录：{roots:?}"
+        );
     }
 
     /// 剥离是**递归**的：嵌套在数组 / 对象里的凭据同样拿不到。
