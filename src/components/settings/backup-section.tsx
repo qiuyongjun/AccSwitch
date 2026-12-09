@@ -27,7 +27,7 @@
  * 的三方一致性多一处风险）。若后续补齐写文件命令，只需替换 `doExport` 的落地方式。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Download,
@@ -68,6 +68,8 @@ import {
   estimateBackup,
   hasAnySelection,
   scopeCheckState,
+  selectionFingerprint,
+  selectionStateFingerprint,
   type BackupPart,
   type ScopeStat,
   type ScopeStats,
@@ -223,10 +225,12 @@ export function BackupSection() {
    * 最新选择 —— 不使旧预览失效，就会「预览没看过网关、导入却覆盖了网关配置」。
    */
   const [previewFor, setPreviewFor] = useState("");
-  const selectionKey = useMemo(
-    () => JSON.stringify(buildSelectionState()),
-    [buildSelectionState],
-  );
+  /* ★ 指纹必须由**实际勾选**推导（2026-12-09 复核 P2）。
+     此前写成 `useMemo(() => JSON.stringify(buildSelectionState()), [buildSelectionState])`：
+     `selectionState` 是 zustand 中固定不变的函数引用 ⇒ 勾选变化不会触发重算，指纹恒定，
+     重检 effect 不跑、`previewStale` 恒假 —— 「先只勾账号预览、再勾网关」仍能导入。
+     纯序列化随渲染重算，从根上没有可写错的依赖。 */
+  const selectionKey = selectionFingerprint(selection);
   const conflictRef = useRef(conflict);
   conflictRef.current = conflict;
 
@@ -371,16 +375,17 @@ export function BackupSection() {
     fileInputRef.current?.click();
   }
 
-  function runPreview(
-    text: string,
-    policy = conflict,
-    key: string = selectionKey,
-  ) {
+  function runPreview(text: string, policy = conflict) {
     const sequence = ++previewSeq.current;
+    /* ★ 请求参数与指纹必须来自**同一份快照**（2026-12-09 复核 P2）。
+       文件读取期间改了勾选时，请求若带最新选择、指纹却仍是读取开始时的旧值，
+       响应回来后会永远被判过期（一直「重算中」、导入禁用）。 */
+    const snapshot = buildSelectionState();
+    const key = selectionStateFingerprint(snapshot);
     setReading(true);
     setPreviewError("");
     api
-      .previewImportBackup(text, policy, buildSelectionState())
+      .previewImportBackup(text, policy, snapshot)
       .then((res) => {
         // 已被更新的预览请求取代（切了策略 / 又选了文件）⇒ 丢弃这份。
         if (sequence !== previewSeq.current) return;

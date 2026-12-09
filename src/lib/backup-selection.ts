@@ -161,6 +161,46 @@ export function buildSelectionState(
   return { scopes, includesCredentials };
 }
 
+/** 勾选分区 → 稳定指纹（按 `SCOPES` 规范顺序，消除对象键序对相等性的影响）。 */
+function scopesFingerprint(scopes: Partial<Record<Scope, ScopeParts>>): string {
+  const normalized: Partial<Record<Scope, ScopeParts>> = {};
+  for (const scope of SCOPES) {
+    const parts = scopes[scope];
+    if (!parts) continue;
+    normalized[scope] = {
+      accounts: parts.accounts,
+      config: parts.config,
+      gateway: parts.gateway,
+    };
+  }
+  return JSON.stringify(normalized);
+}
+
+/**
+ * 预览口径的「选择指纹」—— **只由实际勾选推导**。
+ *
+ * 组件用它回答「屏幕上的预览是否属于当前选择」：指纹不同 ⇒ 必须重检 / 禁止导入。
+ * 凭据开关与 `appSettings` 不参与（后端预览只按 `scopes` 过滤），所以它们变化
+ * **不该**让一份仍然正确的预览失效。
+ *
+ * ⚠️ 调用方必须传入**实际的 selection 对象**：zustand 的 `selectionState()` 是固定不变的
+ * 函数引用，拿它当 React 依赖时勾选变化不会触发重算（2026-12-09 复核 P2），
+ * 于是「先只勾账号预览、再勾网关」仍能导入一份从未预览过的范围。
+ */
+export function selectionFingerprint(selection: BackupSelection): string {
+  return scopesFingerprint(selection);
+}
+
+/**
+ * 与 [`selectionFingerprint`] **同口径**，但入参是**已经取出的请求快照**。
+ *
+ * 预览请求的参数与指纹必须来自同一份快照：文件读取期间改勾选时，请求若带最新选择、
+ * 指纹却是读取开始时的旧值，响应回来后会**永远**被判过期（一直「重算中」、导入被禁用）。
+ */
+export function selectionStateFingerprint(state: BackupSelectionState): string {
+  return scopesFingerprint(state.scopes);
+}
+
 /** 由实际勾选 + 实际条目数推导导出预估。 */
 export function estimateBackup(
   selection: BackupSelection,
