@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, KeyRound, Loader2, RotateCcw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -153,6 +153,15 @@ export function ApiKeyTable({ className }: { className?: string }) {
   const cnAccountsForCount = useAccountsStore((s) => s.accounts);
   const globalAccountsForCount = useAccountsStore((s) => s.global.accounts);
   const [loadedRegions, setLoadedRegions] = useState<Set<Region>>(() => new Set());
+  /**
+   * 某区账号**成功读到** ⇒ 标记就绪。
+   *
+   * ★ 每次成功补拉都要走这里（2026-12-09 复核 P2）：此前只在挂载时写一次，
+   *   首轮某个区域失败后，打开权限抽屉补拉成功也不会恢复 —— 该区密钥永远显示「…」。
+   */
+  const markRegionLoaded = useCallback((region: Region) => {
+    setLoadedRegions((prev) => (prev.has(region) ? prev : new Set(prev).add(region)));
+  }, []);
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -161,15 +170,14 @@ export function ApiKeyTable({ className }: { className?: string }) {
         useAccountsStore.getState().reconcileAccounts("global"),
       ]);
       if (cancelled) return;
-      const loaded = new Set<Region>();
-      if (results[0].status === "fulfilled") loaded.add("cn");
-      if (results[1].status === "fulfilled") loaded.add("global");
-      setLoadedRegions(loaded);
+      // ★ 合并而不是整体替换：抽屉补拉可能先于挂载这轮成功，不能被它抹掉。
+      if (results[0].status === "fulfilled") markRegionLoaded("cn");
+      if (results[1].status === "fulfilled") markRegionLoaded("global");
     })();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [markRegionLoaded]);
   const scopeCountOf = (policy: KeyPolicy, region: Region): number | null => {
     if (!loadedRegions.has(region)) return null;
     const source = region === "global" ? globalAccountsForCount : cnAccountsForCount;
@@ -210,18 +218,30 @@ export function ApiKeyTable({ className }: { className?: string }) {
   );
   useEffect(() => {
     if (!permTarget) return;
-    void useAccountsStore.getState().reconcileAccounts(permTarget.region).catch(() => {});
-  }, [permTarget]);
-  /* 老策略可能存的是本地 `id`（修复前保存的）：展示名解析两套键都认，避免显示裸 UUID。 */
-  const permNameOf = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const account of permSource) {
-      const name = accountDisplayName(account);
-      if (account.uid) map.set(account.uid, name);
-      if (account.id) map.set(account.id, name);
-    }
-    return map;
-  }, [permSource]);
+    const region = permTarget.region;
+    // 打开抽屉补拉；**成功即标记就绪**（首轮失败后的恢复路径）。
+    void useAccountsStore
+      .getState()
+      .reconcileAccounts(region)
+      .then(() => markRegionLoaded(region))
+      .catch(() => {});
+  }, [permTarget, markRegionLoaded]);
+  /* 每行的展示名解析必须用**该 Key 自己区域**的账号缓存（2026-12-09 复核 P2）。
+     此前复用抽屉目标的 `permNameOf`：抽屉关闭时它固定落在 CN，国际版 Key 的白名单
+     账号名因此退回裸 uid —— 与 Qoder / Trae 同一类问题。
+     老策略可能存的是本地 `id`（修复前保存的）：两套键都认，避免显示裸 UUID。 */
+  const nameOfByRegion = useMemo(() => {
+    const build = (source: typeof cnAccountsForCount) => {
+      const map = new Map<string, string>();
+      for (const account of source) {
+        const name = accountDisplayName(account);
+        if (account.uid) map.set(account.uid, name);
+        if (account.id) map.set(account.id, name);
+      }
+      return map;
+    };
+    return { cn: build(cnAccountsForCount), global: build(globalAccountsForCount) };
+  }, [cnAccountsForCount, globalAccountsForCount]);
   const permAccounts = useMemo<KeyPermissionAccount[]>(() => {
     return permSource
       .map((account) => ({
@@ -378,7 +398,7 @@ export function ApiKeyTable({ className }: { className?: string }) {
                 const policy = policyOf(key);
                 const expanded = expandedId === key.id;
                 const scopeNames = policy.scopeAccounts.map(
-                  (id) => permNameOf.get(id) ?? id,
+                  (id) => nameOfByRegion[key.region].get(id) ?? id,
                 );
                 return (
                   <>

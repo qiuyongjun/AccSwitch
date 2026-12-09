@@ -378,8 +378,12 @@ export function QoderApiKeyTable({
                 const revoked = key.revoked;
                 const policy = policyOf(key);
                 const expanded = expandedId === key.id;
+                /* ★ 名称解析必须用**该 Key 自己区域**的缓存（2026-12-09 复核 P2）。
+                   此前复用抽屉的 `qoderAccounts`：抽屉一关它就被置空，即使该区域已加载，
+                   展开详情也只显示裸 UID。 */
+                const regionAccounts = qoderByRegion[keyRegion(key)] ?? [];
                 const scopeNames = policy.scopeAccounts.map(
-                  (id) => qoderAccounts.find((a) => a.id === id)?.name ?? id,
+                  (id) => regionAccounts.find((a) => a.id === id)?.name ?? id,
                 );
                 return (
                   <>

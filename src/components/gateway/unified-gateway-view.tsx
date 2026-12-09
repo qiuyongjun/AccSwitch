@@ -226,17 +226,37 @@ export function UnifiedGatewayView({
      ★ 2026-12-06 审查修正：
        - 只读 `accounts`（CN）会让国际账号永远选不到 ⇒ 两个切片合并、按 uid 去重；
        - 网关按 **uid** 匹配（本地 `id` 是导入时生成的 UUID，匹配不上）；
-       - 冷启动时 store 可能为空 ⇒ 打开抽屉时补拉两个区域。 */
+       - 冷启动时 store 可能为空 ⇒ 打开抽屉时补拉两个区域。
+     ★ 2026-12-09 复核 P2：补拉此前只挂在「打开抽屉」上 —— 冷启动直接进密钥分区时，
+       表格按空列表计数，有效的分组授权被显示成红色「账号 0」。改为**挂载即拉两区**，
+       并在两区都成功返回前把账号数传 `null`（未知 ≠ 零），与三平台密钥表同口径。 */
   const wbAccountsCn = useAccountsStore((s) => s.accounts);
   const wbAccountsGlobal = useAccountsStore((s) => s.global.accounts);
+  /** 两区账号是否都已成功读到；未就绪 ⇒ 密钥表的账号数显示「…」而不是假 0。 */
+  const [wbAccountsReady, setWbAccountsReady] = useState(false);
+  const reloadWbAccounts = useCallback(async () => {
+    const results = await Promise.allSettled([
+      useAccountsStore.getState().reconcileAccounts("cn"),
+      useAccountsStore.getState().reconcileAccounts("global"),
+    ]);
+    return results.every((result) => result.status === "fulfilled");
+  }, []);
+  useEffect(() => {
+    let cancelled = false;
+    void reloadWbAccounts().then((ok) => {
+      if (!cancelled && ok) setWbAccountsReady(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadWbAccounts]);
   useEffect(() => {
     if (!permTarget) return;
-    const store = useAccountsStore.getState();
-    void Promise.allSettled([
-      store.reconcileAccounts("cn"),
-      store.reconcileAccounts("global"),
-    ]);
-  }, [permTarget]);
+    // 打开抽屉再刷一次（账号可能已变化）；挂载时失败的补拉也走这条路径。
+    void reloadWbAccounts().then((ok) => {
+      if (ok) setWbAccountsReady(true);
+    });
+  }, [permTarget, reloadWbAccounts]);
   const unifiedAccounts: KeyPermissionAccount[] = useMemo(() => {
     const byUid = new Map<string, KeyPermissionAccount>();
     for (const account of [...wbAccountsCn, ...wbAccountsGlobal]) {
@@ -1078,7 +1098,12 @@ export function UnifiedGatewayView({
                       <td className="py-2 pr-4">
                         <KeyScopeChip
                           policy={policy}
-                          accountCount={effectiveScopeCount(policy, unifiedAccounts, "wb")}
+                          /* 两区账号未就绪 ⇒ `null`（未知），不按空列表算成「账号 0」。 */
+                          accountCount={
+                            wbAccountsReady
+                              ? effectiveScopeCount(policy, unifiedAccounts, "wb")
+                              : null
+                          }
                           onOpenScope={() => setPermTarget(key)}
                         />
                       </td>
