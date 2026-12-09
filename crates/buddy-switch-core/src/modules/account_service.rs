@@ -21,7 +21,9 @@
 use serde_json::Value;
 
 use crate::modules::account;
-use crate::modules::product::{require_trae_region, require_wb_region, resolve_scope_param, Product};
+use crate::modules::product::{
+    require_trae_region, require_wb_region, resolve_scope_param, Product,
+};
 use crate::modules::trae;
 use crate::modules::trae::region::TraeRegion;
 use crate::modules::trae::variant::TraeVariant;

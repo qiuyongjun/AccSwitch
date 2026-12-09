@@ -219,10 +219,7 @@ fn recent_errors() -> Value {
 /// 诊断包里需要抹掉的路径根：系统家目录、工具家目录（`BUDDY_SWITCH_HOME`）、
 /// 实际数据目录。后者可能是 `D:\CustomerA\portable`，不在系统家目录下。
 fn sanitize_roots() -> Vec<std::path::PathBuf> {
-    let mut roots = vec![
-        config::home_dir(),
-        config::store_dir(),
-    ];
+    let mut roots = vec![config::home_dir(), config::store_dir()];
     if let Some(home) = dirs::home_dir() {
         roots.push(home);
     }
@@ -234,11 +231,7 @@ fn sanitize_roots() -> Vec<std::path::PathBuf> {
 }
 
 /// 单行脱敏 + 截断：去掉换行、脱敏凭据（值 + 字段名）、把路径根替换为 `~`、限制字符数。
-fn sanitize_error_line(
-    scope: &str,
-    message: &str,
-    roots: &[std::path::PathBuf],
-) -> String {
+fn sanitize_error_line(scope: &str, message: &str, roots: &[std::path::PathBuf]) -> String {
     let mut text = message.replace(['\r', '\n'], " ");
     for root in roots {
         let raw = root.to_string_lossy();
@@ -403,7 +396,9 @@ fn credential_tail(text: &str, from: usize) -> CredentialTail {
     match bytes[value_start] {
         // ★ 整体转义的引号值：`\"pt-…\"`。闭合候选后面必须紧跟结构分隔符；
         //   否则可能是更深的转义 / 值内转义引号，判不可靠。
-        b'\\' if value_start + 1 < bytes.len() && matches!(bytes[value_start + 1], b'"' | b'\'') => {
+        b'\\'
+            if value_start + 1 < bytes.len() && matches!(bytes[value_start + 1], b'"' | b'\'') =>
+        {
             let quote = bytes[value_start + 1];
             let inner_start = value_start + 2;
             let mut scan = inner_start;
@@ -670,7 +665,10 @@ mod tests {
             &[],
         );
         for secret in ["pt-live-123", "rt-live-456", "at-live-789", "json-secret"] {
-            assert!(!line.contains(secret), "凭据值 {secret} 不得进入摘要：{line}");
+            assert!(
+                !line.contains(secret),
+                "凭据值 {secret} 不得进入摘要：{line}"
+            );
         }
         assert_eq!(
             contains_credential_key(&line),
@@ -694,7 +692,10 @@ mod tests {
             &[],
         );
         for secret in ["pt-tab-secret", "rt-esc"] {
-            assert!(!line.contains(secret), "凭据值 {secret} 不得进入摘要：{line}");
+            assert!(
+                !line.contains(secret),
+                "凭据值 {secret} 不得进入摘要：{line}"
+            );
         }
         assert_eq!(
             contains_credential_key(&line),
@@ -783,7 +784,10 @@ mod tests {
             None,
             "字段名也必须抹掉：{line}"
         );
-        assert!(line.contains("A ") && line.contains(" D"), "非敏感文本应保留：{line}");
+        assert!(
+            line.contains("A ") && line.contains(" D"),
+            "非敏感文本应保留：{line}"
+        );
     }
 
     /// ★ 结构化值括号不配平 ⇒ 无法可靠界定 ⇒ 保留规范键名让最终扫描拒绝导出。

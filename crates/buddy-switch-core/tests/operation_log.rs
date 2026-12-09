@@ -47,11 +47,7 @@ fn interleaved_operations_are_distinguishable_by_id() {
     let switch_lines = lines_of(&text, switching.id());
     let import_lines = lines_of(&text, importing.id());
 
-    assert_eq!(
-        switch_lines.len(),
-        3,
-        "start / stage / finish 各一行"
-    );
+    assert_eq!(switch_lines.len(), 3, "start / stage / finish 各一行");
     assert!(switch_lines
         .iter()
         .all(|line| line.contains("kind=wb-switch") && line.contains("scope=cn")));
@@ -68,10 +64,12 @@ fn interleaved_operations_are_distinguishable_by_id() {
         .iter()
         .any(|line| line.contains("kind=backup-import") && line.contains("scope=global")));
     // 失败行必须带**最后一个阶段**与错误文本，才能定位到「哪一步 + 恢复结果」。
-    assert!(import_lines.iter().any(|line| {
-        line.contains("event=fail") && line.contains("stage=parse_envelope")
-    }));
-    assert!(import_lines.iter().any(|line| line.contains("error=账号不存在")));
+    assert!(import_lines
+        .iter()
+        .any(|line| { line.contains("event=fail") && line.contains("stage=parse_envelope") }));
+    assert!(import_lines
+        .iter()
+        .any(|line| line.contains("error=账号不存在")));
     // 失败必须是 ERROR 级：诊断包只读 ERROR，INFO 会让「接口失败」在诊断包里消失。
     assert!(
         import_lines
@@ -90,13 +88,19 @@ fn interleaved_operations_are_distinguishable_by_id() {
         .filter_map(|entry| entry.get("message").and_then(serde_json::Value::as_str))
         .collect::<Vec<_>>();
     assert!(
-        messages.iter().any(|message| message.contains(importing.id())),
+        messages
+            .iter()
+            .any(|message| message.contains(importing.id())),
         "诊断摘要（ERROR 级）必须读到本次失败：{messages:?}"
     );
 
     // 交错不串行：切换的行里不得出现导入的阶段，反之亦然。
-    assert!(!switch_lines.iter().any(|line| line.contains("parse_envelope")));
-    assert!(!import_lines.iter().any(|line| line.contains("close_client")));
+    assert!(!switch_lines
+        .iter()
+        .any(|line| line.contains("parse_envelope")));
+    assert!(!import_lines
+        .iter()
+        .any(|line| line.contains("close_client")));
 }
 
 #[test]
@@ -116,11 +120,10 @@ fn failure_logs_redact_credentials_and_reuse_host_ids() {
     let text = read_logs();
     let lines = lines_of(&text, "req-42");
     assert!(!lines.is_empty(), "复用编号应出现在日志里");
-    assert!(lines.iter().any(|line| line.contains("stage=import_scopes")));
+    assert!(lines
+        .iter()
+        .any(|line| line.contains("stage=import_scopes")));
     for secret in ["SYNTHETIC_SECRET", "SYNTHETIC_PW", "abc.def.ghi"] {
-        assert!(
-            !text.contains(secret),
-            "合成凭据 {secret} 不得出现在日志中"
-        );
+        assert!(!text.contains(secret), "合成凭据 {secret} 不得出现在日志中");
     }
 }

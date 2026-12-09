@@ -42,8 +42,8 @@ fn remark_roundtrip_preserves_tokens_and_clears_on_blank() {
     );
 
     // ① 去首尾空白 + 字段级更新。
-    let meta = set_account_remark_for(Region::Cn, "a1", Some("  10/03 解禁  "))
-        .expect("设置备注应成功");
+    let meta =
+        set_account_remark_for(Region::Cn, "a1", Some("  10/03 解禁  ")).expect("设置备注应成功");
     assert_eq!(meta["remark"], "10/03 解禁", "备注应去首尾空白");
     assert!(
         meta.get("access_token").is_none(),
@@ -82,7 +82,10 @@ fn remark_roundtrip_preserves_tokens_and_clears_on_blank() {
 #[test]
 fn remark_is_region_scoped() {
     let _env = TempEnv::new();
-    let cn = seed_accounts(Region::Cn, &[json!({ "id": "same", "access_token": "CN-AT" })]);
+    let cn = seed_accounts(
+        Region::Cn,
+        &[json!({ "id": "same", "access_token": "CN-AT" })],
+    );
     let global = seed_accounts(
         Region::Global,
         &[json!({ "id": "same", "access_token": "GL-AT" })],

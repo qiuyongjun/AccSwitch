@@ -51,13 +51,19 @@ fn wb_remark_trims_clears_and_preserves_credentials() {
     assert_eq!(cleared[0]["access_token"], "AT");
 
     assert!(set_remark("wb-cn", "u1", Some("按 uid 定位")).is_ok());
-    assert!(set_remark("wb-cn", "nope", None).is_err(), "账号不存在必须报错");
+    assert!(
+        set_remark("wb-cn", "nope", None).is_err(),
+        "账号不存在必须报错"
+    );
 }
 
 #[test]
 fn wb_remark_is_region_scoped() {
     let _env = TempEnv::new();
-    let cn = seed_accounts(Region::Cn, &[json!({ "id": "same", "access_token": "CN-AT" })]);
+    let cn = seed_accounts(
+        Region::Cn,
+        &[json!({ "id": "same", "access_token": "CN-AT" })],
+    );
     let global = seed_accounts(
         Region::Global,
         &[json!({ "id": "same", "access_token": "GL-AT" })],
@@ -92,8 +98,14 @@ fn qoder_scope_is_rejected_with_a_diagnosable_message() {
     let _env = TempEnv::new();
 
     let error = set_remark("qoder-cn", "a1", Some("x")).expect_err("Qoder 作用域应被拒");
-    assert!(error.contains("只服务 WorkBuddy / Trae"), "文案应可诊断：{error}");
-    assert!(error.contains("qoder_*"), "应指向 Qoder 自己的命令族：{error}");
+    assert!(
+        error.contains("只服务 WorkBuddy / Trae"),
+        "文案应可诊断：{error}"
+    );
+    assert!(
+        error.contains("qoder_*"),
+        "应指向 Qoder 自己的命令族：{error}"
+    );
 }
 
 #[test]

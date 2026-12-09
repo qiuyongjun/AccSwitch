@@ -211,7 +211,10 @@ pub fn scope_allows(
     }
     // 两侧都 trim：Qoder 导入会保留组名的首尾空格，界面保存时却去空白 ——
     // 不统一就会出现「界面显示已授权、后端拒绝」。
-    let Some(group) = account_group.map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(group) = account_group
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
         return false;
     };
     scope_groups.iter().any(|entry| {
@@ -1349,7 +1352,8 @@ mod tests {
             ("u-no-group".to_string(), None),
             ("u-empty-group".to_string(), Some(String::new())),
         ];
-        let allowed = allowed_uids_for_policy(&policy, "wb", accounts).expect("Selected 必须给出集合");
+        let allowed =
+            allowed_uids_for_policy(&policy, "wb", accounts).expect("Selected 必须给出集合");
         assert!(allowed.contains("u-explicit"), "{allowed:?}");
         assert!(allowed.contains("u-by-group"), "{allowed:?}");
         assert!(!allowed.contains("u-other-group"), "{allowed:?}");
@@ -1435,8 +1439,9 @@ mod tests {
     #[test]
     fn explicit_accounts_survive_a_missing_account_record() {
         let policy = scope_policy(&["u-deleted"], &[]);
-        let allowed = allowed_uids_for_policy(&policy, "wb", Vec::<(String, Option<String>)>::new())
-            .expect("Selected 必须给出集合");
+        let allowed =
+            allowed_uids_for_policy(&policy, "wb", Vec::<(String, Option<String>)>::new())
+                .expect("Selected 必须给出集合");
         assert_eq!(
             allowed.into_iter().collect::<Vec<_>>(),
             vec!["u-deleted".to_string()],

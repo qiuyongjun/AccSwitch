@@ -82,7 +82,10 @@ mod windows_smoke {
 
         let cn = accounts_file_for(Region::Cn);
         let global = accounts_file_for(Region::Global);
-        assert_eq!(cn.file_name().and_then(|name| name.to_str()), Some("accounts.json"));
+        assert_eq!(
+            cn.file_name().and_then(|name| name.to_str()),
+            Some("accounts.json")
+        );
         assert_eq!(
             global.file_name().and_then(|name| name.to_str()),
             Some("accounts.global.json")

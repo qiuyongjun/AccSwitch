@@ -48,11 +48,7 @@ pub struct Operation {
 impl Operation {
     /// 开一次新操作（自动生成编号）。
     pub fn start(kind: &'static str, scope: &str) -> Self {
-        Self::with_id(
-            uuid::Uuid::new_v4().simple().to_string(),
-            kind,
-            scope,
-        )
+        Self::with_id(uuid::Uuid::new_v4().simple().to_string(), kind, scope)
     }
 
     /// 复用宿主已有的请求编号（例如前端传来的 operationId）。
@@ -107,13 +103,7 @@ impl Operation {
         self.write_with_error(level, event, result, None);
     }
 
-    fn write_with_error(
-        &self,
-        level: Level,
-        event: &str,
-        result: &str,
-        error: Option<&str>,
-    ) {
+    fn write_with_error(&self, level: Level, event: &str, result: &str, error: Option<&str>) {
         let mut line = format!(
             "op={} kind={} scope={} event={} stage={} elapsed_ms={} result={}",
             self.id,

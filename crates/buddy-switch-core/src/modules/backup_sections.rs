@@ -1611,7 +1611,10 @@ mod tests {
             preview_added,
             "预览与导入的新增计数必须一致：{preview_row} vs {import_row}"
         );
-        assert_eq!(preview_added, 2, "config + keys 两项；models 为 null 不得计入");
+        assert_eq!(
+            preview_added, 2,
+            "config + keys 两项；models 为 null 不得计入"
+        );
     }
 
     /// ★ 2026-12-09 修复的**端到端**回归：新机器（网关文件全不存在）导入时，
