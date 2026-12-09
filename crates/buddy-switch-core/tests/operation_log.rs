@@ -72,6 +72,27 @@ fn interleaved_operations_are_distinguishable_by_id() {
         line.contains("event=fail") && line.contains("stage=parse_envelope")
     }));
     assert!(import_lines.iter().any(|line| line.contains("error=账号不存在")));
+    // 失败必须是 ERROR 级：诊断包只读 ERROR，INFO 会让「接口失败」在诊断包里消失。
+    assert!(
+        import_lines
+            .iter()
+            .any(|line| line.contains(" ERROR ") && line.contains("event=fail")),
+        "失败行必须以 ERROR 级别落盘"
+    );
+
+    // 与诊断摘要同一条读取路径：按 ERROR 过滤必须能拿到这次失败。
+    let errors = runtime_log::read(&serde_json::json!({ "level": "error", "limit": 50 }));
+    let messages = errors
+        .get("entries")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("message").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>();
+    assert!(
+        messages.iter().any(|message| message.contains(importing.id())),
+        "诊断摘要（ERROR 级）必须读到本次失败：{messages:?}"
+    );
 
     // 交错不串行：切换的行里不得出现导入的阶段，反之亦然。
     assert!(!switch_lines.iter().any(|line| line.contains("parse_envelope")));

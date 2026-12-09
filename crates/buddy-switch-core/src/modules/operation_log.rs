@@ -67,7 +67,7 @@ impl Operation {
             started: Instant::now(),
             stage: Cell::new("start"),
         };
-        operation.write("start", "started");
+        operation.write(Level::Info, "start", "started");
         operation
     }
 
@@ -81,18 +81,21 @@ impl Operation {
     /// 放在动作之前调用：失败时 `stage` 指向的正是「当时在做的那一步」。
     pub fn stage(&self, stage: &'static str) {
         self.stage.set(stage);
-        self.write("stage", stage);
+        self.write(Level::Info, "stage", stage);
     }
 
     /// 收尾（成功）。`result` 是结果类别，例如 `ok` / `partial`。
     pub fn finish(&self, result: &str) {
-        self.write("finish", result);
+        self.write(Level::Info, "finish", result);
     }
 
     /// 收尾（失败）。错误文本会被截断，凭据由 `runtime_log` 脱敏。
+    ///
+    /// ★ 级别是 **ERROR**：诊断包的 `recentErrors` 只读 ERROR 级，失败若按 INFO 写，
+    /// 就会出现「接口返回失败、诊断包里找不到原因」；日志级别调到 warn 时更会整条丢失。
     pub fn fail(&self, result: &str, error: &str) {
         let error = truncate(error, MAX_ERROR_CHARS);
-        self.write_with_error("fail", result, Some(&error));
+        self.write_with_error(Level::Error, "fail", result, Some(&error));
     }
 
     /// 当前阶段（测试与宿主诊断用）。
@@ -100,11 +103,17 @@ impl Operation {
         self.stage.get()
     }
 
-    fn write(&self, event: &str, result: &str) {
-        self.write_with_error(event, result, None);
+    fn write(&self, level: Level, event: &str, result: &str) {
+        self.write_with_error(level, event, result, None);
     }
 
-    fn write_with_error(&self, event: &str, result: &str, error: Option<&str>) {
+    fn write_with_error(
+        &self,
+        level: Level,
+        event: &str,
+        result: &str,
+        error: Option<&str>,
+    ) {
         let mut line = format!(
             "op={} kind={} scope={} event={} stage={} elapsed_ms={} result={}",
             self.id,
@@ -119,7 +128,7 @@ impl Operation {
             line.push_str(" error=");
             line.push_str(error);
         }
-        runtime_log::log(Level::Info, LOG_SCOPE, &line);
+        runtime_log::log(level, LOG_SCOPE, &line);
     }
 }
 

@@ -221,11 +221,20 @@ fn sanitize_error_line(scope: &str, message: &str, home: Option<&std::path::Path
     let mut text = message.replace(['\r', '\n'], " ");
     if let Some(home) = home {
         let raw = home.to_string_lossy();
-        text = text.replace(raw.as_ref(), "~");
-        // Windows 日志里是反斜杠形式；两种都替换，避免只认一种写法。
-        let backslash = raw.replace('/', "\\");
-        if backslash != raw.as_ref() {
-            text = text.replace(&backslash, "~");
+        let base = raw.trim_end_matches(['/', '\\']);
+        if !base.is_empty() {
+            // 家目录在日志里可能以 `/` 或 `\` 出现：`BUDDY_SWITCH_HOME` 可以指向
+            // `C:/Users/Alice/portable`，而错误文案可能来自另一条路径拼接。三种写法都替换。
+            let mut variants = vec![
+                base.to_string(),
+                base.replace('\\', "/"),
+                base.replace('/', "\\"),
+            ];
+            variants.sort();
+            variants.dedup();
+            for variant in variants {
+                text = text.replace(&variant, "~");
+            }
         }
     }
     let scope = scope.trim();
@@ -289,9 +298,11 @@ mod tests {
     #[test]
     fn error_summary_strips_home_and_is_bounded() {
         let home = std::path::Path::new(r"C:\Users\perf-user");
+        let mixed = home.display().to_string().replace('\\', "/");
         let message = format!(
-            r"失败于 {}\.buddy-switch\logs\a.log：{}",
+            r"失败于 {}\.buddy-switch\logs\a.log 与 {}/.buddy-switch：{}",
             home.display(),
+            mixed,
             "x".repeat(500)
         );
 
