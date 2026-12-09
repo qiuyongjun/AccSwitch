@@ -10,6 +10,12 @@ import { t } from "../i18n";
 import { screenshotDemoResponse } from "../screenshot-demo";
 import { invoke } from "@tauri-apps/api/core";
 import type { AccountMeta, AppStatus, Region } from "../types";
+import {
+  DESKTOP_ONLY_COMMANDS,
+  type CommandArgs,
+  type CommandContracts,
+  type CommandResult,
+} from "./command-contracts";
 
 // P5 T03：参数化命令需要把「平台 + 区域」拼成 `scope`（值导入，非类型）。
 // Qoder 网关配置的**写回形状**（snake_case）—— 同样是 type-only（`qoder-gateway.ts`
@@ -149,7 +155,9 @@ export function isDesktop(): boolean {
 type Route = { method: "GET" | "POST"; path: string };
 
 /** Tauri command → HTTP 路由映射（webui 模式）。 */
-const ROUTES: Record<string, Route> = {
+// `satisfies` 而不是 `: Record<string, Route>`：后者会把键宽化成 `string`，
+// `keyof typeof ROUTES` 随之退化成 `string`，下面的 `call()` 就收不窄命令名了。
+const ROUTES = {
   get_status: { method: "GET", path: "/api/status" },
   // 缓存清理（「清除缓存」分区）：全局单目录（`~/.buddy-switch`），**无 scope**。
   // `scan` 只读量体积；`clear` 按类别删（不可逆）。
@@ -512,7 +520,7 @@ const ROUTES: Record<string, Route> = {
   delete_qoder_api_key: { method: "POST", path: "/api/qoder/gateway/keys/delete" },
   get_qoder_gateway_logs: { method: "GET", path: "/api/qoder/gateway/logs" },
   clear_qoder_gateway_logs: { method: "POST", path: "/api/qoder/gateway/logs/clear" },
-};
+} satisfies Record<string, Route>;
 
 /**
  * 旧命令名 → 新命令名（**别名表**）—— 命令面参数化（P5）的配套，机器可读。
@@ -536,7 +544,7 @@ const ROUTES: Record<string, Route> = {
  * ⚠️ **当前为空是刻意的**：T03（命令面参数化）之前没有参数化命令，也就没有别名。
  * 不要为了「让表非空」去提前参数化任何命令。
  */
-export const ALIASES: Record<string, string> = {
+export const ALIASES = {
   // ── P5 T03 · 账号类参数化命令（旧名 → 新名）─────────────────────────────
   // 旧命令保留：桌面端仍在 `generate_handler!` 登记、webui 仍保留旧路由、前端仍可回退。
   // 值（新名）必须自身是活命令（第 3b 条据此防止别名链断裂）。
@@ -576,7 +584,34 @@ export const ALIASES: Record<string, string> = {
   // **只读**客户端数据目录路径并交文件管理器打开，**不写**程序位状态 ⇒ 区域纯。
   open_workbuddy_data_dir: "open_data_dir",
   open_trae_data_dir: "open_data_dir",
-};
+} satisfies Record<string, string>;
+
+/**
+ * 已知命令名 = 有 webui 路由的 ∪ 别名表里的 ∪ 仅桌面端的。
+ *
+ * 三者之外的名字一律编译失败：这正是不再保留 `string` 重载的目的 ——
+ * 命令名拼错过去只会在运行时变成「暂不支持」。
+ */
+type RouteCommand = keyof typeof ROUTES;
+type AliasCommand = keyof typeof ALIASES;
+type DesktopOnlyCommand = (typeof DESKTOP_ONLY_COMMANDS)[number];
+type KnownCommand = RouteCommand | AliasCommand | DesktopOnlyCommand;
+
+/**
+ * 已迁移到类型契约的命令，且**必须同时是已知命令**。
+ *
+ * 交集是刻意的：契约里写了路由表没有的名字 ⇒ 该命令从联合里消失 ⇒
+ * 调用它的 `typedCall` 立刻编译失败，而不是等到运行时才「暂不支持」。
+ */
+type MigratedCommandName = Extract<keyof CommandContracts, KnownCommand>;
+
+/**
+ * 尚未迁移的命令：旧入口 `call` / `httpCall` 只接受这些。
+ *
+ * 已迁移的命令如果仍走 `call<T>`，就等于绕过了契约（显式泛型 + 字符串参数），
+ * 所以必须从联合里排除。
+ */
+type UnmigratedCommand = Exclude<KnownCommand, MigratedCommandName>;
 
 function queryString(args?: Record<string, unknown>): string {
   if (!args) return "";
@@ -589,8 +624,14 @@ function queryString(args?: Record<string, unknown>): string {
   return text ? `?${text}` : "";
 }
 
-export async function httpCall<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const route = ROUTES[cmd];
+/**
+ * HTTP 通道的**内部实现**。
+ *
+ * 公开的 [`httpCall`] 只接受未迁移命令，[`typedCall`] 需要走已迁移命令，
+ * 两者共用本函数 —— 不能为了收窄类型复制一份 fetch 逻辑（两份必然漂移）。
+ */
+async function httpDispatch<T>(cmd: KnownCommand, args?: Record<string, unknown>): Promise<T> {
+  const route: Route | undefined = (ROUTES as Record<string, Route | undefined>)[cmd];
   if (!route) throw new Error(t("shared.api.unsupportedInWebui", { cmd }));
   let res: Response;
   try {
@@ -615,7 +656,21 @@ export async function httpCall<T>(cmd: string, args?: Record<string, unknown>): 
   return localizeCodedStrings(data) as T;
 }
 
-export async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+/**
+ * HTTP 通道（webui）。
+ *
+ * ⚠️ 签名只接受**未迁移**命令：命令名拼错、或已迁移命令仍想用显式泛型绕过契约，
+ * 都会在编译期失败。新代码优先用 [`typedCall`]。
+ */
+export async function httpCall<T>(
+  cmd: UnmigratedCommand,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  return httpDispatch<T>(cmd, args);
+}
+
+/** 双通道调度：demo 假数据 → 桌面 invoke → webui HTTP。 */
+async function dispatch<T>(cmd: KnownCommand, args?: Record<string, unknown>): Promise<T> {
   if (demoModeEnabled) {
     if (cmd === "get_credit_statistics" && args?.refresh === true) {
       throw new Error(demoUnavailableMessage());
@@ -624,7 +679,33 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
     return localizeCodedStrings(screenshotDemoResponse(cmd, args)) as T;
   }
   if (!isWebui()) return localizeCodedStrings(await invoke<T>(cmd, args)) as T;
-  return httpCall<T>(cmd, args);
+  return httpDispatch<T>(cmd, args);
+}
+
+/**
+ * 旧入口：只接受**未迁移**的命令。
+ *
+ * 已迁移命令（见 `command-contracts.ts`）必须走 [`typedCall`]，否则
+ * `call<SomeType>("get_qoder_accounts", {})` 仍能靠显式泛型绕过契约。
+ */
+export async function call<T>(cmd: UnmigratedCommand, args?: Record<string, unknown>): Promise<T> {
+  return dispatch<T>(cmd, args);
+}
+
+/**
+ * 类型化调用：命令名、参数、返回值全部从 `CommandContracts` 推断。
+ *
+ * ```ts
+ * const view = await typedCall("get_qoder_accounts", { scope }); // view: QoderAccountsView
+ * ```
+ *
+ * 未知命令、漏传 `scope`、参数类型不符、显式泛型覆盖返回值 —— 全部编译失败。
+ */
+export async function typedCall<K extends MigratedCommandName>(
+  cmd: K,
+  args: CommandArgs<K>,
+): Promise<CommandResult<K>> {
+  return dispatch<CommandResult<K>>(cmd, args as Record<string, unknown>);
 }
 
 // ---------------------------------------------------------------------------

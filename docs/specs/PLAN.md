@@ -2333,7 +2333,7 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 
 ## 9. 工程收敛实施计划（2026-12-09）
 
-> 状态：实施中（E01–E03 已交付，E04–E10 待实施）。
+> 状态：实施中（E01–E04 已交付，E05–E10 待实施）。
 > 目标：保持现有业务效果和接口兼容，降低维护成本，提高回归质量与排障效率。
 > 交付方式：不走 PR，按 §9.2 的提交批次逐次落到开发分支，每次提交独立可回退。
 > 本轮审查发现的缺陷由当前修复任务处理；以下新增文件、命令及接口均为拟新增。
@@ -2454,6 +2454,8 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 **验收**：未知命令、漏 scope、错误参数必须编译失败；显式 call<T> / httpCall<T> 或普通字符串不能绕过试点约束；未迁移命令照常工作。用 `@ts-expect-error` 验证负例，约束失效时必须变红。
 
 **入口**：`node node_modules/typescript/bin/tsc -p scripts/api-contract-types/tsconfig.json --noEmit`、`check:api`、项目 TypeScript 检查。
+
+> **实施记录（2026-12-09）**：三条试点命令已改走 `typedCall`。为让命令名可派生，`ROUTES` / `ALIASES` 由 `: Record<string, …>` 改成 `satisfies` —— 否则 `keyof` 退化为 `string`，收窄无从谈起。`DESKTOP_ONLY_COMMANDS` 收敛到 `command-contracts.ts`，门禁改为**解析该数组**，不再维护第二份豁免表（两份必然漂移）。公开 `call` / `httpCall` 只接受「未迁移命令」，内部与 `typedCall` 共用不导出的 `dispatch` / `httpDispatch`，未复制 fetch 逻辑。负例 9 条用 `@ts-expect-error` 钉住；已做变异验证：把 `call` 参数改回 `string` 后，3 条负例立即报 TS2578。`check:api-types` 已接进 `npm run build`。
 
 ### 9.7 E05：Qoder 账号数据模型
 

@@ -61,22 +61,15 @@ const CORE_PRODUCT_RS = path.join(
 // 字面量调用，豁免项一旦出现，说明出现了需要人工判断的形态，应在评审时说明理由。
 const SINGLE_VALUE_SHAPE_EXEMPT = new Set([]);
 
-// webui 未提供、仅桌面端可用的命令。它们「有意」没有 ROUTES 路由条目——豁免的依据是
-// 「无 ROUTES 路由」，而不是「没守卫」：这些命令的 wrapper **内部**都自带
-// `demoModeEnabled` / `isWebui()` 早退守卫（见 api.ts 的 openPermissionSettings /
-// checkAuthPermission / revealAppInFinder / relaunchApp / get|setLaunchAtLoginEnabled），
-// 因此「webui 不可达」由函数自己保证，不依赖调用方自律。
-// 除此之外的任何 call("<cmd>") 都必须有 ROUTES 条目、且必须已在桌面端登记。
-const ROUTE_EXEMPT_COMMANDS = new Set([
-  "open_permission_settings",
-  "check_auth_permission",
-  "reveal_app_in_finder",
-  "relaunch_app",
-  "get_app_prefs",
-  "set_app_prefs",
-  "get_launch_at_login_enabled",
-  "set_launch_at_login_enabled",
-]);
+// webui 未提供、仅桌面端可用的命令：**唯一来源**是
+// `src/lib/api/command-contracts.ts` 的 `DESKTOP_ONLY_COMMANDS`（见下方
+// `extractDesktopOnlyCommands`）。这些命令「有意」没有 ROUTES 路由条目——豁免的
+// 依据是「无 ROUTES 路由」，而不是「没守卫」：这些命令的 wrapper **内部**都自带
+// `demoModeEnabled` / `isWebui()` 早退守卫，因此「webui 不可达」由函数自己保证。
+// 除此之外的任何 call/typedCall("<cmd>") 都必须有 ROUTES 条目、且必须已在桌面端登记。
+//
+// ⚠️ 不要在这里再维护一份硬编码清单：两份必然漂移，而漂移的症状是「门禁通过、
+// 运行时 command not found」。
 
 /**
  * 第 8 条：「参数化命令」清单（`*_for(scope, …)` 风格，与 `docs/specs/P5-ARCH.md` §2.3
@@ -311,7 +304,7 @@ function sliceBalanced(text, openIndex) {
  * 怎么写（检查脚本不得左右代码设计）。放行泛型不会削弱它 —— 只是让本该被扫到的
  * 调用点重新进入扫描范围；`[^(]*?` 顺带兼容 `Record<string, number>` 这类嵌套 `<>`。
  */
-const CALL_PREFIX = String.raw`(?<![\w.$])call\s*(?:<[^(]*?>\s*)?\(\s*`;
+const CALL_PREFIX = String.raw`(?<![\w.$])(?:call|typedCall)\s*(?:<[^(]*?>\s*)?\(\s*`;
 
 /** 从 api.ts 的 ROUTES 表提取 { cmd, method, path } 列表。 */
 function extractRoutes(apiTs) {
@@ -331,7 +324,7 @@ function extractRoutes(apiTs) {
   return routes;
 }
 
-/** 提取 api.ts 中所有裸 call("<cmd>") 的 cmd（排除 httpCall 等与函数定义）。 */
+/** 提取 api.ts 中所有裸 call("<cmd>") / typedCall("<cmd>") 的 cmd（排除 httpCall 等与函数定义）。 */
 function extractCallCommands(apiTs) {
   // 先剥注释：注释中的示例调用不构成契约（见 stripComments 的说明）。
   const source = stripComments(apiTs);
@@ -339,7 +332,7 @@ function extractCallCommands(apiTs) {
   const cmds = new Set();
   let m;
   while ((m = re.exec(source)) !== null) cmds.add(m[1]);
-  if (cmds.size === 0) throw new Error("未能从 api.ts 解析出任何 call(\"<cmd>\")");
+  if (cmds.size === 0) throw new Error('未能从 api.ts 解析出任何 call/typedCall("<cmd>")');
   return cmds;
 }
 
@@ -357,6 +350,28 @@ function extractDemoReadCommands(apiTs) {
   let m;
   while ((m = re.exec(block)) !== null) cmds.add(m[1]);
   if (cmds.size === 0) throw new Error("未能从 DEMO_READ_COMMANDS 解析出任何命令");
+  return cmds;
+}
+
+/**
+ * 从 `command-contracts.ts` 的 `DESKTOP_ONLY_COMMANDS` 提取桌面专属命令。
+ *
+ * 与前端共用同一份清单：门禁不再维护第二份（两份必然漂移，而漂移的症状是
+ * 「门禁通过、运行时 command not found」）。
+ */
+function extractDesktopOnlyCommands(apiTs) {
+  const anchor = apiTs.indexOf("const DESKTOP_ONLY_COMMANDS");
+  if (anchor < 0) {
+    throw new Error("找不到 `const DESKTOP_ONLY_COMMANDS`（src/lib/api/command-contracts.ts）");
+  }
+  const openIndex = apiTs.indexOf("[", anchor);
+  if (openIndex < 0) throw new Error("DESKTOP_ONLY_COMMANDS 不是数组字面量");
+  const block = sliceBalanced(apiTs, openIndex);
+  const cmds = new Set();
+  const re = /"([^"]+)"/g;
+  let m;
+  while ((m = re.exec(block)) !== null) cmds.add(m[1]);
+  if (cmds.size === 0) throw new Error("未能从 DESKTOP_ONLY_COMMANDS 解析出任何命令");
   return cmds;
 }
 
@@ -605,6 +620,7 @@ function main() {
   const callCmds = extractCallCommands(apiTs);
   const callArgKeys = extractCallArgKeys(apiTs);
   const demoReadCmds = extractDemoReadCommands(apiTs);
+  const desktopOnlyCmds = extractDesktopOnlyCommands(apiTs);
   const demoCaseCmds = extractDemoCaseCommands(screenshotTs);
   const serverRoutes = extractServerRoutes(serverRs);
   const invokeCmds = extractInvokeCommands(libRs);
@@ -627,7 +643,7 @@ function main() {
 
   // 2) 每个 call("<cmd>")（桌面专属豁免除外）必须有 ROUTES 条目。
   for (const cmd of [...callCmds].sort()) {
-    if (!routeCmds.has(cmd) && !ROUTE_EXEMPT_COMMANDS.has(cmd)) {
+    if (!routeCmds.has(cmd) && !desktopOnlyCmds.has(cmd)) {
       errors.push(
         `[webui] call("${cmd}") 缺少 ROUTES 路由条目 → webui 会抛「暂不支持该操作」`,
       );
@@ -858,7 +874,7 @@ if (errors.length > 0) {
       `demoRead=${demoReadCmds.size}，demoCase=${demoCaseCmds.size}，` +
       `单Value参数=${singleValueCommands.size}，` +
       `参数化=${SCOPE_PARAMETERIZED.size}，别名=${aliases.size}，` +
-      `桌面专属豁免=${ROUTE_EXEMPT_COMMANDS.size}\n`,
+      `桌面专属豁免=${desktopOnlyCmds.size}\n`,
   );
 }
 

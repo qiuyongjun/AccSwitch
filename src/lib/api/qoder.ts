@@ -1,7 +1,7 @@
 /**
  * `qoder` —— 从 `src/lib/api.ts` 按业务动作拆出的模块（2026-12-05）。
  */
-import { call } from "./core";
+import { call, typedCall } from "./core";
 import type { Scope } from "../scope";
 import type { CheckinStatusEntry } from "./checkin";
 import type { QoderAccountView, QoderAccountsView, QoderImportOutcome, QoderLocalSourcesView } from "./qoder-gateway";
@@ -16,12 +16,12 @@ import type { QoderAccountView, QoderAccountsView, QoderImportOutcome, QoderLoca
 
 /** Qoder 账号列表（按区域）。 */
 export function getQoderAccounts(scope: Scope): Promise<QoderAccountsView> {
-  return call<QoderAccountsView>("get_qoder_accounts", { scope });
+  return typedCall("get_qoder_accounts", { scope });
 }
 
 /** 本机凭据来源探测（只读；**不落库**）。 */
 export function getQoderLocalSources(scope: Scope): Promise<QoderLocalSourcesView> {
-  return call<QoderLocalSourcesView>("get_qoder_local_sources", { scope });
+  return typedCall("get_qoder_local_sources", { scope });
 }
 
 /** 从本机已登录的 Qoder 客户端导入账号。 */
@@ -459,7 +459,7 @@ export interface QoderSwitchResult {
 
 /** 程序位状态（只读）。 */
 export function qoderProgramStatus(scope: Scope): Promise<QoderProgramsView> {
-  return call<QoderProgramsView>("qoder_program_status", { scope });
+  return typedCall("qoder_program_status", { scope });
 }
 
 /**
