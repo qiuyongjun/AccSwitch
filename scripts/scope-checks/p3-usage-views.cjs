@@ -1332,7 +1332,11 @@ check("★ C1 后端：重试只处理名单内 scope，且未知 scope 不可�
     path.join(ROOT, "crates/buddy-switch-core/src/modules/backup.rs"),
     "utf8",
   );
-  const fn = /pub fn import_backup\([\s\S]*?\n\}/.exec(code);
+  // 函数体可能被包了一层「操作日志」wrapper（`import_backup` → `import_backup_inner`），
+  // 判据取真正含合并逻辑的那一层：先找 inner，找不到再回退到原函数名。
+  const fn =
+    /fn import_backup_inner\([\s\S]*?\n\}/.exec(code) ??
+    /pub fn import_backup\([\s\S]*?\n\}/.exec(code);
   if (!fn) throw new Error("找不到 `import_backup`");
   // ① 必须在**进循环前**按名单过滤（连读都不读）。
   if (!/only_scopes\.is_empty\(\) && !only_scopes\.iter\(\)\.any/.test(fn[0])) {

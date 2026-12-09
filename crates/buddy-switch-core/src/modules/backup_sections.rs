@@ -1616,6 +1616,59 @@ mod tests {
         );
     }
 
+    /// 预览只检查**用户勾选**的分区：未选分区的本地文件坏了，不该拦住「只导账号」。
+    ///
+    /// 反例（改坏会红）：去掉 `preview_import_backup_for` 里的 `wanted_section` 过滤
+    /// ⇒ 这次预览会因为损坏的 `gateway_keys.json` 整体报错，而真实导入本来就会跳过网关分区。
+    #[test]
+    fn preview_only_checks_selected_sections() {
+        let (_dir, _guard) = isolated_home("preview-selected");
+        let keys_path = config::gateway_keys_file();
+        std::fs::create_dir_all(keys_path.parent().expect("父目录")).expect("建目录");
+        std::fs::write(&keys_path, "{ broken").expect("写坏文件");
+
+        let text = json!({
+            "kind": "buddy-switch-backup",
+            "formatVersion": 1,
+            "scopes": {
+                "wb-cn": {
+                    "accounts": [{ "id": "a1", "uid": "u1", "access_token": "AT" }],
+                    "gateway": { "keys": [{ "id": "k1", "hash": "h1" }] },
+                },
+            },
+        })
+        .to_string();
+
+        let selection: crate::modules::backup::BackupSelection = serde_json::from_value(json!({
+            "scopes": { "wb-cn": { "accounts": true, "config": false, "gateway": false } },
+        }))
+        .expect("构造选择");
+
+        let preview = crate::modules::backup::preview_import_backup_for(
+            &text,
+            ConflictPolicy::KeepLocal,
+            &selection,
+            &[],
+        )
+        .expect("只勾账号时不得检查网关文件");
+        assert_eq!(preview["scopes"][0]["added"], json!(1), "{preview}");
+        assert_eq!(
+            preview["scopes"].as_array().map(Vec::len),
+            Some(1),
+            "只应出现被预检的 scope"
+        );
+
+        // scope 过滤同口径：限定到另一个 scope ⇒ 不检查任何本地文件，也不出行。
+        let preview = crate::modules::backup::preview_import_backup_for(
+            &text,
+            ConflictPolicy::KeepLocal,
+            &selection,
+            &["trae-cn".to_string()],
+        )
+        .expect("scope 不在预检范围内");
+        assert_eq!(preview["scopes"].as_array().map(Vec::len), Some(0));
+    }
+
     /// ★ ACCOUNTS-TXN §4.4 第一步的回归：配置导入不再把旧快照整份写回。
     ///
     /// 场景：B 在设置页改了「签到」；A 只导入「旅行」配置。

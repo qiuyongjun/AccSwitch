@@ -194,8 +194,15 @@ export function exportBackup(selection: BackupSelectionState): Promise<BackupEnv
 export function previewImportBackup(
   fileText: string,
   policy: BackupConflictPolicy,
+  selection: BackupSelectionState,
+  onlyScopes: readonly string[] = [],
 ): Promise<ImportPreview> {
-  return call<ImportPreview>("preview_import_backup", { fileText, policy });
+  return call<ImportPreview>("preview_import_backup", {
+    fileText,
+    policy,
+    selection,
+    onlyScopes: [...onlyScopes],
+  });
 }
 
 /**

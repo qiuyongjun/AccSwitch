@@ -1205,9 +1205,22 @@ pub fn export_backup(selection: Value) -> Result<Value, String> {
 /// ⚠️ 与 `crates/buddy-switch-server/src/api.rs::api_preview_import_backup` 是**同款接线**
 /// （刻意不去重，见 P7 共享知识）。
 #[tauri::command(rename_all = "camelCase")]
-pub fn preview_import_backup(file_text: String, policy: String) -> Result<Value, String> {
+pub fn preview_import_backup(
+    file_text: String,
+    policy: String,
+    selection: Option<Value>,
+    only_scopes: Option<Vec<String>>,
+) -> Result<Value, String> {
     let policy = export_import::ConflictPolicy::parse(&policy)?;
-    backup::preview_import_backup(&file_text, policy)
+    // 缺省 ⇒ 全选（与旧调用方兼容）；显式传入时按用户勾选只预检要导的分区。
+    let selection: backup::BackupSelection = match selection {
+        Some(value) => {
+            serde_json::from_value(value).map_err(|error| format!("预览参数不合法：{error}"))?
+        }
+        None => backup::BackupSelection::default(),
+    };
+    let only_scopes = only_scopes.unwrap_or_default();
+    backup::preview_import_backup_for(&file_text, policy, &selection, &only_scopes)
 }
 
 /// ★ P7 T02：导入全局备份（**先快照** → 逐 scope 合并 → 汇总，含失败 / 可重试）。

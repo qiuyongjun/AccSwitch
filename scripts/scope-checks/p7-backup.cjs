@@ -350,7 +350,12 @@ check("★ P7 凭据红线（可证伪）：CREDENTIAL_KEYS 用真实键、剥�
     }
   }
   // 实现层：export_backup 必须真的调用剥离。
-  if (!/pub fn export_backup[\s\S]{0,500}strip_credentials\(/.test(code)) {
+  // 导出可能被「操作日志」wrapper 包一层（`export_backup` → `export_backup_inner`）：
+  // 判据取含剥离逻辑的那一层，先 inner 再回退。
+  const exportFn =
+    /fn export_backup_inner\([\s\S]*?\n\}/.exec(code) ??
+    /pub fn export_backup\([\s\S]*?\n\}/.exec(code);
+  if (!exportFn || !/strip_credentials\(/.test(exportFn[0])) {
     throw new Error("export_backup 未调用 strip_credentials —— 导出可能带凭据");
   }
   // 验收层与实现层共用同一常量（杜绝判据漂移）。
@@ -400,7 +405,13 @@ check("★ P7 未知 scope fail-closed：走 Scope::parse，绝不 unwrap_or 回
 check("★ P7 导入前强制快照（D18）：先 parse 后快照，快照前缀 pre-import-", () => {
   /* 变异⑦：绕过 snapshot_before_import ⇒ 本条变红（导入不可撤销）。 */
   const code = readCode(BACKUP_RS);
-  if (!/pub fn import_backup[\s\S]{0,400}parse_envelope[\s\S]{0,220}snapshot_before_import/.test(code)) {
+  const importFn =
+    /fn import_backup_inner\([\s\S]*?\n\}/.exec(code) ??
+    /pub fn import_backup\([\s\S]*?\n\}/.exec(code);
+  if (
+    !importFn ||
+    !/parse_envelope[\s\S]{0,220}snapshot_before_import/.test(importFn[0])
+  ) {
     throw new Error("import_backup 未在解析后强制快照 —— 损坏文件会产生快照 / 导入不可撤销");
   }
   if (!/PRE_IMPORT_SNAPSHOT_PREFIX: &str = "pre-import-"/.test(readCode(CONFIG_RS))) {

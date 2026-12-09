@@ -404,7 +404,25 @@ fn full_selection() -> BackupSelection {
 /// - 不含凭据 ⇒ 统计「需重新登录」的账号数（断言）。
 ///
 /// ⚠️ **不写盘**：`merge` 只作用于 `read` 出来的一份副本、随即丢弃；没有任何 `write` 调用。
+/// 预览（**全选**口径）：等价于「导出时全勾、不限定 scope」。
+///
+/// 保留这个签名给测试与旧调用方；宿主应使用 [`preview_import_backup_for`]，
+/// 把用户当前的分区 / scope 选择一并传进来。
 pub fn preview_import_backup(text: &str, policy: ConflictPolicy) -> Result<Value, String> {
+    preview_import_backup_for(text, policy, &BackupSelection::default(), &[])
+}
+
+/// ★ 导入**预览**（按用户选择，**只读、不写盘** —— 安全阀，§1.7）。
+///
+/// `selection` / `only_scopes` 与 [`import_backup`] **同一口径**：预览只检查
+/// 用户真正要导入的分区。完整备份里若有未勾选分区的本地文件损坏，预览不该整体
+/// 报错——否则用户连「只导账号」都开始不了，而真实导入本来就会跳过那个分区。
+pub fn preview_import_backup_for(
+    text: &str,
+    policy: ConflictPolicy,
+    selection: &BackupSelection,
+    only_scopes: &[String],
+) -> Result<Value, String> {
     let envelope = parse_envelope(text)?;
     let format_version = envelope
         .get("formatVersion")
@@ -425,6 +443,10 @@ pub fn preview_import_backup(text: &str, policy: ConflictPolicy) -> Result<Value
     let mut config_overwrites: Vec<String> = Vec::new();
 
     for (scope_key, scope_value) in envelope_scopes(&envelope) {
+        // 「只重试失败项」/ 只导选定 scope：与导入同一条过滤，避免预览与导入分叉。
+        if !only_scopes.is_empty() && !only_scopes.iter().any(|key| key == &scope_key) {
+            continue;
+        }
         // 未知 scope ⇒ 该行标记为**拒绝**（fail-closed；不静默跳过、不回落，§1.6）。
         let scope = match resolve_scope_key(&scope_key) {
             Ok(scope) => scope,
@@ -440,6 +462,10 @@ pub fn preview_import_backup(text: &str, policy: ConflictPolicy) -> Result<Value
         };
         let mut counts = SectionCounts::default();
         for spec in backup_sections() {
+            // 未勾选的分区不检查、不计数：本地文件坏了也不该拦住「只导账号」。
+            if !wanted_section(selection, &scope_key, spec.id) {
+                continue;
+            }
             let Some(incoming) = scope_value.get(spec.id) else {
                 continue;
             };

@@ -1985,7 +1985,21 @@ async fn api_preview_import_backup(Json(body): Json<Value>) -> Response {
         Ok(policy) => policy,
         Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
     };
-    match backup::preview_import_backup(&file_text, policy) {
+    // 与导入同口径：只预检用户勾选的分区 / scope。缺省 ⇒ 全选（旧客户端兼容）。
+    let selection: backup::BackupSelection = match body.get("selection") {
+        Some(value) => match serde_json::from_value(value.clone()) {
+            Ok(selection) => selection,
+            Err(error) => {
+                return json_err(format!("预览参数不合法：{error}"), StatusCode::BAD_REQUEST)
+            }
+        },
+        None => backup::BackupSelection::default(),
+    };
+    let only_scopes: Vec<String> = body
+        .get("onlyScopes")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default();
+    match backup::preview_import_backup_for(&file_text, policy, &selection, &only_scopes) {
         Ok(value) => json_ok(value),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }

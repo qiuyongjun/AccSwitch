@@ -363,7 +363,7 @@ export function BackupSection() {
     setReading(true);
     setPreviewError("");
     api
-      .previewImportBackup(text, policy)
+      .previewImportBackup(text, policy, buildSelectionState())
       .then((res) => {
         // 已被更新的预览请求取代（切了策略 / 又选了文件）⇒ 丢弃这份。
         if (sequence !== previewSeq.current) return;
