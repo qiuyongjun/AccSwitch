@@ -2333,7 +2333,7 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 
 ## 9. 工程收敛实施计划（2026-12-09）
 
-> 状态：实施中（E01–E08 已交付；E09–E10 待实施）。
+> 状态：实施中（E01–E09 已交付；E10 待实施）。
 > 目标：保持现有业务效果和接口兼容，降低维护成本，提高回归质量与排障效率。
 > 交付方式：不走 PR，按 §9.2 的提交批次逐次落到开发分支，每次提交独立可回退。
 > 本轮审查发现的缺陷由当前修复任务处理；以下新增文件、命令及接口均为拟新增。
@@ -2524,6 +2524,8 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 **验收**：串行、隔离、失败输出明确；新增检查不移除现有门禁；新代码不增加 Clippy 债务，历史清理按模块独立提交。
 
 **入口**：拟新增 `cargo test -p buddy-switch-core --test engineering_smoke -- --test-threads=1`。本地首次编译预计耗时长时交给可用 CI，记录跳过原因。
+
+> **实施记录（2026-12-09）**：`tests/engineering_smoke.rs` 落 4 条：隔离 home 下全部派生路径都在临时目录、写入不落真实用户目录；账号库 / 回收站按区域派生且都在 store 目录；事务失败不改文件、嵌套调用不自锁；备注服务去空白 / 保 token / Qoder 拒答。**平台门控改为模块级**：文件首行 `#![cfg(windows)]` 会让整个 crate 为空，连占位用例一起裁掉，非 Windows 上就是 0 用例的空二进制 —— 现为 `#[cfg(windows)] mod windows_smoke` + `#[cfg(not(windows))]` 占位用例打印跳过原因，达到同一目的且保留可见输出。`scripts/check-rust-smoke.ps1` 按计划区分语义：本地缺工具 exit 1，`-Ci` 打印原因 exit 0，差异写在脚本头。CI 只在既有 `rust-windows` job 增加**一步**（单测试目标，不扩全 workspace），未新增工作流、未移除任何现有门禁。新增代码 `cargo clippy` 0 告警。验证：`pwsh scripts/check-rust-smoke.ps1` 4 通过。
 
 ### 9.12 E10：发布验收与文档
 

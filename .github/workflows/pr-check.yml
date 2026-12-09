@@ -302,8 +302,10 @@ jobs:
   # 这是一个 **Windows 为主平台**的产品，而 Windows 恰好是 CI 覆盖最差的平台
   # （`build.yml` 里 `cargo test` 零命中，且不在 PR 上触发）。
   #
-  # 只做 `cargo check --workspace --all-targets`（不跑测试）：成本约 3~5 分钟，
+  # 主体是 `cargo check --workspace --all-targets`：成本约 3~5 分钟，
   # 换「任何平台专有代码都不会静默编译失败」。
+  # E09 起额外跑一条 **core 单个测试目标**的工程冒烟（路径派生 / 账号事务 / 备注），
+  # 不扩成全 workspace 测试 —— 那会把这个 job 从 5 分钟推到不可接受。
   rust-windows:
     name: Rust check on Windows
     runs-on: windows-latest
@@ -340,6 +342,13 @@ jobs:
       # 会因为锁文件被自动解析而变成另一种形态）。
       - name: Check (workspace, all targets)
         run: cargo check --workspace --all-targets --locked
+
+      # E09：Windows 专有的路径派生 / 账号事务 / 备注语义。只编 core 的**单个**
+      # 测试目标，不扩成全 workspace 测试（成本可控，且不取代上面的 check）。
+      # 脚本在 CI 模式下缺工具会打印原因并 exit 0；本地直接跑则报错退出。
+      - name: Engineering smoke (Windows)
+        shell: pwsh
+        run: ./scripts/check-rust-smoke.ps1 -Ci
 
   pr-summary:
     name: PR summary
