@@ -191,58 +191,22 @@ fn home_dir_override() -> Option<PathBuf> {
 /// ## 为什么必须有
 ///
 /// [`BUDDY_SWITCH_HOME_ENV`] 是**进程级全局状态**，而 lib 单元测试**全在同一个进程里
-/// 并行跑**（集成测试每个文件各自起进程，不受此影响 —— 那侧用 `tests/*.rs` 里各自的
-/// `ENV_LOCK`）。任何一处 `set_var` 都可能被并发读取的测试观察到，症状是
-/// **自相矛盾的断言**：例如 `paths.rs` 里
+/// 并行跑**（集成测试每个文件各自起进程，不受此影响）。任何一处 `set_var` 都可能被
+/// 并发读取的测试观察到，症状是**自相矛盾的断言**：例如 `paths.rs` 里
 /// `assert_eq!(credits_history_file().parent(), Some(trae_dir().as_path()))` 会在
 /// 两次调用之间被改掉 home，于是左边是临时目录、右边是真实目录，报出一个
 /// 「同一个函数族内部不一致」的假失败。
 ///
 /// 因此：**凡是要改它、或断言结果依赖它的测试，都必须先取这把锁**。
-/// 改值请用 [`HomeOverrideGuard`]，它会在 drop 时恢复原值（含 panic 路径），
-/// 避免把临时 home 泄漏给后续测试。
-#[cfg(test)]
-pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// 把 home 覆盖指向某个目录，并在 drop 时**恢复原值**。
 ///
-/// 只改不还原是这里最容易犯的错：`set_var` 到临时目录、结束时只删目录不删变量，
-/// 于是变量继续指向一个**已不存在的目录**，后续所有测试都吃一次
-/// 「已忽略：必须是一个已存在的目录」的警告并回落真实 home；
-/// 若测试 panic 导致目录没删掉，后续测试还会**静默**地把数据写进临时目录。
+/// ## 为什么实现在独立 crate
+///
+/// `#[cfg(test)]` 模块对 `tests/*.rs` 不可见（集成测试是独立 crate，链接的是
+/// 不启用 `cfg(test)` 的那份库）。要让单元测试与集成测试共用**同一把锁**与
+/// 同一套 `TempEnv`，实现只能放在 `buddy-switch-testkit` 这个普通 crate 里，
+/// 由本 crate 的 `dev-dependencies` 引入。
 #[cfg(test)]
-pub(crate) struct HomeOverrideGuard {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    previous_new: Option<std::ffi::OsString>,
-}
-
-#[cfg(test)]
-impl HomeOverrideGuard {
-    /// 取锁并把 [`BUDDY_SWITCH_HOME_ENV`] 指向 `dir`（调用方需保证 `dir` 已存在，
-    /// 否则 [`validate_home_override`] 会忽略它）。
-    pub(crate) fn set(dir: &std::path::Path) -> Self {
-        let lock = env_lock();
-        let previous_new = std::env::var_os(BUDDY_SWITCH_HOME_ENV);
-        std::env::set_var(BUDDY_SWITCH_HOME_ENV, dir);
-        Self {
-            _lock: lock,
-            previous_new,
-        }
-    }
-}
-
-#[cfg(test)]
-impl Drop for HomeOverrideGuard {
-    fn drop(&mut self) {
-        match self.previous_new.take() {
-            Some(value) => std::env::set_var(BUDDY_SWITCH_HOME_ENV, value),
-            None => std::env::remove_var(BUDDY_SWITCH_HOME_ENV),
-        }
-    }
-}
+pub(crate) use buddy_switch_testkit::{env_lock, HomeOverrideGuard};
 
 /// 本项目的数据目录：**恒定** `~/.buddy-switch`。
 ///

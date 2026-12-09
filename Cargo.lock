@@ -476,6 +476,7 @@ dependencies = [
  "aes-gcm",
  "axum",
  "base64 0.22.1",
+ "buddy-switch-testkit",
  "cbc",
  "chrono",
  "dirs 5.0.1",
@@ -550,6 +551,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "buddy-switch-testkit"
+version = "2026.12.81338"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

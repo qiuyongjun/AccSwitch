@@ -1,0 +1,10 @@
+[package]
+name = "buddy-switch-testkit"
+version = "2026.12.81338"
+edition = "2021"
+description = "测试专用：进程级环境隔离与临时目录夹具（仅 dev-dependencies 引用）"
+publish = false
+
+[dependencies]
+# 临时目录的 RAII 清理；与 core 的 dev-dependencies 同一版本，不引入新的解析。
+tempfile = "3"

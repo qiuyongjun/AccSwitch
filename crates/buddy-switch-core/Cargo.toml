@@ -57,4 +57,7 @@ windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security_Cr
 dirs = "5"
 # 测试夹具的隔离临时目录（RAII 清理）；正式产物零新增依赖。
 tempfile = "3"
+# 进程级环境隔离（锁 + TempEnv）。独立成 crate 的原因见其模块文档：
+# `#[cfg(test)]` 模块对 `tests/*.rs` 不可见，单元测试与集成测试无法共用同一份实现。
+buddy-switch-testkit = { path = "../buddy-switch-testkit" }
 

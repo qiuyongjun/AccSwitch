@@ -2333,7 +2333,7 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 
 ## 9. 工程收敛实施计划（2026-12-09）
 
-> 状态：待实施（方案）。
+> 状态：实施中（E01 已交付，E02–E10 待实施）。
 > 目标：保持现有业务效果和接口兼容，降低维护成本，提高回归质量与排障效率。
 > 交付方式：不走 PR，按 §9.2 的提交批次逐次落到开发分支，每次提交独立可回退。
 > 本轮审查发现的缺陷由当前修复任务处理；以下新增文件、命令及接口均为拟新增。
@@ -2388,7 +2388,7 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 
 ### 9.3 E01：行为测试入口与隔离夹具
 
-**文件**：新增 `scripts/behavior-test/support.mjs`、`run.mjs`；`package.json` 增加 `check:behavior`。Rust 侧新增 `crates/buddy-switch-testkit/`（`publish = false`，只放临时目录、`BUDDY_SWITCH_HOME` 覆盖和 `env_lock`，**不依赖 core**），core 以 dev-dependency 引入；新增 `tests/common/mod.rs` 复用它并补 core 类型夹具，`modules/trae/test_support.rs` 改为复用。
+**文件**：新增 `scripts/behavior-test/support.mjs`、`run.mjs`、`harness.test.mjs`、`resources.test.mjs`；`package.json` 增加 `check:behavior` 并接进 `npm run build`。Rust 侧新增 `crates/buddy-switch-testkit/`（`publish = false`，只放临时目录、`BUDDY_SWITCH_HOME` 覆盖和 `env_lock`，**不依赖 core**），core 以 dev-dependency 引入；新增 `tests/common/mod.rs` 复用它并补 core 类型夹具、`tests/account_remark_baseline.rs` 作为首条真实用例，`modules/trae/test_support.rs` 改为复用 testkit（`config::env_lock` 同步改为转出，保证单元测试与集成测试共用同一把锁）。
 
 > ⚠️ **不要**按“新增 `src/test_support.rs`（仅 `cfg(test)`）供 `tests/` 使用”来实现：集成测试是独立 crate，看不到库里 `#[cfg(test)]` 的项。现有 4 个集成测试文件（`cross_region_migration.rs` / `migrate_backup.rs` / `p5_trash_verify.rs` / `switch_region_binding.rs`）各自手写 `static ENV_LOCK` 与临时目录，正是这一限制的结果。另注意每个测试二进制各有自己的 `Mutex` 静态量，跨二进制并不互斥——串行仍依赖 `.cargo/config.toml` 的 `--test-threads=1`，testkit 的锁只在单二进制内生效，这一点要写进 testkit 的文档注释。
 
@@ -2401,7 +2401,9 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 - 不启动或关闭真实客户端、不调用真实上游；环境变量用例继续串行。
 - 测试加载真实代码，不复制业务实现；失败输出场景名称和实际结果，场景可单独运行。
 
-**入口**：拟新增 `npm run check:behavior -- --suite resources`；Rust 使用已迁移模块的定向 `cargo test -p buddy-switch-core <过滤名> -- --test-threads=1`。
+**入口**：`npm run check:behavior -- --suite resources`（已接进 `npm run build`）；Rust 使用已迁移模块的定向 `cargo test -p buddy-switch-core --test account_remark_baseline -- --test-threads=1`。
+
+> **实施记录（2026-12-09）**：HEAD 已有 3 条 `auto_restore` 用例失败（`trae_auto_restores_a_valid_snapshot_when_client_has_no_login` / `trae_auto_restore_prefers_the_observed_client_account` / `trae_auto_restore_ignores_a_logout_older_than_the_observation`）。已用「还原 HEAD 的 `TempEnv` 与 `env_lock` 实现」复跑确认，失败与 E01 无关。基线以**同一用例集合前后对比**为准，不要求全绿；这三条另开修复提交，不计入 E01。
 
 ### 9.4 E02：集中账号页缓存键
 
