@@ -359,6 +359,10 @@ fn read_json_object_for_merge(path: &std::path::Path) -> Result<Value, String> {
 /// 只查**来件真的会碰**的文件（与 `merge_gateway_committed` / Qoder 设置分支同口径）：
 /// - 网关分区：来件里出现且非 `null` 的子项才查对应文件；
 /// - 配置分区：只有 Qoder 的设置是「纯文件、损坏即错」，WB / Trae 由 `load_*` 兜底。
+///
+/// ⚠️ Qoder 设置必须按**导入的同一形状判据**检查：导入走
+/// [`read_json_object_for_merge`]（顶层必须是对象），预览若只查「能否解析」，
+/// `[]` / `42` 这类合法 JSON 就会预览通过、导入才失败（2026-12-09 复核 P2）。
 pub fn ensure_section_files_readable(
     scope: Scope,
     section: &str,
@@ -384,7 +388,10 @@ pub fn ensure_section_files_readable(
                 .map(|map| !map.is_empty())
                 .unwrap_or(false);
             if has_any {
-                read_json_file_for_merge(&qoder::paths::settings_file())?;
+                // ★ 与导入**逐字同判据**（2026-12-09 复核 P2）：`[]` / 数字也是合法
+                //   JSON，但导入按顶层键合并、要求对象 —— 预览必须提前报同一个错，
+                //   否则账号分区已落盘、配置分区才失败。
+                read_json_object_for_merge(&qoder::paths::settings_file())?;
             }
             Ok(())
         }
@@ -431,6 +438,35 @@ fn gateway_files(scope: Scope) -> Result<Vec<(&'static str, Option<std::path::Pa
             ("models", None),
         ],
     })
+}
+
+/// 网关分区**预览用**的来件：只保留该作用域真的有落盘文件、且值非 `null` 的子项。
+///
+/// 与 [`merge_gateway_committed`] 的「遍历 + 跳过」规则逐字一致：
+/// - `gateway_files(scope)` 里路径为 `None` 的子项（Trae / Qoder 的 `models`）导入不写；
+/// - 值为 `null` 的子项导入直接跳过（「备份里没有这一项」）。
+///
+/// 少了这层过滤，正常备份里的 `models: null` 会被 [`merge_object_section`] 计成「新增」，
+/// 而实际导入什么都不做 —— 预览与执行分叉（2026-12-09 复核 P2）。
+pub(crate) fn gateway_preview_payload(scope: Scope, incoming: &Value) -> Result<Value, String> {
+    let Some(incoming_map) = incoming.as_object() else {
+        // 形状不对：导入同样一项都不写，原样交给合并函数（它会返回空计数）。
+        return Ok(incoming.clone());
+    };
+    let mut out = Map::new();
+    for (key, path) in gateway_files(scope)? {
+        if path.is_none() {
+            continue;
+        }
+        let Some(value) = incoming_map.get(key) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        out.insert(key.to_string(), value.clone());
+    }
+    Ok(Value::Object(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -1525,6 +1561,59 @@ mod tests {
         assert_eq!(read_json_file(&keys_path)[0]["id"], json!("k1"));
     }
 
+    /// ★ 2026-12-09 复核 P2：Trae / Qoder 正常备份里的 `models: null` 不得被预览计成新增。
+    ///
+    /// 实际导入（[`merge_gateway_committed`]）跳过 `null`，且这两个产品的 `models`
+    /// 根本没有落盘文件；预览若直接交给 `merge_object_section` 会多算一项。
+    ///
+    /// 可证伪：去掉预览里的 [`gateway_preview_payload`] ⇒ 预览 `added` 比导入多 1。
+    #[test]
+    fn gateway_preview_ignores_null_and_fileless_subitems_like_import() {
+        let (_dir, _guard) = isolated_home("gateway-null-models");
+        let text = json!({
+            "kind": "buddy-switch-backup",
+            "formatVersion": 1,
+            "scopes": {
+                "trae-cn": {
+                    "gateway": {
+                        "config": { "enabled": true },
+                        "keys": [{ "id": "k1", "hash": "h1" }],
+                        "models": null,
+                    },
+                },
+            },
+        })
+        .to_string();
+
+        let preview =
+            crate::modules::backup::preview_import_backup(&text, ConflictPolicy::KeepLocal)
+                .expect("预览");
+        let preview_row = preview["scopes"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["scope"] == json!("trae-cn")))
+            .expect("trae-cn 行");
+        let preview_added = preview_row["added"].as_u64().unwrap_or(0);
+
+        let imported = crate::modules::backup::import_backup(
+            &text,
+            ConflictPolicy::KeepLocal,
+            &Default::default(),
+            &[],
+        )
+        .expect("导入");
+        let import_row = imported["perScope"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["scope"] == json!("trae-cn")))
+            .expect("trae-cn 行");
+
+        assert_eq!(
+            import_row["added"].as_u64().unwrap_or(0),
+            preview_added,
+            "预览与导入的新增计数必须一致：{preview_row} vs {import_row}"
+        );
+        assert_eq!(preview_added, 2, "config + keys 两项；models 为 null 不得计入");
+    }
+
     /// ★ 2026-12-09 修复的**端到端**回归：新机器（网关文件全不存在）导入时，
     /// 默认 `KeepLocal` 也必须把网关配置与密钥**建出来**。
     ///
@@ -1613,6 +1702,46 @@ mod tests {
             std::fs::read_to_string(&keys_path).unwrap(),
             "{ broken",
             "损坏文件不能被导入静默抹掉"
+        );
+    }
+
+    /// ★ 2026-12-09 复核 P2：Qoder `settings.json` 是**合法 JSON 但顶层不是对象**
+    /// （`[]` / 数字）时，预览必须与导入报同一个错。
+    ///
+    /// 此前预览只查「能否解析」⇒ 数组能过；导入要求顶层对象 ⇒ 账号分区先落盘、
+    /// 配置分区才失败。可证伪：把 `ensure_section_files_readable` 的 Qoder 分支退回
+    /// `read_json_file_for_merge`，预览会返回 `Ok`，本用例第一条断言变红。
+    #[test]
+    fn preview_refuses_non_object_qoder_settings_like_import() {
+        let (_dir, _guard) = isolated_home("preview-qoder-nonobject");
+        let path = qoder::paths::settings_file();
+        std::fs::create_dir_all(path.parent().expect("父目录")).expect("建目录");
+        std::fs::write(&path, "[]").expect("写数组设置");
+
+        let text = json!({
+            "kind": "buddy-switch-backup",
+            "formatVersion": 1,
+            "scopes": { "qoder-cn": { "config": { "theme": "dark" } } },
+        })
+        .to_string();
+
+        let preview_error =
+            crate::modules::backup::preview_import_backup(&text, ConflictPolicy::KeepLocal)
+                .expect_err("非对象设置必须让预览报错");
+        assert!(preview_error.contains("不是 JSON 对象"), "{preview_error}");
+
+        let summary = crate::modules::backup::import_backup(
+            &text,
+            ConflictPolicy::KeepLocal,
+            &Default::default(),
+            &[],
+        )
+        .expect("导入编排本身应返回汇总（失败记在分区内）");
+        assert_eq!(summary["failed"], json!(1), "该分区应计失败：{summary}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[]",
+            "非对象设置不得被导入覆盖"
         );
     }
 

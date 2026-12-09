@@ -51,7 +51,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 use crate::modules::backup_sections::{
-    backup_sections, ensure_section_files_readable, SectionCounts,
+    backup_sections, ensure_section_files_readable, gateway_preview_payload, SectionCounts,
 };
 use crate::modules::config;
 use crate::modules::export_import::ConflictPolicy;
@@ -482,7 +482,15 @@ pub fn preview_import_backup_for(
             if spec.id == "accounts" {
                 need_relogin += count_needs_relogin(incoming);
             }
-            let section = (spec.merge)(scope, &mut local, incoming, policy);
+            // ★ 网关预览必须复用实际导入的「空值跳过 + 无落盘文件的子项忽略」规则
+            //   （2026-12-09 复核 P2）：正常备份里的 `models: null` 导入会跳过，
+            //   直接交给 `merge_object_section` 会被计成「新增」。
+            let section = if spec.id == "gateway" {
+                let effective = gateway_preview_payload(scope, incoming)?;
+                (spec.merge)(scope, &mut local, &effective, policy)
+            } else {
+                (spec.merge)(scope, &mut local, incoming, policy)
+            };
             counts.added += section.added;
             counts.overwritten += section.overwritten;
             counts.skipped += section.skipped;
@@ -544,12 +552,40 @@ pub fn import_backup(
     match &result {
         // 有分区失败时是 `partial`：调用方据此区分「全成功」与「部分成功」。
         Ok(value) if value.get("failed").and_then(Value::as_u64).unwrap_or(0) > 0 => {
-            op.finish("partial")
+            /* ★ 分区失败必须留下 **ERROR** 级日志（2026-12-09 复核 P2）。
+            诊断包的 `recentErrors` 只读 ERROR：此前这里只 `finish("partial")`（INFO），
+            配置 / 网关分区写失败时没有任何原因可查 —— 全部失败也一样。
+            保留 `result=partial` 的汇总语义，同时带上失败作用域与具体错误。 */
+            op.fail("partial", &partial_failure_summary(value))
         }
         Ok(_) => op.finish("ok"),
         Err(error) => op.fail("failed", error),
     }
     result
+}
+
+/// 部分失败的分区摘要（`scope: error` 逐条拼接），供操作日志的 ERROR 行使用。
+///
+/// 只取 `perScope` 里带 `error` 的行：未知 scope 与合并失败都已写入该字段，
+/// 两类失败单元都不会漏。`operation_log::fail` 另有 400 字符上限，这里不再截断。
+fn partial_failure_summary(value: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(rows) = value.get("perScope").and_then(Value::as_array) {
+        for row in rows {
+            let (Some(scope), Some(error)) = (
+                row.get("scope").and_then(Value::as_str),
+                row.get("error").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            parts.push(format!("{scope}: {error}"));
+        }
+    }
+    if parts.is_empty() {
+        // 形状异常兜底：宁可给一句「没有具体原因」，也不能静默当成全成功。
+        return "部分分区失败（汇总未给出具体原因）".to_string();
+    }
+    format!("{} 个作用域失败 — {}", parts.len(), parts.join("；"))
 }
 
 fn import_backup_inner(
@@ -1588,6 +1624,62 @@ mod tests {
             crate::modules::account::load_accounts_for(crate::modules::region::Region::Cn).len(),
             1,
             "未知 scope 的记录不得回落到已知 scope：{summary}"
+        );
+
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★ 2026-12-09 复核 P2：分区失败时**必须留下 ERROR 级原因**，同时保留 `partial` 汇总。
+    ///
+    /// 诊断包的 `recentErrors` 只读 ERROR：此前 partial 只写 INFO `finish`，配置 / 网关
+    /// 分区写失败（乃至全部失败）在诊断包里没有任何记录。
+    ///
+    /// 可证伪：把 `import_backup` 的 partial 分支改回 `op.finish("partial")` ⇒
+    /// ERROR 摘要里找不到本次失败，本用例变红。
+    #[test]
+    fn partial_import_failure_is_logged_as_error_with_scope_and_reason() {
+        let home = isolated_home("partial-log");
+        let _guard = crate::modules::config::HomeOverrideGuard::set(&home);
+        let _ = crate::modules::runtime_log::clear();
+
+        // 合法 JSON、顶层不是对象 ⇒ qoder-cn 的配置分区失败（其余 scope 不受影响）。
+        let settings = crate::modules::qoder::paths::settings_file();
+        std::fs::create_dir_all(settings.parent().expect("父目录")).expect("建目录");
+        std::fs::write(&settings, "[]").expect("写非对象设置");
+
+        let text = json!({
+            "kind": BACKUP_KIND,
+            "formatVersion": SUPPORTED_FORMAT_VERSION,
+            "scopes": { "qoder-cn": { "config": { "theme": "dark" } } },
+        })
+        .to_string();
+
+        let summary = import_backup(
+            &text,
+            ConflictPolicy::KeepLocal,
+            &BackupSelection::default(),
+            &[],
+        )
+        .expect("编排应返回部分失败汇总");
+        assert_eq!(summary["failed"], json!(1), "{summary}");
+
+        let errors = crate::modules::runtime_log::read(&json!({ "level": "error", "limit": 50 }));
+        let messages: Vec<&str> = errors["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["message"].as_str())
+            .collect();
+        assert!(
+            messages.iter().any(|line| {
+                line.contains("kind=backup-import")
+                    && line.contains("event=fail")
+                    && line.contains("result=partial")
+                    && line.contains("qoder-cn")
+                    && line.contains("不是 JSON 对象")
+            }),
+            "部分失败必须留下可定位的 ERROR 摘要：{messages:?}"
         );
 
         drop(_guard);
