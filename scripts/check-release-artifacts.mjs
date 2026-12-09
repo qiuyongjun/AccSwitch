@@ -82,7 +82,9 @@ function listFiles(root) {
 }
 
 function scan(root, expectedVersion, commit, versionSources) {
-  const files = listFiles(root).filter((file) => path.basename(file) !== "release-manifest.json");
+  const files = listFiles(root).filter(
+    (file) => !/^release-manifest.*\.json$/i.test(path.basename(file)),
+  );
   const artifacts = files.map((file) => {
     // 相对路径而不是绝对路径：清单会被贴进 Release / issue，不能带用户目录。
     const name = path.relative(root, file).split(path.sep).join("/");
@@ -111,14 +113,15 @@ function scan(root, expectedVersion, commit, versionSources) {
   add("artifacts-present", artifacts.length > 0, `files=${artifacts.length}`);
 
   const installers = artifacts.filter((item) => item.category === "installer");
+  const updaterArchives = artifacts.filter((item) => item.category === "updater-archive");
   const updaters = artifacts.filter((item) => item.category === "updater-manifest");
 
   // CLI-only job（如 linux-arm64）没有安装包：不算失败，但必须显式记录。
   add(
     "installer-presence",
     true,
-    installers.length > 0
-      ? `installers=${installers.length}`
+    installers.length + updaterArchives.length > 0
+      ? `installers=${installers.length} updaterArchives=${updaterArchives.length}`
       : "本 job 无安装包（CLI-only / bundles 为空），跳过安装包核对",
   );
 
@@ -127,6 +130,17 @@ function scan(root, expectedVersion, commit, versionSources) {
       `installer-version:${item.name}`,
       item.name.includes(expectedVersion),
       `文件名必须含版本 ${expectedVersion}`,
+    );
+  }
+
+  // 固定名的**更新包**（`AccSwitch-windows-x86_64-setup.exe` 等）是安装包的副本，
+  // 名字刻意不带版本（updater 清单靠它固定引用）。它们不参与版本名检查，
+  // 但必须有同名 `.sig` —— 否则自动更新拿不到签名。
+  for (const item of updaterArchives) {
+    add(
+      `updater-archive-signature:${item.name}`,
+      artifacts.some((other) => other.name === `${item.name}.sig`),
+      "固定名更新包必须带同名 .sig",
     );
   }
 
@@ -169,6 +183,9 @@ function scan(root, expectedVersion, commit, versionSources) {
 function categorize(name) {
   if (/\.sig$/i.test(name)) return "signature";
   if (name === "latest.json" || /^latest[-.].*\.json$/i.test(name)) return "updater-manifest";
+  // 固定名的更新包：`AccSwitch-<os>-<arch>…`。它是安装包的副本，**刻意不带版本号**
+  // （updater 清单固定引用这个名字），不能按「安装包必须含版本」判失败。
+  if (/^AccSwitch-(windows|macos|linux)-/i.test(name)) return "updater-archive";
   // 先认安装包：CLI 裸二进制也可能叫 `accswitch*.exe`，不能只按前缀分类。
   const installer =
     /setup\.exe$/i.test(name) ||
@@ -237,6 +254,9 @@ function runSelfTest() {
   try {
     write("AccSwitch_1.2.3_x64-setup.exe", "installer");
     write("AccSwitch_1.2.3_x64-setup.exe.sig", "signature");
+    // 固定名更新包（真实 build 里由 `update_archive_name` 复制出来，名字不带版本）。
+    write("AccSwitch-windows-x86_64-setup.exe", "installer");
+    write("AccSwitch-windows-x86_64-setup.exe.sig", "signature");
     write("latest-windows-x86_64.json", JSON.stringify({ version: "1.2.3" }));
     write("buddy-switch-win32-x64.exe", "cli");
 

@@ -442,6 +442,8 @@ jobs:
 
       # E10：跨文件核对版本 / updater JSON / 旧包混入，并生成 SHA-256 清单。
       # 放在 upload 之前：清单与产物一起进 artifact，发布后能追到提交与哈希。
+      # ⚠️ 文件名带平台：发布阶段 `merge-multiple: true` 会把各平台 artifact 合并到
+      #    同一目录，同名清单只会剩下最后一份，其余平台的哈希记录就丢了。
       - name: Verify release artifacts
         shell: bash
         run: |
@@ -449,7 +451,7 @@ jobs:
             --dir dist-bin \
             --expect-version "$VER" \
             --commit "$GITHUB_SHA" \
-            --out dist-bin/release-manifest.json
+            --out "dist-bin/release-manifest-${{ matrix.name }}.json"
 
       - uses: actions/upload-artifact@v4
         with:
