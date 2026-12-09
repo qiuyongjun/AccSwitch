@@ -1060,7 +1060,7 @@ fn allowed_uids_for(policy: &crate::apikey::KeyPolicy, region: Region) -> Option
             let uid = account::get_str(&account, "uid")?;
             Some((uid, account::get_str(&account, "groupName")))
         });
-    crate::apikey::allowed_uids_for_policy(policy, accounts)
+    crate::apikey::allowed_uids_for_policy(policy, "wb", accounts)
 }
 
 /// 选号：优先账号池（有治理状态），池给不出时回落既有策略。

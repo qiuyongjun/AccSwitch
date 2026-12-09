@@ -23,6 +23,7 @@ import * as api from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
 import { formatDate } from "@/lib/format";
 import { useT } from "@/lib/i18n";
+import { effectiveScopeCount } from "@/lib/key-group-scope";
 import { traeRegionLabelOf, traeVariantLabel } from "@/lib/trae-types";
 import { allPrograms } from "@/lib/trae-variant-status";
 import type { TraeApiKeyRecord, TraeVariantId } from "@/lib/trae-types";
@@ -479,7 +480,11 @@ export function TraeApiKeyTable({
                       <KeyUsageCell policy={policy} usage={usageMap[key.id] ?? null} />
                     </td>
                     <td className="py-2 pr-4">
-                      <KeyScopeChip policy={policy} onOpenScope={() => setPermTarget(key)} />
+                      <KeyScopeChip
+                        policy={policy}
+                        accountCount={effectiveScopeCount(policy, traeAccounts, "trae")}
+                        onOpenScope={() => setPermTarget(key)}
+                      />
                     </td>
                     <td className="py-2 pr-4">
                       {revoked ? (
@@ -551,6 +556,7 @@ export function TraeApiKeyTable({
         usage={permTarget ? usageMap[permTarget.id] ?? null : null}
         accounts={traeAccounts}
         saving={permSaving}
+        namespace="trae"
         onSave={(next) => void onSavePolicy(next)}
       />
 

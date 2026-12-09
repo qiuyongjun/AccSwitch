@@ -295,7 +295,7 @@ fn allowed_uids_for(
         .accounts
         .into_iter()
         .map(|account| (account.uid, account.group));
-    crate::apikey::allowed_uids_for_policy(policy, accounts)
+    crate::apikey::allowed_uids_for_policy(policy, "qoder", accounts)
 }
 
 /// 一趟 Qoder chat 中继（**认证之后的全部逻辑**）—— 产品线入口与统一网关**共用这一份**。

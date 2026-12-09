@@ -49,6 +49,7 @@ import * as api from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
 import { formatDate } from "@/lib/format";
 import { useT } from "@/lib/i18n";
+import { effectiveScopeCount } from "@/lib/key-group-scope";
 import {
   KeyPermissionDrawer,
   KeyRowDetail,
@@ -1075,7 +1076,11 @@ export function UnifiedGatewayView({
                         <KeyUsageCell policy={policy} usage={usageMap[key.id] ?? null} />
                       </td>
                       <td className="py-2 pr-4">
-                        <KeyScopeChip policy={policy} onOpenScope={() => setPermTarget(key)} />
+                        <KeyScopeChip
+                          policy={policy}
+                          accountCount={effectiveScopeCount(policy, unifiedAccounts, "wb")}
+                          onOpenScope={() => setPermTarget(key)}
+                        />
                       </td>
                       <td className="py-2 pr-4">
                         <Badge
@@ -1156,6 +1161,9 @@ export function UnifiedGatewayView({
           usage={permTarget ? usageMap[permTarget.id] ?? null : null}
           accounts={unifiedAccounts}
           saving={permSaving}
+          // 选择器只展示 WorkBuddy 账号（见 unifiedAccounts 的构造），
+          // 分组授权因此必须限定在 wb 命名空间，不能连带放行 Qoder 的同名分组。
+          namespace="wb"
           onSave={(next) => void onSavePolicy(next)}
         />
 

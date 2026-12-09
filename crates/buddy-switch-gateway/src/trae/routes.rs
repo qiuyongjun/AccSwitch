@@ -931,7 +931,7 @@ fn allowed_uids_for(
         .membership
         .iter()
         .map(|(uid, group)| (uid.clone(), Some(group.clone())));
-    crate::apikey::allowed_uids_for_policy(policy, from_accounts.chain(from_membership))
+    crate::apikey::allowed_uids_for_policy(policy, "trae", from_accounts.chain(from_membership))
 }
 
 /// 非流式路径的按密钥 token 记账（issue #76）。

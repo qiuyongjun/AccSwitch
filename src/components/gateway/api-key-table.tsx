@@ -22,6 +22,7 @@ import * as api from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
 import { formatDate } from "@/lib/format";
 import { useT } from "@/lib/i18n";
+import { effectiveScopeCount } from "@/lib/key-group-scope";
 import { REGIONS, regionDescriptor } from "@/lib/region";
 import { cn } from "@/lib/utils";
 import type { ApiKeyRecord, QuotaMode, QuotaPeriod, QuotaUnit, Region, ScopeMode } from "@/lib/types";
@@ -373,6 +374,7 @@ export function ApiKeyTable({ className }: { className?: string }) {
                     <td className="py-2 pr-4">
                       <KeyScopeChip
                         policy={policy}
+                        accountCount={effectiveScopeCount(policy, permAccounts, "wb")}
                         onOpenScope={() => setPermTarget(key)}
                       />
                     </td>
@@ -571,6 +573,7 @@ export function ApiKeyTable({ className }: { className?: string }) {
         usage={permTarget ? usageMap[permTarget.id] ?? null : null}
         accounts={permAccounts}
         saving={permSaving}
+        namespace="wb"
         onSave={(next) => void onSavePolicy(next)}
       />
 

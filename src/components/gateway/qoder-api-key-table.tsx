@@ -23,6 +23,7 @@ import * as api from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
 import { formatDate } from "@/lib/format";
 import { useT } from "@/lib/i18n";
+import { effectiveScopeCount } from "@/lib/key-group-scope";
 import { normalizeQoderApiKeys, type QoderApiKeyRecord } from "@/lib/qoder-gateway";
 import { REGIONS, regionDescriptor } from "@/lib/region";
 import { scopeOf } from "@/lib/scope";
@@ -400,7 +401,11 @@ export function QoderApiKeyTable({
                       <KeyUsageCell policy={policy} usage={usageMap[key.id] ?? null} />
                     </td>
                     <td className="py-2 pr-4">
-                      <KeyScopeChip policy={policy} onOpenScope={() => setPermTarget(key)} />
+                      <KeyScopeChip
+                        policy={policy}
+                        accountCount={effectiveScopeCount(policy, qoderAccounts, "qoder")}
+                        onOpenScope={() => setPermTarget(key)}
+                      />
                     </td>
                     <td className="py-2 pr-4">
                       {revoked ? (
@@ -472,6 +477,7 @@ export function QoderApiKeyTable({
         usage={permTarget ? usageMap[permTarget.id] ?? null : null}
         accounts={qoderAccounts}
         saving={permSaving}
+        namespace="qoder"
         onSave={(next) => void onSavePolicy(next)}
       />
 

@@ -15,6 +15,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { useT } from "@/lib/i18n";
+import { grantGroup, isGroupGranted, revokeGroup } from "@/lib/key-group-scope";
 import type { KeyPolicy, KeyUsageSnapshot, QuotaMode, QuotaPeriod, QuotaUnit, ScopeMode } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
@@ -118,13 +119,16 @@ export function KeyScopeChip({
   policy,
   onOpenScope,
   className,
+  accountCount,
 }: {
   policy: KeyPolicy;
   onOpenScope: () => void;
   className?: string;
+  /** 生效账号数（显式名单 ∪ 分组当前成员）；缺省退回「名单项数」。 */
+  accountCount?: number;
 }) {
   const t = useT();
-  const count = policy.scopeAccounts.length + policy.scopeGroups.length;
+  const count = accountCount ?? policy.scopeAccounts.length + policy.scopeGroups.length;
   const all = policy.scopeMode !== "selected";
   return (
     <button
@@ -207,7 +211,7 @@ export function KeyRowDetail({
                 {name}
               </span>
             ))
-          ) : (
+          ) : policy.scopeGroups.length > 0 ? null : (
             <span className="text-[11.5px] text-destructive">
               {t("wbStats.keyPerm.emptyScopeWarning")}
             </span>
@@ -258,6 +262,7 @@ export function KeyPermissionDrawer({
   usage,
   accounts,
   saving,
+  namespace,
   onSave,
 }: {
   open: boolean;
@@ -267,6 +272,14 @@ export function KeyPermissionDrawer({
   usage: KeyUsageSnapshot | null;
   accounts: KeyPermissionAccount[];
   saving: boolean;
+  /**
+   * 分组授权的产品作用域（`wb` / `qoder` / `trae`）。
+   *
+   * ★ 统一网关的一把 Key 可同时允许多个产品，而本抽屉只展示**一个产品**的账号；
+   *   分组若只存裸组名，勾选 WB 的「主力」会连带授权 Qoder 的同名分组。
+   *   新写入的条目一律带此前缀（见 `lib/key-group-scope.ts`）。
+   */
+  namespace: string;
   onSave: (next: KeyPolicy) => void;
 }) {
   const t = useT();
@@ -312,10 +325,10 @@ export function KeyPermissionDrawer({
     const ids = new Set(draft.scopeAccounts);
     for (const account of accounts) {
       const group = account.group?.trim();
-      if (group && draft.scopeGroups.includes(group)) ids.add(account.id);
+      if (group && isGroupGranted(draft.scopeGroups, namespace, group)) ids.add(account.id);
     }
     return ids.size;
-  }, [accounts, draft.scopeAccounts, draft.scopeGroups]);
+  }, [accounts, draft.scopeAccounts, draft.scopeGroups, namespace]);
 
   function patch(next: Partial<KeyPolicy>) {
     setDraft((prev) => ({ ...prev, ...next }));
@@ -327,7 +340,7 @@ export function KeyPermissionDrawer({
       const group = target?.group?.trim();
       /* 这一行当前是否被**整组授权**覆盖：是则先把整组落成显式名单，再改这一行。
          否则用户点掉一个成员，界面上毫无变化（分组授权仍然覆盖它）—— 假控件。 */
-      const viaGroup = Boolean(group) && prev.scopeGroups.includes(group as string);
+      const viaGroup = Boolean(group) && isGroupGranted(prev.scopeGroups, namespace, group as string);
       const baseAccounts = viaGroup
         ? Array.from(
             new Set([
@@ -336,9 +349,8 @@ export function KeyPermissionDrawer({
             ]),
           )
         : prev.scopeAccounts;
-      const baseGroups = viaGroup
-        ? prev.scopeGroups.filter((g) => g !== group)
-        : prev.scopeGroups;
+      const baseGroups =
+        viaGroup && group ? revokeGroup(prev.scopeGroups, namespace, group) : prev.scopeGroups;
       const set = new Set(baseAccounts);
       if (set.has(id)) set.delete(id);
       else set.add(id);
@@ -358,19 +370,19 @@ export function KeyPermissionDrawer({
   function toggleGroup(group: string) {
     setDraft((prev) => {
       const members = accounts.filter((a) => a.group?.trim() === group).map((a) => a.id);
-      const inGroups = prev.scopeGroups.includes(group);
+      const inGroups = isGroupGranted(prev.scopeGroups, namespace, group);
       const allMembersSelected =
         members.length > 0 && members.every((id) => prev.scopeAccounts.includes(id));
       if (inGroups || allMembersSelected) {
         return {
           ...prev,
-          scopeGroups: prev.scopeGroups.filter((g) => g !== group),
+          scopeGroups: revokeGroup(prev.scopeGroups, namespace, group),
           scopeAccounts: prev.scopeAccounts.filter((id) => !members.includes(id)),
         };
       }
       return {
         ...prev,
-        scopeGroups: [...prev.scopeGroups, group],
+        scopeGroups: grantGroup(prev.scopeGroups, namespace, group),
         // 成员已逐个勾选的，收进分组授权后从白名单移除，避免同一份授权记两遍
         scopeAccounts: prev.scopeAccounts.filter((id) => !members.includes(id)),
       };
@@ -520,7 +532,7 @@ export function KeyPermissionDrawer({
                       /* 分组的「已选」有两种来源：整组授权（`scopeGroups`，动态跟随成员）
                          或成员被逐个勾选（`scopeAccounts`）。只认后者会让整组授权的按钮
                          永远显示未选中，用户会重复点一次把它变成静态快照。 */
-                      const inGroup = draft.scopeGroups.includes(group);
+                      const inGroup = isGroupGranted(draft.scopeGroups, namespace, group);
                       const individually = members.filter((a) =>
                         draft.scopeAccounts.includes(a.id),
                       ).length;
@@ -551,7 +563,8 @@ export function KeyPermissionDrawer({
                   {filtered.map((account) => {
                     const group = account.group?.trim();
                     // 勾选态 = 显式白名单 ∪ 整组授权覆盖（否则整组授权时每行都显示未勾选）。
-                    const viaGroup = Boolean(group) && draft.scopeGroups.includes(group as string);
+                    const viaGroup =
+                      Boolean(group) && isGroupGranted(draft.scopeGroups, namespace, group as string);
                     const on = draft.scopeAccounts.includes(account.id) || viaGroup;
                     return (
                       <label
@@ -590,7 +603,7 @@ export function KeyPermissionDrawer({
               scope:
                 draft.scopeMode !== "selected"
                   ? t("wbStats.keyPerm.allAccounts")
-                  : `${draft.scopeAccounts.length + draft.scopeGroups.length}`,
+                  : `${effectiveCount}`,
               quota:
                 !limited || draft.quotaLimit <= 0
                   ? t("wbStats.keyPerm.unlimited")

@@ -199,6 +199,7 @@ pub fn scope_allows(
     scope_mode: ScopeMode,
     scope_accounts: &[String],
     scope_groups: &[String],
+    namespace: &str,
     account_uid: &str,
     account_group: Option<&str>,
 ) -> bool {
@@ -208,10 +209,23 @@ pub fn scope_allows(
     if scope_accounts.iter().any(|uid| uid == account_uid) {
         return true;
     }
-    match account_group {
-        Some(group) if !group.is_empty() => scope_groups.iter().any(|g| g == group),
-        _ => false,
-    }
+    // 两侧都 trim：Qoder 导入会保留组名的首尾空格，界面保存时却去空白 ——
+    // 不统一就会出现「界面显示已授权、后端拒绝」。
+    let Some(group) = account_group.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    scope_groups.iter().any(|entry| {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return false;
+        }
+        match entry.split_once(':') {
+            // 带产品前缀的新条目：只在对应产品生效（统一网关一把 Key 可允许多产品）。
+            Some((product, name)) => product == namespace && name.trim() == group,
+            // 旧的无前缀条目：保持改造前的并集语义 —— 升级不能静默收回历史权限。
+            None => entry == group,
+        }
+    })
 }
 
 /// 按**Key 记录**判定（`account_allowed` 的原签名）。
@@ -224,17 +238,29 @@ pub fn account_allowed(
         record.scope_mode,
         &record.scope_accounts,
         &record.scope_groups,
+        // 旧入口不区分产品：只匹配无前缀条目（与改造前逐字一致）。
+        "",
         account_uid,
         account_group,
     )
 }
 
 /// 按**Key 策略**判定（中继路径只拿得到 `KeyPolicy`）。
-pub fn policy_allows(policy: &KeyPolicy, account_uid: &str, account_group: Option<&str>) -> bool {
+///
+/// `namespace` 是**目标产品**（`wb` / `trae` / `qoder`）：带前缀的分组授权只在
+/// 对应产品生效，避免统一网关的一把 Key 在 WB 勾了「主力」就连带放行 Qoder 的
+/// 同名分组。无前缀的旧条目仍按并集命中。
+pub fn policy_allows(
+    policy: &KeyPolicy,
+    namespace: &str,
+    account_uid: &str,
+    account_group: Option<&str>,
+) -> bool {
     scope_allows(
         policy.scope_mode,
         &policy.scope_accounts,
         &policy.scope_groups,
+        namespace,
         account_uid,
         account_group,
     )
@@ -247,7 +273,11 @@ pub fn policy_allows(policy: &KeyPolicy, account_uid: &str, account_group: Optio
 ///
 /// ★ 展开**只增不删**：`scope_accounts` 里显式写进去的 uid 即使账号库里已经没有，
 /// 也要保留 —— 用户改完策略发现「少了一个号」是无从解释的。
-pub fn allowed_uids_for_policy<I>(policy: &KeyPolicy, accounts: I) -> Option<HashSet<String>>
+pub fn allowed_uids_for_policy<I>(
+    policy: &KeyPolicy,
+    namespace: &str,
+    accounts: I,
+) -> Option<HashSet<String>>
 where
     I: IntoIterator<Item = (String, Option<String>)>,
 {
@@ -260,6 +290,7 @@ where
             policy.scope_mode,
             &policy.scope_accounts,
             &policy.scope_groups,
+            namespace,
             &uid,
             group.as_deref(),
         ) {
@@ -1305,7 +1336,7 @@ mod tests {
             ("u-no-group".to_string(), None),
             ("u-empty-group".to_string(), Some(String::new())),
         ];
-        let allowed = allowed_uids_for_policy(&policy, accounts).expect("Selected 必须给出集合");
+        let allowed = allowed_uids_for_policy(&policy, "wb", accounts).expect("Selected 必须给出集合");
         assert!(allowed.contains("u-explicit"), "{allowed:?}");
         assert!(allowed.contains("u-by-group"), "{allowed:?}");
         assert!(!allowed.contains("u-other-group"), "{allowed:?}");
@@ -1319,6 +1350,46 @@ mod tests {
         );
     }
 
+    /// 带产品前缀的分组授权只在对应产品生效。
+    ///
+    /// 反例（改坏会红）：去掉 `namespace` 比较 ⇒ 在统一网关的 WB 选择器里勾「主力」，
+    /// Qoder 里同名的「主力」也被放行，而界面上根本看不到那些号。
+    #[test]
+    fn qualified_groups_are_scoped_to_their_product() {
+        let policy = scope_policy(&[], &["wb:主力"]);
+        assert!(policy_allows(&policy, "wb", "u1", Some("主力")));
+        assert!(!policy_allows(&policy, "qoder", "u1", Some("主力")));
+        assert!(!policy_allows(&policy, "trae", "u1", Some("主力")));
+
+        let allowed = allowed_uids_for_policy(
+            &policy,
+            "qoder",
+            vec![("u-qoder".to_string(), Some("主力".to_string()))],
+        )
+        .expect("Selected 必须给出集合");
+        assert!(
+            !allowed.contains("u-qoder"),
+            "Qoder 的同名分组不得被 WB 的分组授权放行: {allowed:?}"
+        );
+    }
+
+    /// 旧的无前缀条目保持并集语义（升级不收回历史权限）；两侧空白必须归一。
+    #[test]
+    fn legacy_groups_stay_cross_product_and_matching_trims() {
+        let legacy = scope_policy(&[], &["主力"]);
+        assert!(policy_allows(&legacy, "wb", "u1", Some("主力")));
+        assert!(
+            policy_allows(&legacy, "qoder", "u1", Some("主力")),
+            "旧条目在升级后仍按原语义命中，不能静默收回权限"
+        );
+
+        let spaced = scope_policy(&[], &["  主力  "]);
+        assert!(
+            policy_allows(&spaced, "qoder", "u1", Some(" 主力 ")),
+            "组名两侧空白必须归一（Qoder 导入会保留原始空格）"
+        );
+    }
+
     /// ★ 只增不删：显式写进策略的 uid 即使账号库里已经没有了，也必须留在集合里。
     ///
     /// 反例（改坏会红）：把 seed 改成「遍历 accounts 的产物」⇒ 用户会看到「改完策略
@@ -1326,7 +1397,7 @@ mod tests {
     #[test]
     fn explicit_accounts_survive_a_missing_account_record() {
         let policy = scope_policy(&["u-deleted"], &[]);
-        let allowed = allowed_uids_for_policy(&policy, Vec::<(String, Option<String>)>::new())
+        let allowed = allowed_uids_for_policy(&policy, "wb", Vec::<(String, Option<String>)>::new())
             .expect("Selected 必须给出集合");
         assert_eq!(
             allowed.into_iter().collect::<Vec<_>>(),
@@ -1342,11 +1413,11 @@ mod tests {
         let mut policy = scope_policy(&["u1"], &[]);
         policy.scope_mode = ScopeMode::All;
         assert!(
-            allowed_uids_for_policy(&policy, vec![("u2".to_string(), None)]).is_none(),
+            allowed_uids_for_policy(&policy, "wb", vec![("u2".to_string(), None)]).is_none(),
             "`All` 必须返回 None（不过滤），而不是一个空集合"
         );
         // 判定侧同口径：`All` 对任何号都放行，哪怕名单里写着别人。
-        assert!(policy_allows(&policy, "u2", None));
-        assert!(scope_allows(ScopeMode::All, &[], &[], "anything", None));
+        assert!(policy_allows(&policy, "wb", "u2", None));
+        assert!(scope_allows(ScopeMode::All, &[], &[], "", "anything", None));
     }
 }
