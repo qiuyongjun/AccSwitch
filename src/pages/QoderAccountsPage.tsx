@@ -78,12 +78,7 @@ import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ClientlessStrip } from "@/components/clientless-notice";
 import * as api from "@/lib/api";
-import type {
-  QoderAccountView,
-  QoderCheckinRow,
-  QoderCreditsRow,
-  QoderProgramStatus,
-} from "@/lib/api";
+import type { QoderAccountView, QoderCreditsRow } from "@/lib/api";
 import { accountSearchText } from "@/lib/account-search";
 import {
   filterAccounts,
@@ -131,32 +126,9 @@ import { useQoderDetailModel } from "@/lib/use-qoder-detail-model";
 import { useQoderCheckinModel } from "@/lib/use-qoder-checkin-model";
 import type { FailedItem } from "@/lib/use-qoder-checkin-model";
 import { useQoderSwitchModel } from "@/lib/use-qoder-switch-model";
+import { peekQoderEnrichment } from "@/lib/qoder-account-data";
+import { useQoderAccountData } from "@/lib/use-qoder-account-data";
 
-
-/**
- * 额度 / 签到 / 程序位的**上次成功快照**（按作用域隔离）。
- *
- * 这三份数据是页面私有 state，且带「部分失败保留旧值」的合并语义，搬进通用
- * `useCachedResource` 会改变失败规则。这里只做**首屏占位**：重挂载先渲染上次结果，
- * 同时照常向后台上游请求 —— 请求次数与失败语义都不变，只消除「空白等几十秒」。
- */
-interface QoderEnrichmentSnapshot {
-  credits: Record<string, QoderCreditsRow>;
-  checkinRows: Record<string, QoderCheckinRow>;
-  checkinUnavailable: boolean;
-  programs: QoderProgramStatus[] | null;
-}
-const enrichmentCache = new Map<string, QoderEnrichmentSnapshot>();
-
-/**
- * 三路快照的**短新鲜窗口**：窗口内重挂载不重复打上游。
- *
- * 额度与签到都是真上游请求（签到链路的身份探测还可能跑本机组件），
- * 切到别的页再切回来就再等一轮没有意义。写操作 / 用户主动刷新必须传
- * `force` 绕开窗口，保证变更后立刻拿到新值。
- */
-const ENRICHMENT_FRESH_MS = 30_000;
-const enrichmentFetchedAt = new Map<string, number>();
 
 /**
  * Qoder 账号页 —— 作用域外壳。
@@ -202,10 +174,7 @@ function QoderAccountsPanel({
   const [importing, setImporting] = useState(false);
 
   /* ── 额度 / 签到（**上游调用**，与账号列表分开加载；见文件头「加载策略」） ── */
-  const cachedEnrichment = enrichmentCache.get(scope);
-  const [credits, setCredits] = useState<Record<string, QoderCreditsRow>>(
-    () => cachedEnrichment?.credits ?? {},
-  );
+  const cachedEnrichment = peekQoderEnrichment(scope);
   /**
    * 跨重启的**展示层**额度缓存（`localStorage`）。
    *
@@ -213,24 +182,6 @@ function QoderAccountsPanel({
    * 每条都带写入时刻 ⇒ 展示时必须补「上次读数 · N 分钟前」。
    */
   const [cachedCredits, setCachedCredits] = useState<Record<string, CachedQoderCredit>>({});
-  /* 程序位状态（只读）：决定页脚程序位行、「当前登录」徽章与「切换到此账号」的可用性。 */
-  const [programs, setPrograms] = useState<QoderProgramStatus[] | null>(
-    () => cachedEnrichment?.programs ?? null,
-  );
-  /**
-   * 额度 / 签到 / 程序位这一轮是否在飞 —— 页头「正在同步…」判据之一。
-   *
-   * 不需要「哪一路」的粒度：页头只回答「在同步吗」，逐值反馈归卡片自己。
-   */
-  const [enrichmentLoading, setEnrichmentLoading] = useState(false);
-  /**
-   * 页头同步指示的总判据。
-   *
-   * ⚠️ 账号列表 / 本机来源用资源缓存的 `pending`（`loading` 只是骨架屏判据，
-   * 有旧值时恒为 false）；额度那一路是页面自己的 state（见 `loadEnrichment`）。
-   * 三者任一在飞都算「正在同步」，否则用户看到的仍是「几秒后突然刷新」。
-   */
-  const syncing = accountResource.pending || sourceResource.pending || enrichmentLoading;
 
   /* ── 视图参数（页内 state，不进 URL、不进全局 store —— `account-list-view.ts` 的纪律） ── */
   const [query, setQuery] = useState("");
@@ -264,15 +215,6 @@ function QoderAccountsPanel({
   const [packsLoading, setPacksLoading] = useState<Record<string, boolean>>({});
   /** 每账号上次取数时刻（TTL 用 ref：改它不该触发重渲染）。 */
   const packsFetchedAt = useRef<Record<string, number>>({});
-  /**
-   * 聚合额度的最新值。
-   *
-   * `loadPacks` 是异步回调，闭包里的 `credits` 可能已过期；补取判断必须读 ref。
-   */
-  const creditsRef = useRef(credits);
-  useEffect(() => {
-    creditsRef.current = credits;
-  }, [credits]);
   /** 单账号聚合额度补取的进行中集合（逐包与聚合是两条独立通道）。 */
   const creditFetchInflight = useRef<Set<string>>(new Set());
 
@@ -308,11 +250,6 @@ function QoderAccountsPanel({
   const [renewingUids, setRenewingUids] = useState<ReadonlySet<string>>(() => new Set());
   /** 失败态「重新检测」按钮的进行中态（操作进行中 ⇒ 按钮内 Loader2）。 */
   const { busy: refreshBusy, run } = useRefreshAction();
-
-  /**
-   * 辅助读取可能重叠，旧响应不得覆盖更新的结果；账号列表由资源缓存处理同类竞态。
-   */
-  const enrichmentSeq = useRef(0);
 
   /**
    * 组件是否仍挂载（切换作用域即卸载）。
@@ -382,107 +319,46 @@ function QoderAccountsPanel({
   );
 
   /**
-   * 拉额度 / 签到 / 程序位（三路互不依赖）。
+   * 额度 / 签到 / 程序位：新鲜窗口、三路并行、分层落地、失败保留旧值，
+   * 全部由 `useQoderAccountData` 的控制器负责（实现与验收见 `qoder-account-data.ts`）。
    *
-   * ⚠️ 每路独立结算：**一条失败不该拖垮另一条，也不该拖慢另一条**
-   * （区域未开放签到 ≠ 额度也拿不到；本机程序位更不能等上游）。失败时
-   * **保持上一份快照**（不清空）—— 清空会把「暂时取不到」显示成「没有额度」。
+   * 页面只注入三个回调：
+   * - `onCheckin` / `onCheckinFailed` → 签到模型（读数与「已尝试」标记）；
+   * - `onCreditsLoaded` → 跨重启展示缓存。
    */
-  const loadEnrichment = useCallback(async (options?: { force?: boolean }) => {
-    /* ★ 新鲜窗口：本轮快照刚成功落地过，重挂载/切回作用域直接用内存值，
-       不再打一轮上游（签到链路的身份探测冷启动要数秒）。
-       `checkinLoaded` 同步置位，抽屉的按需补取不会被这个「跳过」永久挂起。 */
-    if (
-      !options?.force &&
-      enrichmentCache.has(scope) &&
-      Date.now() - (enrichmentFetchedAt.get(scope) ?? 0) < ENRICHMENT_FRESH_MS
-    ) {
-      /* 本轮快照没发，但「已尝试」的契约同样成立（补取不必等一个不会来的快照）。 */
-      markAttempted();
-      return;
-    }
+  const {
+    credits,
+    programs,
+    loading: enrichmentLoading,
+    load: loadEnrichment,
+    invalidate: invalidateEnrichmentFreshness,
+    reset: resetEnrichment,
+    setCredits,
+    setPrograms,
+  } = useQoderAccountData({
+    scope,
+    onCheckin: applySnapshot,
+    onCheckinFailed: markAttempted,
+    onCreditsLoaded: rememberCredits,
+  });
 
-    const request = ++enrichmentSeq.current;
-    const live = () => request === enrichmentSeq.current;
-    /**
-     * 页头「正在同步…」的额度 / 签到 / 程序位这一路。
-     *
-     * 账号列表有自己的资源缓存（`pending`），但额度与签到是**上游请求**（实测 ~4s），
-     * 它们的落地此前完全静默 —— 卡片上的数字就是「几秒后突然变」。
-     * 收尾放在 `finally` 且**只有本轮仍是最新**才清（见下），避免被取代的一轮
-     * 把新请求的提示一起关掉。
-     */
-    setEnrichmentLoading(true);
+  /**
+   * 页头同步指示的总判据。
+   *
+   * ⚠️ 账号列表 / 本机来源用资源缓存的 `pending`（`loading` 只是骨架屏判据，
+   * 有旧值时恒为 false）；额度那一路由控制器回调。三者任一在飞都算「正在同步」。
+   */
+  const syncing = accountResource.pending || sourceResource.pending || enrichmentLoading;
 
-    /**
-     * ★ 分层落地，不再等 `Promise.allSettled` 齐活。
-     *
-     * 三路快慢差很大：程序位是本机文件探测（毫秒级），积分 / 签到是上游请求
-     * （实测 ~4s）。旧实现等三路全部结束才一起 setState ⇒ 本地的「程序位 / 当前登录」
-     * 被最慢的上游层拖到同一刻才显示。现在谁先回来谁先落地；模块级快照仍在
-     * 三路都结束后**整批**写（§12.7 的「同一时刻的三份数据」约束不变）。
-     */
-    const programTask = api.qoderProgramStatus(scope).then(
-      (view) => {
-        if (!live()) return null;
-        const next = view.programs ?? [];
-        setPrograms(next);
-        return next;
-      },
-      () => null,
-    );
-    const creditTask = api.qoderCredits(scope).then(
-      (view) => {
-        if (!live()) return null;
-        const next = Object.fromEntries(view.accounts.map((row) => [row.uid, row]));
-        setCredits(next);
-        rememberCredits(view.accounts);
-        return next;
-      },
-      () => null,
-    );
-    const checkinTask = api.qoderCheckinStatus(scope).then(
-      (view) => {
-        if (!live()) return null;
-        const next = Object.fromEntries(view.accounts.map((row) => [row.uid, row]));
-        const unavailable = Boolean(view.unavailable);
-        applySnapshot(next, unavailable);
-        return { rows: next, unavailable };
-      },
-      () => {
-        if (!live()) return null;
-        markAttempted();
-        return null;
-      },
-    );
-
-    const [nextPrograms, nextCredits, nextCheckin] = await Promise.all([
-      programTask,
-      creditTask,
-      checkinTask,
-    ]).finally(() => {
-      /* 只有「仍是本轮最新」时才收尾：被取代的那一轮若清标志，
-         会把接替它的新请求的「正在同步」一起关掉。 */
-      if (live()) setEnrichmentLoading(false);
-    });
-
-    /* 被更新的读取取代 ⇒ 不再写快照（已落地的 state 由新请求覆盖）。 */
-    if (!live()) return;
-
-    /* 只有真拿到至少一层结果才刷新快照：整批失败时保留旧缓存，下次重挂载仍有东西可看。 */
-    if (nextPrograms || nextCredits || nextCheckin) {
-      const previous = enrichmentCache.get(scope);
-      enrichmentCache.set(scope, {
-        credits: nextCredits ?? previous?.credits ?? {},
-        checkinRows: nextCheckin?.rows ?? previous?.checkinRows ?? {},
-        checkinUnavailable: nextCheckin?.unavailable ?? previous?.checkinUnavailable ?? false,
-        programs: nextPrograms ?? previous?.programs ?? null,
-      });
-      /* 额度与签到两路都完成（对象非空）才开新鲜窗口：
-         任一失败时保持旧语义 —— 下次重挂载仍会重试，不让失败被缓存 30 秒。 */
-      if (nextCredits && nextCheckin) enrichmentFetchedAt.set(scope, Date.now());
-    }
-  }, [rememberCredits, scope]);
+  /**
+   * 聚合额度的最新值。
+   *
+   * `loadPacks` 是异步回调，闭包里的 `credits` 可能已过期；补取判断必须读 ref。
+   */
+  const creditsRef = useRef(credits);
+  useEffect(() => {
+    creditsRef.current = credits;
+  }, [credits]);
 
   /* ── 切换域：目标 + 统一重启确认 + 执行与启动等待（`useQoderSwitchModel`） ──
      程序位快照仍由本页持有；切换成功后经 `loadEnrichment` 重取，本 hook 不另存一份。 */
@@ -496,11 +372,6 @@ function QoderAccountsPanel({
     });
 
   const hasAccounts = accounts !== null && accounts.length > 0;
-
-  /** 手动刷新写入了更新的读数 ⇒ 作废新鲜窗口，避免重进页面被窗口挡成旧值。 */
-  function invalidateEnrichmentFreshness() {
-    enrichmentFetchedAt.delete(scope);
-  }
 
   /* 首屏从落盘缓存取上次成功读数（只补「实时值还没到」的账号）。 */
   useEffect(() => {
@@ -520,10 +391,8 @@ function QoderAccountsPanel({
   useEffect(() => {
     if (!hasAccounts) {
       // 空库时清掉旧快照：切到另一个区域后残留上一个区域的额度 = 撒谎。
-      setCredits({});
+      resetEnrichment();
       setCheckinMap({});
-      setPrograms(null);
-      setEnrichmentLoading(false);
       return;
     }
     void loadEnrichment();

@@ -2333,7 +2333,7 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 
 ## 9. 工程收敛实施计划（2026-12-09）
 
-> 状态：实施中（E01–E04、E08 已交付；E05–E07、E09–E10 待实施）。
+> 状态：实施中（E01–E05、E08 已交付；E06–E07、E09–E10 待实施）。
 > 目标：保持现有业务效果和接口兼容，降低维护成本，提高回归质量与排障效率。
 > 交付方式：不走 PR，按 §9.2 的提交批次逐次落到开发分支，每次提交独立可回退。
 > 本轮审查发现的缺陷由当前修复任务处理；以下新增文件、命令及接口均为拟新增。
@@ -2472,6 +2472,8 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 - 使用 E08 同一数据集复测，出现明显退化时先定位原因。
 
 **入口**：`check:behavior -- --suite qoder-account-data`、hooks / scope / store-selectors；手测冷启动 → 离开再返回 → 切区 → 单路失败 → 一键刷新。
+
+> **实施记录（2026-12-09）**：控制器 + hook 已落地。页面删除 `enrichmentCache / enrichmentFetchedAt / enrichmentSeq / loadEnrichment / invalidateEnrichmentFreshness`；`rememberCredits` 的**调用时机**迁进控制器（`onCreditsLoaded`），实现仍留页面 —— 它写 `localStorage` 与展示 state，属页面职责。签到读数经 `onCheckin / onCheckinFailed` 回调交给 `useQoderCheckinModel`，控制模块不反向依赖签到模型。6 个行为场景全绿；变异验证：把「额度与签到都成功」改成「任一成功」后，「失败不得续窗口」按预期变红。E08 同一数据集复测：堆占用 7.6 / 15.3 / 24.9MB 与改造前逐位一致，API 请求恒为 14；FCP / LCP 在噪声范围内。记录见 `scripts/perf/baselines/qoder-accounts-2026-12-09-after-e05.json`。
 
 ### 9.8 E06：账号备注服务
 
