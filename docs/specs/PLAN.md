@@ -2331,6 +2331,203 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 
 ---
 
+## 9. 工程收敛实施计划（2026-12-09）
+
+> 状态：待实施（方案）。
+> 目标：保持现有业务效果和接口兼容，降低维护成本，提高回归质量与排障效率。
+> 交付方式：不走 PR，按 §9.2 的提交批次逐次落到开发分支，每次提交独立可回退。
+> 本轮审查发现的缺陷由当前修复任务处理；以下新增文件、命令及接口均为拟新增。
+
+### 9.1 范围与实施规则
+
+本节引用的现有设施登记在附录 D-5；其余新增文件、接口和检查入口为计划交付物。
+
+- 沿用现有 React / Tauri / Rust、shadcn、资源缓存、并发执行器、日志和 CI，不另建技术体系。
+- `Scope/ProductSpec`、`accounts_txn/file_gate`、后台 `TASKS` 继续作为各自领域的事实来源。平台的签到判据、凭据策略、切换方式和原生结果仍由平台适配层负责。
+- 当前修复涉及的导入、权限、白名单、Qoder 切换、备份分区和网页登录文件，待对应修复提交后再做相关迁移。实施前检查工作区，不覆盖其他任务的修改。
+- **不走 PR 流程**：按 §9.2 的批次直接提交到开发分支。每次提交只交付下表的一项；同一项内「结构调整」与「行为改变」拆成两次提交。提交信息用中文 Conventional Commit，正文写明原行为、结构变化、触及文件和保留的业务约束。
+- 首轮使用现有依赖。缺环境或依赖先询问并停止相关操作；明显耗时的构建或验证跳过并给出手测步骤；失败后停止，不反复尝试。
+- 架构变化更新现有 `docs/specs/P5-ARCH.md` 等主题；开发与验收步骤更新 `docs/guides/DEVELOPMENT.md`；文档新增或移动同步地图。
+
+### 9.2 任务清单、提交批次和估算
+
+| 任务 | 单一交付目标 | 前置依赖 | 开发估算 |
+|:--|:--|:--|:--|
+| E01 | 行为测试入口与隔离夹具 | 无 | 1–2 人日 |
+| E02 | 集中账号页缓存键 | E01 | 0.5–1 人日 |
+| E03 | 复用 Trae / Qoder 批量任务生命周期 | E01 | 1–1.5 人日 |
+| E04 | Qoder 三条读命令的类型契约 | E01 | 1–2 人日 |
+| E05 | 拆出 Qoder 账号补充数据模型 | E02、E03；E08 改造前采样 | 1.5–2.5 人日 |
+| E06 | HTTP / Tauri 账号备注服务复用 | E01；相关修复已提交 | 1.5–2.5 人日 |
+| E07 | 切换与备份的操作关联日志 | E01；相关修复已提交 | 1.5–2.5 人日 |
+| E08 | 账号页性能基线与复测方法 | E01；改造前先采样 | 0.5–1 人日 |
+| E09 | Windows 小范围验证 | E01、E06 | 1–1.5 人日 |
+| E10 | 发布产物校验、验收记录与文档 | E05–E09 | 0.5–1 人日 |
+
+开发合计粗估 **10–18 人日**，另留约 20% 用于评审、合并与验收。单人约 3–4 周；两人并行前端与 Rust 约 2–3 周。不包含当前缺陷修复、安装依赖及跨平台真机等待；E01 / 首个平台试点完成后重新估算。
+
+提交批次按单人串行编排；两人并行时同一批次内可交换次序，但仍逐次提交、逐次验证。
+
+| 序 | 提交信息 | 任务 | 批次 | 提交前必过 |
+|:--|:--|:--|:--|:--|
+| 0 | `docs: 增加工程收敛实施计划` | §9 落库 | — | 文档链接检查 |
+| 1 | `test: 新增行为测试入口与隔离夹具` | E01 | A | `check:behavior -- --suite resources`；core 定向 `cargo test` |
+| 2 | `refactor: 集中账号页缓存键` | E02 | A | `check:behavior -- --suite resource-keys`、`check:scope`、`check:store-selectors` |
+| 3 | `refactor: 复用 Trae/Qoder 批量任务生命周期` | E03 | A | `check:behavior -- --suite batch-task`、`check:hooks`、`check:scope` |
+| 4 | `refactor(api): 约束 Qoder 读命令类型` | E04 | A | `tsc -p scripts/api-contract-types`、`check:api`、项目 `tsc --noEmit` |
+| 5 | `chore(perf): 采样账号页性能基线` | E08 前测 | A | `perf:accounts` 样本归档 |
+| 6 | `refactor(qoder): 拆出账号补充数据模型` | E05 | B | `check:behavior -- --suite qoder-account-data`、`check:hooks`、`check:scope` |
+| 7 | `perf: 复测账号页并记录对比` | E08 复测 | B | 同数据集复测 |
+| 8 | `refactor(core): 抽出账号备注服务` | E06-1 | B | core 备注服务定向测试 |
+| 9 | `refactor(core): 两宿主改调账号备注服务` | E06-2 | B | 宿主适配用例、`check:api` |
+| 10 | `feat(log): 增加操作关联日志` | E07 | B | operation_log / runtime_log / diagnostics 定向测试 |
+| 11 | `test(core): 增加 Windows 定向冒烟` | E09 | C | `cargo test -p buddy-switch-core --test engineering_smoke -- --test-threads=1` |
+| 12 | `chore(release): 校验产物并记录验收` | E10 | C | `check:release`；文档地图链接 |
+
+批次 A（0–5）全部通过后再进批次 B；Qoder 试点（6–10）通过后，Trae / WorkBuddy 推广另起独立提交，不并入本表。E06 拆成 8、9 两次提交：先抽函数（结构不动行为），再替换两个宿主（行为可单独回退）。
+
+### 9.3 E01：行为测试入口与隔离夹具
+
+**文件**：新增 `scripts/behavior-test/support.mjs`、`run.mjs`；`package.json` 增加 `check:behavior`。Rust 侧新增 `crates/buddy-switch-testkit/`（`publish = false`，只放临时目录、`BUDDY_SWITCH_HOME` 覆盖和 `env_lock`，**不依赖 core**），core 以 dev-dependency 引入；新增 `tests/common/mod.rs` 复用它并补 core 类型夹具，`modules/trae/test_support.rs` 改为复用。
+
+> ⚠️ **不要**按“新增 `src/test_support.rs`（仅 `cfg(test)`）供 `tests/` 使用”来实现：集成测试是独立 crate，看不到库里 `#[cfg(test)]` 的项。现有 4 个集成测试文件（`cross_region_migration.rs` / `migrate_backup.rs` / `p5_trash_verify.rs` / `switch_region_binding.rs`）各自手写 `static ENV_LOCK` 与临时目录，正是这一限制的结果。另注意每个测试二进制各有自己的 `Mutex` 静态量，跨二进制并不互斥——串行仍依赖 `.cargo/config.toml` 的 `--test-threads=1`，testkit 的锁只在单二进制内生效，这一点要写进 testkit 的文档注释。
+
+**步骤**：复用 `scripts/probe-store-test/probe-store.test.mjs` 的 Node / Vite 方法，提供真实模块打包、可控 Promise / 时钟和清理。Rust 把现有 `TempEnv / HomeOverrideGuard / env_lock` 从 `modules/trae/test_support.rs` 上提到 testkit，Trae 专属设备夹具留在 Trae 模块。先迁移少量夹具，建立资源读取及账号备注的正常行为基线。
+
+**验收**：
+
+- 同键读取复用在途请求；强制刷新不被旧响应覆盖；读取失败保留已有快照。
+- 所有测试文件位于临时目录；正常结束及 panic 后先恢复环境，再清理目录。
+- 不启动或关闭真实客户端、不调用真实上游；环境变量用例继续串行。
+- 测试加载真实代码，不复制业务实现；失败输出场景名称和实际结果，场景可单独运行。
+
+**入口**：拟新增 `npm run check:behavior -- --suite resources`；Rust 使用已迁移模块的定向 `cargo test -p buddy-switch-core <过滤名> -- --test-threads=1`。
+
+### 9.4 E02：集中账号页缓存键
+
+**文件**：新增 `src/lib/resource-keys.ts`、`scripts/behavior-test/resource-keys.test.mjs`；修改 `src/pages/TraeAccountsPage.tsx`、`QoderAccountsPage.tsx`、`src/lib/refresh-after-import.ts`。
+
+**接口**：`resourceKeys.trae.accountList(region)`、`resourceKeys.qoder.accounts(scope)`、`resourceKeys.qoder.localSources(scope)`。使用现有区域 / 作用域类型，返回现有字符串，例如 `trae:account-list:cn`、`qoder:accounts:qoder-cn`。返回类型写成模板字面量（`` `trae:account-list:${TraeRegionId}` ``）而不是 `string`，否则工厂只是把字符串挪了个位置，编译期仍拦不住拼错的键。
+
+**命名边界**：`TraeAccountsPage.tsx` 里的局部变量目前叫 `variant`（类型已是 `TraeRegionId`）。本次只换键、不改名——`variant` 属词汇表明令禁用的旧词，改名单独提交，避免结构整理与重命名混在一个 diff 里。
+
+**步骤与边界**：只替换账号列表、Qoder 来源探测及对应导入后刷新键；工厂不调用 API、不持有第二份缓存，不调整 TTL 或 force。
+
+**验收**：键逐字兼容；两区域和两平台互不碰撞；页面读取与导入后刷新共用工厂；迁移点不再手写同义键；请求数、加载和错误状态保持一致。
+
+**入口**：`check:behavior -- --suite resource-keys`、`check:scope`、`check:store-selectors`。
+
+### 9.5 E03：批量任务生命周期
+
+**文件**：新增 `src/lib/batch-task.ts`、`use-batch-task.ts`、`scripts/behavior-test/batch-task.test.mjs`；替换 Trae / Qoder 账号页的 `runBatch / cancelBatch` 及取消句柄、进度接线。`src/lib/concurrency.ts` 继续是唯一 worker 执行器。
+
+**接口**：`createBatchTaskController({ concurrency, gapMs, onProgress })` 提供 `run(targets, worker) / cancel() / dispose()`；`useBatchTask` 提供 `progress / run / cancel`。
+
+**取消语义**：用**批次令牌**（每次 `run` 递增序号）而不是 `AbortController`——worker 由平台传入，未必接受 signal，控制器无法真正中止在途请求。取消只把令牌置旧：未开始项不再启动，在途 Promise 照常完成但结果按令牌丢弃；`dispose()` = `cancel()` + 永久禁止写回。这是“卸载后不更新 React 状态”唯一可靠的实现方式。
+
+**步骤与边界**：先验证控制器，再迁移两个执行外壳；保留页面忙态守卫。控制器只管理生命周期，平台继续负责成败分类、提示和重试目标。WorkBuddy 待试点稳定后逐动作接入。
+
+**验收**：并发 3、间隔 150ms 保持原值；结果同序同长、未开始项为 undefined；取消仅停止未开始项；旧批次不清掉新批次进度；卸载后不更新 React 状态；原有结果数量和重试集合保持一致。
+
+**入口**：`check:behavior -- --suite batch-task`、`check:hooks`、`check:scope`；使用可控时钟，避免真实等待多轮定时器。
+
+### 9.6 E04：读命令类型契约
+
+**文件**：新增 `src/lib/api/command-contracts.ts`、`scripts/api-contract-types/contract-cases.ts`、`tsconfig.json`；修改 `src/lib/api/core.ts`、`qoder.ts`、`scripts/check-api-contract.cjs`。
+
+**试点命令**：`get_qoder_accounts`、`get_qoder_local_sources`、`qoder_program_status`，复用现有结果类型。多平台返回形状的命令在下一批处理。
+
+**步骤**：
+
+1. 建立命令名对应的 args / result 类型表；`typedCall<K>(cmd, args)` 从表中推断返回值。
+2. ROUTES / ALIASES 保留字面量键；命令名从路由、别名和桌面专属命令集合派生。
+3. 三个 wrapper 改调 typedCall，页面继续使用现有 api 函数。
+4. 旧 call<T> 和公开 httpCall<T> 只接受未迁移命令的有限联合，不保留能够绕过约束的 string 重载。
+5. 新旧入口共用不导出的内部调度；门禁识别 call / httpCall / typedCall，保持原有扫描覆盖。
+
+**验收**：未知命令、漏 scope、错误参数必须编译失败；显式 call<T> / httpCall<T> 或普通字符串不能绕过试点约束；未迁移命令照常工作。用 `@ts-expect-error` 验证负例，约束失效时必须变红。
+
+**入口**：`node node_modules/typescript/bin/tsc -p scripts/api-contract-types/tsconfig.json --noEmit`、`check:api`、项目 TypeScript 检查。
+
+### 9.7 E05：Qoder 账号数据模型
+
+**文件**：新增 `src/lib/qoder-account-data.ts`、`use-qoder-account-data.ts`、`scripts/behavior-test/qoder-account-data.test.mjs`；迁移 Qoder 账号页的 `enrichmentCache / enrichmentFetchedAt / loadEnrichment / rememberCredits / invalidateEnrichmentFreshness`。
+
+**边界**：控制模块管理按 scope 的补充快照、30 秒新鲜窗口和三路读取；hook 管订阅及 React 生命周期。保留既有签到、切换和详情模型，签到结果通过明确回调传递，避免循环依赖。页面保留列表筛选、动作、提示和界面装配。
+
+**验收**：
+
+- 首次仍并行读取额度、签到、程序位，本地程序位不等待慢额度。
+- 单路失败保留该路旧值；额度和签到均成功才更新新鲜时间。
+- force 绕过窗口、区域缓存隔离、旧响应不覆盖当前结果。
+- 冷启动、返回页面、切区、切换后刷新和详情内容保持一致；依赖单向。
+- 使用 E08 同一数据集复测，出现明显退化时先定位原因。
+
+**入口**：`check:behavior -- --suite qoder-account-data`、hooks / scope / store-selectors；手测冷启动 → 离开再返回 → 切区 → 单路失败 → 一键刷新。
+
+### 9.8 E06：账号备注服务
+
+**文件**：新增 `crates/buddy-switch-core/src/modules/account_service.rs`；修改 `modules/mod.rs`、`src-tauri/src/commands.rs::account_remark`、`crates/buddy-switch-server/src/api.rs::api_account_remark` 及定向测试。
+
+**接口**：内部 `set_remark(scope: Scope, account_id: &str, remark: Option<&str>)` 集中账号校验、WB / Trae 分流和备注缺省规则，继续调用现有账号事务入口。宿主保留解码、Scope 解析、HTTP 状态码、Tauri 错误形式和 Qoder 不适用响应适配。
+
+**步骤**：记录两宿主现有结果 → 抽共同业务函数 → 逐个替换。保留命令、路由、参数、原生 JSON、旧别名和 Qoder 专属接口；本次不移动整个宿主命令文件。抽函数与替换分两次提交（§9.2 的 8、9），任一步可单独回退。
+
+**验收**：WB / Trae 两区域的设置、清空、缺省、空账号和账号不存在结果与原来一致；备注变化不影响凭据及其他账号字段；两宿主业务结果一致，传输形式保持兼容。
+
+**入口**：core 备注服务定向测试、宿主适配用例、check:api。
+
+### 9.9 E07：操作关联日志
+
+**文件**：新增 core `modules/operation_log.rs`；修改 `mod.rs`、`runtime_log.rs`、`switch.rs`、`backup.rs`、`diagnostics.rs`。首批覆盖 WorkBuddy 切换和全局备份，相关修复提交后开始。
+
+**接口与边界**：复用 UUID、Instant 和 runtime_log，记录开始、阶段、完成、失败。显式传操作编号、作用域、阶段、耗时和结果类别；保留日志行骨架、API 返回、进度事件和业务顺序。已有请求编号能复用时直接复用，不依赖跨 await 的线程局部状态。
+
+**验收**：交错操作能按编号区分；失败可定位阶段和恢复结果；日志 IO 失败不影响业务；分片 / 大小 / 保留规则不变；合成 token、JWT、密码不出现在输出中。诊断包错误摘要有界、白名单化，不带会话正文和用户路径。
+
+**入口**：operation_log / runtime_log / diagnostics 定向测试；切换只用现有进程替身及临时目录验证。
+
+### 9.10 E08：性能基线
+
+**文件**：新增 `scripts/perf/account-fixtures.mjs`、`account-page-baseline.mjs`；增加 `perf:accounts`，开发指南记录采样方法。
+
+**场景**：10 / 50 / 100 个合成账号；冷启动、返回账号页、切区、搜索 / 排序、刷新。记录提交、运行模式、平台、账号数、首屏耗时、请求数及可取得的内存指标。
+
+**步骤**：E05 前采样 → 同条件复测。每场景预热后做少量固定次数采样，保留中位数和原始样本；已有浏览器能力不足时提供手工采样表，不新增自动化依赖。
+
+**验收**：环境、数据和步骤可复现；演示结果与真实客户端结果分别标注；复测退化可追踪。首轮建立基线，具体优化按热点另起独立提交，不承诺未经测量的延迟目标。
+
+### 9.11 E09：Windows 小范围验证
+
+**文件**：新增 core `tests/engineering_smoke.rs`、`scripts/check-rust-smoke.ps1`；修改 `.github/workflows/pr-check.yml`（该工作流同时监听 push 到 `main` / `dev`，无 PR 也能触发，不必新增工作流）。
+
+**步骤**：固定验证临时目录隔离、路径派生、账号事务和 E06 备注服务；Windows 只构建所需 core 测试目标，保留现有各平台完整门禁覆盖。
+
+**平台门控**：文件首行用 `#![cfg(windows)]`，并保留一条 `#[cfg(not(windows))]` 的占位用例打印“非 Windows 跳过”——否则非 Windows 上是个 0 用例的空二进制，绿得看不出是没跑。CI 里缺工具时输出跳过原因并以 0 退出；本地 `check-rust-smoke.ps1` 缺工具时报错退出，两边语义不同，要写在脚本头部注释里。
+
+**验收**：串行、隔离、失败输出明确；新增检查不移除现有门禁；新代码不增加 Clippy 债务，历史清理按模块独立提交。
+
+**入口**：拟新增 `cargo test -p buddy-switch-core --test engineering_smoke -- --test-threads=1`。本地首次编译预计耗时长时交给可用 CI，记录跳过原因。
+
+### 9.12 E10：发布验收与文档
+
+**文件**：新增 `scripts/check-release-artifacts.mjs`；按需修改 `.github/workflows/build.yml`、`scripts/package-windows.ps1`；更新开发指南、本计划和文档地图。
+
+**产物**：从既有构建结果生成提交、版本、平台、文件名、大小、SHA-256 清单；核对版本盖戳及本次产物，防止旧包混入。清单不含签名私钥和账号数据。
+
+**验收记录**：每项记录提交、安装包版本、环境，以及自动通过 / 人工通过 / 失败 / 跳过和原因。人工场景包括安装与升级、启动退出、账号切换、网关请求、备份恢复；缺环境的项保留待验证状态。
+
+**完成条件**：前九项交付与验证记录齐全；架构和操作文档同步；产物可追到提交；跳过项有补验方法，失败不能标成通过。推送门禁（`pr-check.yml`）与发布签名（`build.yml`，tag 触发）继续分离，不合并成一个工作流。
+
+### 9.13 每次提交的标准与回退方式
+
+1. 提交信息用中文 Conventional Commit；正文写原有行为、结构变化、触及文件、保留的业务约束和本次验证记录。
+2. 一次提交只做一件事：结构调整不夹带行为改变，缺陷修复不与重构混在同一提交。
+3. 新增函数有简短说明，关键注释解释业务规则和设计意图；不以长注释代替可验证约束。
+4. 有 TypeScript / API / scope 影响时分别运行对应短检查；Rust 使用定向用例。缺环境先询问，耗时长则跳过，失败后停止，不反复重试。
+5. 验收失败就停在该次提交：不继续下一项、不向其他平台推广。回退用 `git revert <sha>` 单独撤销一次提交，不整批回滚——这正是“一次提交只做一件事”的实际收益。
+6. Qoder 试点通过后再决定推广范围，不将其记为三平台全部完成。
+
 ## 附录 A：维度–载体对照表（P0 交付物）
 
 | 维度 | 层级 | 载体 | 状态真值 | 进 URL |
@@ -2482,6 +2679,20 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 |:---|:---|
 | `src/components/ui/` 实有 **24** 个（2026-10-14 复核，原记录为 16 个） | 逐个 `ls` 核对；新增的含 `card-head.tsx` / `seg.tsx` / `empty-state.tsx` / `chart.tsx` 等（清单见附录 C） |
 | 本方案需补 **12 类**组件 | 附录 C |
+
+### D-5 工程收敛所用的现有设施（2026-12-09）
+
+| 事实 | 代码依据 |
+|:--|:--|
+| 已有 Node / Vite 打包真实 store、控制 Promise 与定时器的行为验证 | `scripts/probe-store-test/probe-store.test.mjs` |
+| 已有资源快照、请求复用、序号校验和有界淘汰 | `src/stores/resources.ts`、`src/lib/use-cached-resource.ts` |
+| Trae / Qoder 账号页各有批量生命周期外壳，底层使用同一执行器 | `src/pages/TraeAccountsPage.tsx::runBatch`、`src/pages/QoderAccountsPage.tsx::runBatch`、`src/lib/concurrency.ts` |
+| Qoder 补充数据有按 scope 的快照与新鲜窗口，已有签到 / 切换 / 详情模型 | `src/pages/QoderAccountsPage.tsx::loadEnrichment`、`src/lib/use-qoder-checkin-model.ts`、`src/lib/use-qoder-switch-model.ts`、`src/lib/use-qoder-detail-model.ts` |
+| API 已按业务拆分，底座仍使用宽泛命令名和参数类型 | `src/lib/api/core.ts::call`、`httpCall`，`src/lib/api/qoder.ts` |
+| HTTP / Tauri 备注入口重复产品分流、账号校验和缺省处理 | `crates/buddy-switch-server/src/api.rs::api_account_remark`、`src-tauri/src/commands.rs::account_remark` |
+| 已有隔离 home / APPDATA 的 Trae 夹具，Rust 测试默认串行 | `crates/buddy-switch-core/src/modules/trae/test_support.rs::TempEnv`、`.cargo/config.toml` |
+| 已有日志脱敏、分片、保留机制和诊断包 | `crates/buddy-switch-core/src/modules/runtime_log.rs`、`crates/buddy-switch-core/src/modules/diagnostics.rs` |
+| 已有前端门禁、Rust 检查、发布及版本盖戳流程 | `package.json`、`.github/workflows/pr-check.yml`、`.github/workflows/build.yml`、`scripts/package-windows.ps1` |
 
 ---
 
