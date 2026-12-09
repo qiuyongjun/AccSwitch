@@ -595,8 +595,19 @@ where
 /// 把账号字段覆盖到桌面明文 JSON 上，**保留其它一切字段**（模块头第 1 条）。
 ///
 /// 只动这些键：`token` / `refreshToken` / `expiresAt` / `user.id` / `user.name`。
-/// `user` 里的 `email` / `phone` / `avatarUrl` 与 `refreshTokenExpiresAt` 一律保留
-/// —— 账号库里没有它们，删掉就等于把客户端登录态打残。
+/// `user` 里的 `email` / `phone` / `avatarUrl` 一律保留 —— 账号库里没有它们，
+/// 删掉就等于把客户端登录态打残。
+///
+/// ## ★ 换号必须**成套替换**凭据（2026-12-09 修复）
+///
+/// 原实现只在「账号库里有这个字段」时覆盖，缺失就**保持文件里的旧值**。于是切到
+/// 一个只有访问令牌的 B 账号时，A 的 `refreshToken` / `refreshTokenExpiresAt` /
+/// `expiresAt` 全留在文件里：客户端拿着 A 的刷新令牌续期，续回来的凭据会被当成 B
+/// 采纳进账号库（**跨账号串号**）。
+///
+/// 判据是 `user.id` 是否等于目标 uid：
+/// - **同一个账号**重写 ⇒ 保留账号库装不下的字段（幂等、不打断客户端）；
+/// - **换账号** ⇒ 账号库缺失的凭据字段一律**删除**（未知即不存在，好过张冠李戴）。
 ///
 /// ⚠️ `expiresAt` 由 `RawAccount.expires_at`（毫秒）**换算成 RFC3339 字符串**：
 /// 明文里它是字符串而非数字，直接写数字会让客户端解析失败。
@@ -605,19 +616,41 @@ fn apply_desktop_overrides(json: &mut Value, account: &RawAccount) -> Result<(),
         .as_object_mut()
         .ok_or_else(|| "现有登录态不是 JSON 对象 —— 无法原地改字段。".to_string())?;
 
+    let switching = !is_same_account(object, account);
+
     if let Some(token) = account.access_token.as_deref().filter(|t| !t.is_empty()) {
         object.insert("token".to_string(), Value::String(token.to_string()));
     }
-    if let Some(refresh) = account.refresh_token.as_deref().filter(|t| !t.is_empty()) {
-        object.insert(
-            "refreshToken".to_string(),
-            Value::String(refresh.to_string()),
-        );
+
+    match account.refresh_token.as_deref().filter(|t| !t.is_empty()) {
+        Some(refresh) => {
+            object.insert(
+                "refreshToken".to_string(),
+                Value::String(refresh.to_string()),
+            );
+            // 换号 ⇒ 旧刷新令牌的到期时间与新账号无关，留着就是假信息。
+            if switching {
+                object.remove("refreshTokenExpiresAt");
+            }
+        }
+        None if switching => {
+            object.remove("refreshToken");
+            object.remove("refreshTokenExpiresAt");
+        }
+        None => {}
     }
-    if let Some(millis) = super::account::normalize_expiry_ms(account.expires_at) {
-        if let Some(when) = chrono::DateTime::from_timestamp_millis(millis) {
+
+    match super::account::normalize_expiry_ms(account.expires_at)
+        .and_then(chrono::DateTime::from_timestamp_millis)
+    {
+        Some(when) => {
             object.insert("expiresAt".to_string(), Value::String(when.to_rfc3339()));
         }
+        None if switching => {
+            // 目标账号不知道到期时间 ⇒ 不能留 A 的（客户端会据此误判登录态）。
+            object.remove("expiresAt");
+        }
+        None => {}
     }
 
     // `user.*`：只改 id / name，**其余子键保留**（email / phone / avatarUrl …）。
@@ -633,6 +666,21 @@ fn apply_desktop_overrides(json: &mut Value, account: &RawAccount) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// 文件里当前的登录态是否**已经属于**目标账号（`user.id` 或顶层 `uid` 命中）。
+///
+/// 空 uid 一律判 `false`（说不清是谁的，按换号处理更安全）。
+fn is_same_account(object: &Map<String, Value>, account: &RawAccount) -> bool {
+    if account.uid.is_empty() {
+        return false;
+    }
+    let from_user = object
+        .get("user")
+        .and_then(|user| user.get("id"))
+        .and_then(Value::as_str);
+    let from_top = object.get("uid").and_then(Value::as_str);
+    from_user == Some(account.uid.as_str()) || from_top == Some(account.uid.as_str())
 }
 
 /// 读回桌面登录态里的令牌（供写后校验）。
@@ -737,10 +785,17 @@ fn switch_cli(region: QoderRegion, account: &RawAccount) -> Result<SwitchWriteOu
 ///
 /// 键名**跟随既有键**（`token` / `accessToken` / `access_token` 三选一，
 /// 刷新令牌同理），避免把一个客户端不认识的键写进去。
+///
+/// ★ 与 [`apply_desktop_overrides`] 同一条铁律：**换账号要成套替换凭据**。
+/// 原实现只在账号库有值时覆盖，切到「只有访问令牌」的账号会留下上一个账号的
+/// `refreshToken` 与 `expiresAt` —— CLI 拿它续期就是拿 A 的令牌续 A 的会话，
+/// 而回写会把结果记到 B 头上（跨账号串号）。
 fn apply_cli_overrides(json: &mut Value, account: &RawAccount) -> Result<(), String> {
     let object = json
         .as_object_mut()
         .ok_or_else(|| "现有 CLI 凭据不是 JSON 对象 —— 无法原地改字段。".to_string())?;
+
+    let switching = !is_same_account(object, account);
 
     if let Some(token) = account.access_token.as_deref().filter(|t| !t.is_empty()) {
         insert_at_existing_key(
@@ -750,13 +805,46 @@ fn apply_cli_overrides(json: &mut Value, account: &RawAccount) -> Result<(), Str
             token,
         );
     }
-    if let Some(refresh) = account.refresh_token.as_deref().filter(|t| !t.is_empty()) {
-        insert_at_existing_key(
-            object,
-            &["refreshToken", "refresh_token"],
-            "refreshToken",
-            refresh,
-        );
+
+    match account.refresh_token.as_deref().filter(|t| !t.is_empty()) {
+        Some(refresh) => {
+            insert_at_existing_key(
+                object,
+                &["refreshToken", "refresh_token"],
+                "refreshToken",
+                refresh,
+            );
+            if switching {
+                remove_at_existing_keys(
+                    object,
+                    &["refreshTokenExpiresAt", "refresh_token_expires_at"],
+                );
+            }
+        }
+        None if switching => {
+            remove_at_existing_keys(object, &["refreshToken", "refresh_token"]);
+            remove_at_existing_keys(
+                object,
+                &["refreshTokenExpiresAt", "refresh_token_expires_at"],
+            );
+        }
+        None => {}
+    }
+
+    // 到期时间：账号库知道就写回去（明文里是 RFC3339 字符串），换号且不知道就删掉。
+    match super::account::normalize_expiry_ms(account.expires_at)
+        .and_then(chrono::DateTime::from_timestamp_millis)
+    {
+        Some(when) => {
+            insert_at_existing_key(
+                object,
+                &["expiresAt", "expires_at"],
+                "expiresAt",
+                &when.to_rfc3339(),
+            );
+        }
+        None if switching => remove_at_existing_keys(object, &["expiresAt", "expires_at"]),
+        None => {}
     }
 
     if !account.uid.is_empty() {
@@ -772,6 +860,13 @@ fn apply_cli_overrides(json: &mut Value, account: &RawAccount) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+/// 删除**存在**的候选键（不存在的键不凭空创建）。
+fn remove_at_existing_keys(object: &mut Map<String, Value>, candidates: &[&str]) {
+    for candidate in candidates {
+        object.remove(*candidate);
+    }
 }
 
 /// 优先写**已存在**的键，否则用兜底键名。
@@ -1335,6 +1430,82 @@ mod tests {
         let expires = after["expiresAt"].as_str().expect("expiresAt 必须是字符串");
         assert!(expires.starts_with("2027-01-15"), "{expires}");
         assert!(expires.contains('T') && expires.contains(':'), "{expires}");
+    }
+
+    /// ★ 2026-12-09 修复：**换账号必须成套替换凭据**，不能留上一个账号的刷新令牌与到期时间。
+    ///
+    /// 可证伪：把 `apply_desktop_overrides` 退回「有值才覆盖、缺了就保留」，
+    /// 本用例在 `refreshToken` / `expiresAt` 两处变红 —— 文件里仍是 A 的凭据，
+    /// 客户端会拿 A 的刷新令牌续期，续回来的结果被记到 B 头上。
+    #[test]
+    fn desktop_switch_clears_previous_account_credentials() {
+        let _env = TestEnv::new();
+        let path = seed_desktop(QoderRegion::Cn, DESKTOP_PLAINTEXT);
+        // B：只有访问令牌，没有刷新令牌、没有到期时间。
+        let mut raw = account("u2", "dt-b", "");
+        raw.refresh_token = None;
+        raw.expires_at = None;
+
+        switch_desktop(QoderRegion::Cn, &raw, identity_encode, identity_decode).unwrap();
+
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after["token"], json!("dt-b"));
+        assert_eq!(after["user"]["id"], json!("u2"));
+        assert!(after.get("refreshToken").is_none(), "不能留下 A 的刷新令牌");
+        assert!(
+            after.get("refreshTokenExpiresAt").is_none(),
+            "旧刷新令牌的到期时间必须一起清掉"
+        );
+        assert!(after.get("expiresAt").is_none(), "不能留下 A 的到期时间");
+        // 与凭据无关的未知字段仍然保留（本模块的核心不变式）。
+        assert_eq!(after["unknownField"], json!({"nested":[1,2,3]}));
+        assert_eq!(after["user"]["email"], json!("a@b.c"));
+    }
+
+    /// 同账号重写仍然保留账号库装不下的字段（幂等，不打断客户端）。
+    #[test]
+    fn desktop_same_account_keeps_unknown_credential_fields() {
+        let _env = TestEnv::new();
+        let path = seed_desktop(QoderRegion::Cn, DESKTOP_PLAINTEXT);
+        let mut raw = account("u1", "dt-new", "drt-new");
+        raw.expires_at = None;
+
+        switch_desktop(QoderRegion::Cn, &raw, identity_encode, identity_decode).unwrap();
+
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after["refreshToken"], json!("drt-new"));
+        assert_eq!(after["expiresAt"], json!("2026-01-01T00:00:00+00:00"));
+        assert_eq!(
+            after["refreshTokenExpiresAt"],
+            json!("2026-02-01T00:00:00+00:00")
+        );
+    }
+
+    /// CLI 明文分支同样不许留上一个账号的刷新令牌与到期时间。
+    #[test]
+    fn cli_switch_clears_previous_account_credentials() {
+        let _env = TestEnv::new();
+        let auth = paths::cli_auth_file(QoderRegion::Cn);
+        std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        std::fs::write(
+            &auth,
+            br#"{"token":"dt-old","refreshToken":"drt-old","refreshTokenExpiresAt":"2026-02-01T00:00:00+00:00","expiresAt":"2026-01-01T00:00:00+00:00","user":{"id":"u1"}}"#,
+        )
+        .unwrap();
+
+        let mut raw = account("u2", "dt-b", "");
+        raw.refresh_token = None;
+        raw.expires_at = None;
+        // 切换走的是账号库（按 uid 取），所以 B 必须先在库里。
+        store_account(QoderRegion::Cn, raw.clone());
+        switch_account_for_with(QoderRegion::Cn, QoderProgram::Cli, "u2", |_| false).unwrap();
+
+        let json: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
+        assert_eq!(json["token"], json!("dt-b"));
+        assert_eq!(json["user"]["id"], json!("u2"));
+        assert!(json.get("refreshToken").is_none(), "不能留下 A 的刷新令牌");
+        assert!(json.get("refreshTokenExpiresAt").is_none());
+        assert!(json.get("expiresAt").is_none(), "不能留下 A 的到期时间");
     }
 
     /// ★ 幂等性只能在**明文层**断言：写两次密文不同（随机 nonce），明文逐字段相等。

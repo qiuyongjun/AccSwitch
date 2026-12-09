@@ -56,9 +56,18 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported, scope }: 
   const [parsing, setParsing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  /**
+   * 选文件 / 预览的**序号**：只有最新一次选择的结果可以落地。
+   *
+   * FileReader 与预览请求都可能乱序返回：先选 A 再选 B，A 的 `onload` 或预览
+   * 晚到就会把 B 的预览与勾选覆盖掉，而提交的 `fileText` 仍是 B ——
+   * 用户看到的是 A、导进去的是 B（2026-12-09 修复）。
+   */
+  const requestSeq = useRef(0);
 
   useEffect(() => {
     if (open) {
+      requestSeq.current += 1; // 关闭重开时作废上一次在途请求
       setFileName("");
       setFileText("");
       setPreview([]);
@@ -78,25 +87,40 @@ export function ImportAccountsDialog({ open, onOpenChange, onImported, scope }: 
     // 清空 value，允许再次选择同一文件
     e.target.value = "";
     if (!file) return;
+    const seq = ++requestSeq.current;
+    // 立刻清掉上一份预览：解析期间界面不该继续显示上一份账号并允许导入。
+    setFileName(file.name);
+    setFileText("");
+    setPreview([]);
+    setSelected(new Set());
+    setParsing(true);
+    setError("");
     const reader = new FileReader();
     reader.onload = () => {
+      if (seq !== requestSeq.current) return;
       const text = String(reader.result ?? "");
-      setFileName(file.name);
       setFileText(text);
-      setParsing(true);
-      setError("");
       api
         .previewImportAccounts(text, scope)
         .then((res) => {
+          if (seq !== requestSeq.current) return;
           setPreview(res.accounts);
           setSelected(new Set(res.accounts.map((a) => a.index)));
         })
         .catch((err) => {
+          if (seq !== requestSeq.current) return;
           setPreview([]);
           setSelected(new Set());
           setError(api.asError(err));
         })
-        .finally(() => setParsing(false));
+        .finally(() => {
+          if (seq === requestSeq.current) setParsing(false);
+        });
+    };
+    reader.onerror = () => {
+      if (seq !== requestSeq.current) return;
+      setParsing(false);
+      setError(api.asError(reader.error));
     };
     reader.readAsText(file);
   }

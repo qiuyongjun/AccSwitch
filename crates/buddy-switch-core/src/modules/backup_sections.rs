@@ -16,7 +16,7 @@
 //! 作用域的库或文件里。WorkBuddy 与 Trae 的差异**收敛在本文件的 read/merge 实现里**，
 //! 不散落到导出/导入编排 —— 编排只认「遍历 SCOPES × 遍历分区表」。
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::modules::account;
 use crate::modules::accounts_txn;
@@ -311,6 +311,87 @@ fn read_json_file(path: &std::path::Path) -> Value {
     }
 }
 
+/// 导入合并专用：读一个 JSON 值，**缺失 = `Null`**，损坏 = **明确报错**。
+///
+/// 与 [`read_json_file`] 的唯一差别：读失败 / 非法 JSON 不再静默给 `Null`。
+/// 后者在合并路径上会被当成「空文件」直接覆盖 —— 用户的坏文件被**整份抹掉**，
+/// 而界面上只显示「导入成功」（2026-12-09 修复）。
+///
+/// ⚠️ 不限定对象形态：`gateway_keys.json` 是**数组**，由调用方决定形状要求。
+fn read_json_file_for_merge(path: &std::path::Path) -> Result<Value, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| {
+            format!(
+                "{} 不是合法 JSON（{error}）。请先修复或删除该文件再导入。",
+                path.display()
+            )
+        }),
+        // 缺失不是错误：新机器上这些都是「可新增项」，由 `merge_object_section` 的
+        // 「`null` 等于缺失」规则计成 `added`。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(error) => Err(format!("读取 {} 失败：{error}", path.display())),
+    }
+}
+
+/// 要求「顶层是对象」的版本（Qoder `settings.json` 按顶层键合并，数组没有键）。
+fn read_json_object_for_merge(path: &std::path::Path) -> Result<Value, String> {
+    let value = read_json_file_for_merge(path)?;
+    if value.is_null() {
+        return Ok(json!({}));
+    }
+    if !value.is_object() {
+        return Err(format!(
+            "{} 不是 JSON 对象 —— 无法按顶层键合并。",
+            path.display()
+        ));
+    }
+    Ok(value)
+}
+
+/// 预览前置：该分区**将要被合并**的本地文件必须可读（损坏即报错）。
+///
+/// ## 为什么预览也要查（2026-12-09 审查 F1）
+///
+/// 导入在锁内用 [`read_json_file_for_merge`] 读，损坏直接失败；预览若沿用
+/// [`read_json_file`] 的「读不到 = `null`」，就会把损坏文件算成「可新增」，
+/// 于是预览承诺「将新增 2 项」、导入却报错 —— 预览是安全阀，数不准就是假承诺。
+///
+/// 只查**来件真的会碰**的文件（与 `merge_gateway_committed` / Qoder 设置分支同口径）：
+/// - 网关分区：来件里出现且非 `null` 的子项才查对应文件；
+/// - 配置分区：只有 Qoder 的设置是「纯文件、损坏即错」，WB / Trae 由 `load_*` 兜底。
+pub fn ensure_section_files_readable(
+    scope: Scope,
+    section: &str,
+    incoming: &Value,
+) -> Result<(), String> {
+    match section {
+        "gateway" => {
+            let Some(incoming_map) = incoming.as_object() else {
+                return Ok(());
+            };
+            for (key, path) in gateway_files(scope)? {
+                let Some(path) = path else { continue };
+                // 来件没有这一项 / 明确给 `null` ⇒ 导入不会碰它，不必检查。
+                if matches!(incoming_map.get(key), Some(value) if !value.is_null()) {
+                    read_json_file_for_merge(&path)?;
+                }
+            }
+            Ok(())
+        }
+        "config" if scope.product() == Product::Qoder => {
+            let has_any = incoming
+                .as_object()
+                .map(|map| !map.is_empty())
+                .unwrap_or(false);
+            if has_any {
+                read_json_file_for_merge(&qoder::paths::settings_file())?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// 网关分区各子项 → 落盘文件（`None` = 该产品线没有这一项）。
 ///
 /// ## 为什么需要这张小表（2026-12-05 安全审计 P1 收尾）
@@ -568,6 +649,16 @@ fn merge_generic_accounts(
 ///
 /// 只做**顶层键**合并：配置与网关都是「一组子对象」，逐子对象整体替换即可，不必递归到
 /// 叶子（递归会制造「半新半旧」的中间态，反而更难解释）。
+///
+/// ## ★ `null` 一律当「不存在」（2026-12-09 修复）
+///
+/// [`read_json_file`] 用 `Null` 表示「文件不存在」。原实现把它当**已存在**的值：
+/// 新机器导入时 `gateway.config` / `gateway.keys` 这些子项全是 `null` ⇒ 在默认的
+/// `KeepLocal` 下**整体跳过**，用户以为导进来了，实际网关配置 / 密钥 / 模型一条没进。
+///
+/// 现在两条规则统一为「`null` 等于缺失」：根节点为 `null` ⇒ 视为空对象；
+/// 某个键的值为 `null` ⇒ 视为该键不存在（计 `added`）。预览（在 `read` 的副本上
+/// dry-run）与真实导入共用本函数，因此**两处计数天然一致**。
 fn merge_object_section(
     _scope: Scope,
     local: &mut Value,
@@ -578,21 +669,25 @@ fn merge_object_section(
     let Some(incoming_map) = incoming.as_object() else {
         return counts;
     };
+    if local.is_null() {
+        *local = Value::Object(Map::new());
+    }
     let Some(local_map) = local.as_object_mut() else {
         return counts;
     };
     for (key, value) in incoming_map {
-        if local_map.contains_key(key) {
-            match policy {
+        match local_map.get(key) {
+            Some(existing) if !existing.is_null() => match policy {
                 ConflictPolicy::KeepLocal | ConflictPolicy::Ask => counts.skipped += 1,
                 ConflictPolicy::Overwrite | ConflictPolicy::KeepBoth => {
                     local_map.insert(key.clone(), value.clone());
                     counts.overwritten += 1;
                 }
+            },
+            _ => {
+                local_map.insert(key.clone(), value.clone());
+                counts.added += 1;
             }
-        } else {
-            local_map.insert(key.clone(), value.clone());
-            counts.added += 1;
         }
     }
     counts
@@ -774,7 +869,8 @@ fn merge_json_file(
 ) -> Result<SectionCounts, String> {
     crate::modules::file_gate::with_lock(path, || {
         // ★ 锁内**重读**：锁外读到的那份可能已经被管理面改过（这正是本函数存在的理由）。
-        let local = read_json_file(path);
+        // ★ 缺失 = `Null`（按新增计），损坏 = 明确报错 —— 见 [`read_json_file_for_merge`]。
+        let local = read_json_file_for_merge(path)?;
         let mut holder = json!({ "v": local });
         let incoming_holder = json!({ "v": incoming });
         let counts = merge_object_section(scope, &mut holder, &incoming_holder, policy);
@@ -883,7 +979,8 @@ fn merge_config_committed(
         Product::Qoder => {
             let path = qoder::paths::settings_file();
             crate::modules::file_gate::with_lock(&path, || {
-                let mut local = read_json_file(&path);
+                // ★ 缺失 = `{}`（首次恢复要能把文件**建出来**），损坏 = 明确报错。
+                let mut local = read_json_object_for_merge(&path)?;
                 let counts = merge_object_section(scope, &mut local, incoming, policy);
                 if counts.added + counts.overwritten > 0 {
                     write_json_locked(&path, &local)?;
@@ -1088,6 +1185,63 @@ mod tests {
         assert_eq!(counts.skipped, 1);
         assert_eq!(counts.added, 1);
         assert_eq!(local["checkin"]["enabled"], json!(true), "保留本地");
+    }
+
+    /// ★ 2026-12-09 修复：`null`（= 文件不存在）必须算「可新增项」，不能算「已有值」。
+    ///
+    /// 可证伪：把 `merge_object_section` 的判据退回 `contains_key`，本用例变红 ——
+    /// 新机器导入时 `gateway.config` / `gateway.keys` 全被记成 `skipped`，
+    /// 默认 `KeepLocal` 下一条都写不进去。
+    #[test]
+    fn merge_object_section_treats_null_as_missing() {
+        // 根节点为 null（整个文件不存在）。
+        let mut local = Value::Null;
+        let incoming = json!({ "checkin": { "enabled": true } });
+        let counts = merge_object_section(
+            Scope::WbCn,
+            &mut local,
+            &incoming,
+            ConflictPolicy::KeepLocal,
+        );
+        assert_eq!(counts.added, 1, "空文件导入应计新增");
+        assert_eq!(local["checkin"]["enabled"], json!(true));
+
+        // 逐键为 null（网关分区里某个子文件不存在）。
+        let mut local = json!({ "config": null, "keys": { "k1": {} } });
+        let incoming = json!({ "config": { "enabled": true }, "keys": { "k2": {} } });
+        let counts = merge_object_section(
+            Scope::WbCn,
+            &mut local,
+            &incoming,
+            ConflictPolicy::KeepLocal,
+        );
+        assert_eq!(counts.added, 1, "null 子项按新增处理");
+        assert_eq!(counts.skipped, 1, "真实存在的子项仍按策略跳过");
+        assert_eq!(local["config"]["enabled"], json!(true));
+        assert!(local["keys"].get("k2").is_none(), "跳过项不得写入");
+    }
+
+    /// 缺失文件 ⇒ 空对象；损坏文件 ⇒ 明确报错（不许静默当空覆盖）。
+    #[test]
+    fn read_json_object_for_merge_separates_missing_from_corrupt() {
+        let dir = std::env::temp_dir().join(format!("accswitch-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        assert_eq!(
+            read_json_object_for_merge(&missing).unwrap(),
+            json!({}),
+            "文件不存在应视为空对象"
+        );
+
+        let corrupt = dir.join("corrupt.json");
+        std::fs::write(&corrupt, "{ not json").unwrap();
+        assert!(
+            read_json_object_for_merge(&corrupt).is_err(),
+            "损坏文件必须报错，不能当空对象覆盖"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ★★ 恢复必须把**设备绑定**一起还原（2026-12-05 安全审计 P1）。
@@ -1369,6 +1523,97 @@ mod tests {
         assert_eq!(row["skipped"].as_u64().unwrap_or(0), preview_skipped);
         assert_eq!(preview_overwritten, 1, "网关的 keys 子项算一项");
         assert_eq!(read_json_file(&keys_path)[0]["id"], json!("k1"));
+    }
+
+    /// ★ 2026-12-09 修复的**端到端**回归：新机器（网关文件全不存在）导入时，
+    /// 默认 `KeepLocal` 也必须把网关配置与密钥**建出来**。
+    ///
+    /// 与 [`merge_object_section_treats_null_as_missing`] 的区别：那条只验合并函数，
+    /// 这条验「读 → 合并 → 写」整条路径（`write_json_locked` 建目录 / 落盘）。
+    ///
+    /// 可证伪：把 `merge_object_section` 的判据退回 `contains_key`，本用例在
+    /// `added` 与「文件是否存在」两处变红。
+    #[test]
+    fn gateway_import_creates_files_on_a_new_machine() {
+        let (_dir, _guard) = isolated_home("gateway-new-machine");
+        let keys_path = config::gateway_keys_file();
+        let config_path = config::gateway_config_file();
+        assert!(
+            !keys_path.exists() && !config_path.exists(),
+            "前置：新机器上这两个文件都不存在"
+        );
+
+        let incoming = json!({
+            "config": { "enabled": true },
+            "keys": [{ "id": "k1", "hash": "h1" }],
+        });
+        let counts = merge_gateway_committed(Scope::WbCn, &incoming, ConflictPolicy::KeepLocal)
+            .expect("新机器导入应成功");
+
+        assert_eq!(counts.added, 2, "两个子项都应是新增");
+        assert_eq!(counts.skipped, 0, "「文件不存在」不得算「本地已有」");
+        assert_eq!(read_json_file(&keys_path)[0]["id"], json!("k1"));
+        assert_eq!(read_json_file(&config_path)["enabled"], json!(true));
+    }
+
+    /// ★ 2026-12-09 修复的端到端回归：Qoder `settings.json` 不存在时，
+    /// 恢复（选「覆盖」）必须把文件**创建出来**，而不是静默什么都不做。
+    #[test]
+    fn qoder_settings_restore_creates_the_file_on_a_new_machine() {
+        let (_dir, _guard) = isolated_home("qoder-settings-new");
+        let path = qoder::paths::settings_file();
+        assert!(!path.exists(), "前置：设置文件不存在");
+
+        let incoming = json!({ "theme": "dark" });
+        let counts = merge_config_committed(Scope::QoderCn, &incoming, ConflictPolicy::Overwrite)
+            .expect("首次恢复应成功");
+
+        assert_eq!(counts.added, 1, "缺失文件上的设置项应计新增");
+        assert_eq!(
+            read_json_file(&path)["theme"],
+            json!("dark"),
+            "文件必须真的被创建并写入"
+        );
+    }
+
+    /// ★ 2026-12-09 审查 F1：本地文件损坏时，**预览与导入必须同时报错**。
+    ///
+    /// 可证伪：把 `preview_import_backup` 里的 `ensure_section_files_readable` 去掉，
+    /// 预览会按「空文件」返回 `added = 1`，而导入失败 —— 两者分叉，预览变成假承诺。
+    #[test]
+    fn preview_and_import_both_refuse_a_corrupt_local_file() {
+        let (_dir, _guard) = isolated_home("preview-corrupt");
+        let keys_path = config::gateway_keys_file();
+        std::fs::create_dir_all(keys_path.parent().expect("父目录")).expect("建目录");
+        std::fs::write(&keys_path, "{ broken").expect("写坏文件");
+
+        let text = json!({
+            "kind": "buddy-switch-backup",
+            "formatVersion": 1,
+            "scopes": { "wb-cn": { "gateway": { "keys": [{ "id": "k1", "hash": "h1" }] } } },
+        })
+        .to_string();
+
+        let preview_error =
+            crate::modules::backup::preview_import_backup(&text, ConflictPolicy::KeepLocal)
+                .expect_err("损坏文件必须让预览报错，而不是按空文件计数");
+        assert!(preview_error.contains("不是合法 JSON"), "{preview_error}");
+
+        let summary = crate::modules::backup::import_backup(
+            &text,
+            ConflictPolicy::KeepLocal,
+            &Default::default(),
+            &[],
+        )
+        .expect("导入编排本身应返回汇总（失败记在分区内）");
+        assert_eq!(summary["failed"], json!(1), "该分区应计失败");
+
+        // 坏文件不得被覆盖：用户还有机会自己修。
+        assert_eq!(
+            std::fs::read_to_string(&keys_path).unwrap(),
+            "{ broken",
+            "损坏文件不能被导入静默抹掉"
+        );
     }
 
     /// ★ ACCOUNTS-TXN §4.4 第一步的回归：配置导入不再把旧快照整份写回。

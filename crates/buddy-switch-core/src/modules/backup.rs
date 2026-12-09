@@ -50,7 +50,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use crate::modules::backup_sections::{backup_sections, SectionCounts};
+use crate::modules::backup_sections::{
+    backup_sections, ensure_section_files_readable, SectionCounts,
+};
 use crate::modules::config;
 use crate::modules::export_import::ConflictPolicy;
 use crate::modules::product::Scope;
@@ -425,6 +427,11 @@ pub fn preview_import_backup(text: &str, policy: ConflictPolicy) -> Result<Value
             let Some(incoming) = scope_value.get(spec.id) else {
                 continue;
             };
+            // ★ 预览与导入必须**同一判据**（2026-12-09 审查 F1）：导入在锁内用
+            //   `read_json_file_for_merge` 读，本地文件损坏 ⇒ 该分区失败。预览若继续按
+            //   「空文件」计数，就是在承诺一件不会发生的事。这里提前报同一个错，
+            //   错误信息直接告诉用户「修复或删除哪个文件」。
+            ensure_section_files_readable(scope, spec.id, incoming)?;
             // 只读本地（**不写盘**）；在副本上 dry-run 合并。
             let mut local = (spec.read)(scope)?;
             if spec.id == "config" {

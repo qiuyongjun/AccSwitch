@@ -283,6 +283,15 @@ async fn harvest<R: Runtime>(
 /// 「正在关窗前收割」的互斥位：连点两次 × 时不重复起两个收割任务。
 static CLOSE_HARVESTING: AtomicBool = AtomicBool::new(false);
 
+/// 从窗口**当前 URL** 反查区域（`None` = 读不到 / 不是已知域）。
+///
+/// 与 `ensure_login_window` 的「同区判定」同源：区域由 website 域名决定
+/// （`qoder.com.cn` / `qoder.com`），故 URL 是关窗时唯一可信的区域来源。
+fn current_region<R: Runtime>(window: &WebviewWindow<R>) -> Option<QoderRegion> {
+    let url = window.url().ok()?;
+    region::region_of_domain(url.host_str()?)
+}
+
 /// 给登录窗装「关窗前先收割」的钩子。
 ///
 /// ★ 为什么必须拦：用户登录完**直接关窗**是最自然的操作。窗口一销毁，本进程就再没有
@@ -305,6 +314,11 @@ fn install_close_harvest<R: Runtime>(window: &WebviewWindow<R>, region: QoderReg
         api.prevent_close();
         let handle = handle.clone();
         tauri::async_runtime::spawn(async move {
+            // ★ 2026-12-09 修复：区域要**在关窗时**重新取，不能用首次打开时捕获的那个。
+            // 同一个窗口在切区时被复用并导航（`ensure_login_window`），闭包里的 `region`
+            // 还停在国内区：用户切到国际区登录后立刻关窗，收割结果会被记到国内区名下，
+            // 国际区那份会话读不到（逐包读取失败）。
+            let region = current_region(&handle).unwrap_or(region);
             if let Some((header, names)) = harvest(handle.clone(), region).await {
                 stage_cookies(region, &header, &names);
             }

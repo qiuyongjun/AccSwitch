@@ -306,29 +306,74 @@ export function KeyPermissionDrawer({
     !(selected && draft.scopeAccounts.length === 0 && draft.scopeGroups.length === 0) &&
     !(limited && draft.quotaLimit <= 0);
 
+  /* 「已选 N 个账号」必须是**生效**账号数：显式白名单 ∪ 整组授权的当前成员。
+     只数 `scopeAccounts` 时，只选了一个分组会显示「已选 0 个账号」（界面在撒谎）。 */
+  const effectiveCount = useMemo(() => {
+    const ids = new Set(draft.scopeAccounts);
+    for (const account of accounts) {
+      const group = account.group?.trim();
+      if (group && draft.scopeGroups.includes(group)) ids.add(account.id);
+    }
+    return ids.size;
+  }, [accounts, draft.scopeAccounts, draft.scopeGroups]);
+
   function patch(next: Partial<KeyPolicy>) {
     setDraft((prev) => ({ ...prev, ...next }));
   }
 
   function toggleAccount(id: string) {
     setDraft((prev) => {
-      const set = new Set(prev.scopeAccounts);
+      const target = accounts.find((a) => a.id === id);
+      const group = target?.group?.trim();
+      /* 这一行当前是否被**整组授权**覆盖：是则先把整组落成显式名单，再改这一行。
+         否则用户点掉一个成员，界面上毫无变化（分组授权仍然覆盖它）—— 假控件。 */
+      const viaGroup = Boolean(group) && prev.scopeGroups.includes(group as string);
+      const baseAccounts = viaGroup
+        ? Array.from(
+            new Set([
+              ...prev.scopeAccounts,
+              ...accounts.filter((a) => a.group?.trim() === group).map((a) => a.id),
+            ]),
+          )
+        : prev.scopeAccounts;
+      const baseGroups = viaGroup
+        ? prev.scopeGroups.filter((g) => g !== group)
+        : prev.scopeGroups;
+      const set = new Set(baseAccounts);
       if (set.has(id)) set.delete(id);
       else set.add(id);
-      return { ...prev, scopeAccounts: [...set] };
+      return { ...prev, scopeAccounts: [...set], scopeGroups: baseGroups };
     });
   }
 
+  /**
+   * 按**分组**授权 —— 写的是 `scopeGroups`（分组标识），不是当前成员快照。
+   *
+   * ★ 2026-12-09 修复：原实现把成员 id 摊平进 `scopeAccounts`，于是授权被冻结在
+   * 「点按钮那一刻的成员列表」：组里新增账号用不了，移出组的账号仍然能用，
+   * 与 `KeyPolicy.scopeGroups`「组内换号时策略不用改」的设计相反。
+   *
+   * 关闭分组时同时清掉这些成员在白名单里的残留 id（否则按钮关了却还授权着）。
+   */
   function toggleGroup(group: string) {
-    const members = accounts.filter((a) => a.group?.trim() === group).map((a) => a.id);
     setDraft((prev) => {
-      const set = new Set(prev.scopeAccounts);
-      const all = members.every((id) => set.has(id));
-      for (const id of members) {
-        if (all) set.delete(id);
-        else set.add(id);
+      const members = accounts.filter((a) => a.group?.trim() === group).map((a) => a.id);
+      const inGroups = prev.scopeGroups.includes(group);
+      const allMembersSelected =
+        members.length > 0 && members.every((id) => prev.scopeAccounts.includes(id));
+      if (inGroups || allMembersSelected) {
+        return {
+          ...prev,
+          scopeGroups: prev.scopeGroups.filter((g) => g !== group),
+          scopeAccounts: prev.scopeAccounts.filter((id) => !members.includes(id)),
+        };
       }
-      return { ...prev, scopeAccounts: [...set] };
+      return {
+        ...prev,
+        scopeGroups: [...prev.scopeGroups, group],
+        // 成员已逐个勾选的，收进分组授权后从白名单移除，避免同一份授权记两遍
+        scopeAccounts: prev.scopeAccounts.filter((id) => !members.includes(id)),
+      };
     });
   }
 
@@ -442,7 +487,20 @@ export function KeyPermissionDrawer({
                     value={query}
                     onChange={(event) => setQuery(event.target.value)}
                   />
-                  <Button variant="outline" size="xs" onClick={() => patch({ scopeAccounts: accounts.map((a) => a.id) })}>
+                  {/* ★ 2026-12-09 修复：全选只作用于**当前搜索结果**（列表里看得见的那些），
+                      且**保留已有选择**。原实现写入 `accounts`（全部账号），搜索后点全选会把
+                      看不见的账号一并授权出去 —— 用户无法从界面上察觉。 */}
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() =>
+                      patch({
+                        scopeAccounts: Array.from(
+                          new Set([...draft.scopeAccounts, ...filtered.map((a) => a.id)]),
+                        ),
+                      })
+                    }
+                  >
                     {t("wbStats.keyPerm.selectAll")}
                   </Button>
                   {/* ★ 2026-12-06 审查：「清空」必须**同时清分组授权** ——
@@ -459,7 +517,14 @@ export function KeyPermissionDrawer({
                   <div className="flex flex-wrap gap-1.5">
                     {groups.map((group) => {
                       const members = accounts.filter((a) => a.group?.trim() === group);
-                      const on = members.filter((a) => draft.scopeAccounts.includes(a.id)).length;
+                      /* 分组的「已选」有两种来源：整组授权（`scopeGroups`，动态跟随成员）
+                         或成员被逐个勾选（`scopeAccounts`）。只认后者会让整组授权的按钮
+                         永远显示未选中，用户会重复点一次把它变成静态快照。 */
+                      const inGroup = draft.scopeGroups.includes(group);
+                      const individually = members.filter((a) =>
+                        draft.scopeAccounts.includes(a.id),
+                      ).length;
+                      const on = inGroup ? members.length : individually;
                       return (
                         <button
                           key={group}
@@ -484,7 +549,10 @@ export function KeyPermissionDrawer({
                 ) : null}
                 <div className="max-h-[188px] overflow-y-auto rounded-md border border-border">
                   {filtered.map((account) => {
-                    const on = draft.scopeAccounts.includes(account.id);
+                    const group = account.group?.trim();
+                    // 勾选态 = 显式白名单 ∪ 整组授权覆盖（否则整组授权时每行都显示未勾选）。
+                    const viaGroup = Boolean(group) && draft.scopeGroups.includes(group as string);
+                    const on = draft.scopeAccounts.includes(account.id) || viaGroup;
                     return (
                       <label
                         key={account.id}
@@ -505,7 +573,7 @@ export function KeyPermissionDrawer({
                   ) : null}
                 </div>
                 <p className="text-[11.5px] text-muted-foreground">
-                  {t("wbStats.keyPerm.selectedCount", { n: draft.scopeAccounts.length })}
+                  {t("wbStats.keyPerm.selectedCount", { n: effectiveCount })}
                 </p>
                 {draft.scopeAccounts.length === 0 && draft.scopeGroups.length === 0 ? (
                   <p className="text-[11.5px] text-warning">{t("wbStats.keyPerm.emptyScopeWarning")}</p>
