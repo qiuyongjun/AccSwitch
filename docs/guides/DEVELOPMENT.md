@@ -60,6 +60,27 @@ mv dist dist.old.$$ && npm run build:fast
 4. `python3 scripts/merge-update-manifests.py <产物目录>` 合并为 `latest.json`，并把 Windows 平台项写入 `latest-macos-x86_64.json`（兼容已安装的 Windows 客户端）
 5. 将安装包、签名更新包、`latest*.json` 一并上传到 GitHub Release
 
+### 发布产物自检（E10）
+
+打包完成后、上传之前跑：
+
+```bash
+node scripts/check-release-artifacts.mjs --dir dist-bin \
+  --expect-version <版本> --commit "$(git rev-parse HEAD)" \
+  --out dist-bin/release-manifest.json
+
+# 不依赖真实产物的自检（干净 / 旧包 / 清单版本不符 三种情形）
+node scripts/check-release-artifacts.mjs --self-test
+```
+
+它核对四件事：`package.json` / `src-tauri/tauri.conf.json` / `crates/buddy-switch-core/Cargo.toml`
+三处版本一致；安装包文件名含期望版本；`latest*.json` 里的 `version` 相符；文件名里没有
+**其它**版本号（防 cargo cache 把旧包带进来）。清单记录 commit、版本、文件名、大小、
+SHA-256 与逐项检查结果——**只含哈希与文件名，不含私钥或账号数据**。
+
+CLI-only 构建（如 linux-arm64）没有安装包，脚本会记录说明而不是判失败；任何一项 ✗
+都会以退出码 1 结束。
+
 ### npm 版（webui）发布
 
 主包与平台分包统一在 **`@nextagentx` scope** 下：主包 `@nextagentx/buddy-switch`，
