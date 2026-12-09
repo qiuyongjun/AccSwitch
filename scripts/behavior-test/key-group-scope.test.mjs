@@ -19,10 +19,10 @@ async function loadHelpers() {
 }
 
 suite.scenario("带前缀的授权只命中本产品", async () => {
-  const { isGroupGranted, grantGroup } = await loadHelpers();
+  const { isGroupGranted, grantGroup, groupGrantKey } = await loadHelpers();
 
   const grants = grantGroup([], "wb", "主力");
-  assert.deepEqual(grants, ["wb:主力"], "新授权必须带产品前缀");
+  assert.deepEqual(grants, [groupGrantKey("wb", "主力")], "新授权使用无歧义编码");
   assert.equal(isGroupGranted(grants, "wb", "主力"), true);
   assert.equal(
     isGroupGranted(grants, "qoder", "主力"),
@@ -32,8 +32,32 @@ suite.scenario("带前缀的授权只命中本产品", async () => {
   assert.equal(isGroupGranted(grants, "trae", "主力"), false);
 });
 
+suite.scenario("旧组名里的冒号按名字本身处理", async () => {
+  const { isGroupGranted } = await loadHelpers();
+
+  const legacyColon = ["客户:甲"];
+  assert.equal(isGroupGranted(legacyColon, "wb", "客户:甲"), true);
+  assert.equal(
+    isGroupGranted(legacyColon, "wb", "甲"),
+    false,
+    "冒号不是产品分隔符 —— 旧组名不能被拆成「产品 + 组」",
+  );
+
+  const legacyLookalike = ["wb:主力"];
+  assert.equal(
+    isGroupGranted(legacyLookalike, "wb", "主力"),
+    false,
+    "旧组名恰好叫 `wb:主力` 时，不能被解释成 wb 的「主力」",
+  );
+  assert.equal(
+    isGroupGranted(legacyLookalike, "wb", "wb:主力"),
+    true,
+    "它只是一个名字恰好含冒号的旧组",
+  );
+});
+
 suite.scenario("旧的无前缀条目保持原语义，重新勾选后收紧", async () => {
-  const { isGroupGranted, grantGroup, revokeGroup } = await loadHelpers();
+  const { isGroupGranted, grantGroup, revokeGroup, groupGrantKey } = await loadHelpers();
 
   const legacy = ["主力"];
   assert.equal(isGroupGranted(legacy, "wb", "主力"), true);
@@ -47,15 +71,15 @@ suite.scenario("旧的无前缀条目保持原语义，重新勾选后收紧", a
   assert.deepEqual(revoked, [], "取消授权必须同时移除旧的裸条目");
 
   const regranted = grantGroup(revoked, "wb", "主力");
-  assert.deepEqual(regranted, ["wb:主力"]);
+  assert.deepEqual(regranted, [groupGrantKey("wb", "主力")]);
   assert.equal(isGroupGranted(regranted, "qoder", "主力"), false, "重新勾选后不再跨产品");
 });
 
 suite.scenario("组名两侧空白不影响命中", async () => {
-  const { isGroupGranted, grantGroup, revokeGroup } = await loadHelpers();
+  const { isGroupGranted, grantGroup, revokeGroup, groupGrantKey } = await loadHelpers();
 
   const grants = grantGroup([], "qoder", "  主力  ");
-  assert.deepEqual(grants, ["qoder:主力"], "保存时去空白");
+  assert.deepEqual(grants, [groupGrantKey("qoder", "主力")], "保存时去空白");
 
   assert.equal(
     isGroupGranted(grants, "qoder", " 主力 "),
@@ -74,8 +98,12 @@ suite.scenario("重复授权不产生重复条目，空组名不写入", async (
 });
 
 suite.scenario("生效账号数 = 显式名单 ∪ 分组当前成员", async () => {
-  const { effectiveScopeCount } = await loadHelpers();
-  const policy = { scopeMode: "selected", scopeAccounts: ["a"], scopeGroups: ["wb:主力"] };
+  const { effectiveScopeCount, groupGrantKey } = await loadHelpers();
+  const policy = {
+    scopeMode: "selected",
+    scopeAccounts: ["a"],
+    scopeGroups: [groupGrantKey("wb", "主力")],
+  };
   const accounts = [
     { id: "a" },
     { id: "b", group: "主力" },

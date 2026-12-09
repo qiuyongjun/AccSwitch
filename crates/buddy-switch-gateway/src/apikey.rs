@@ -219,13 +219,26 @@ pub fn scope_allows(
         if entry.is_empty() {
             return false;
         }
-        match entry.split_once(':') {
-            // 带产品前缀的新条目：只在对应产品生效（统一网关一把 Key 可允许多产品）。
-            Some((product, name)) => product == namespace && name.trim() == group,
-            // 旧的无前缀条目：保持改造前的并集语义 —— 升级不能静默收回历史权限。
+        match parse_group_grant(entry) {
+            // 结构化条目：只在对应产品生效（统一网关一把 Key 可允许多产品）。
+            Some((product, name)) => product == namespace && name == group,
+            // 旧条目：整串就是组名 —— 冒号只是名字的一部分，绝不做拆分。
             None => entry == group,
         }
     })
+}
+
+/// 解析结构化分组授权：`U+001E` + JSON `{"product":"wb","group":"主力"}`。
+///
+/// 用 JSON 而不是 `<product>:<group>`：组名是自由文本，历史数据里可能有
+/// `客户:甲` 甚至 `wb:主力`，冒号分隔会把它们误读成「产品 + 组」，升级瞬间改权限。
+/// 控制字符前缀只标记「这条是结构化的」，内容交给 JSON 转义。
+fn parse_group_grant(entry: &str) -> Option<(String, String)> {
+    let raw = entry.strip_prefix('\u{1e}')?;
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let product = value.get("product")?.as_str()?.to_string();
+    let group = value.get("group")?.as_str()?.trim().to_string();
+    Some((product, group))
 }
 
 /// 按**Key 记录**判定（`account_allowed` 的原签名）。
@@ -1350,13 +1363,20 @@ mod tests {
         );
     }
 
+    fn grant_entry(product: &str, group: &str) -> String {
+        format!(
+            "\u{1e}{}",
+            serde_json::json!({ "product": product, "group": group })
+        )
+    }
+
     /// 带产品前缀的分组授权只在对应产品生效。
     ///
     /// 反例（改坏会红）：去掉 `namespace` 比较 ⇒ 在统一网关的 WB 选择器里勾「主力」，
     /// Qoder 里同名的「主力」也被放行，而界面上根本看不到那些号。
     #[test]
     fn qualified_groups_are_scoped_to_their_product() {
-        let policy = scope_policy(&[], &["wb:主力"]);
+        let policy = scope_policy(&[], &[&grant_entry("wb", "主力")]);
         assert!(policy_allows(&policy, "wb", "u1", Some("主力")));
         assert!(!policy_allows(&policy, "qoder", "u1", Some("主力")));
         assert!(!policy_allows(&policy, "trae", "u1", Some("主力")));
@@ -1371,6 +1391,24 @@ mod tests {
             !allowed.contains("u-qoder"),
             "Qoder 的同名分组不得被 WB 的分组授权放行: {allowed:?}"
         );
+    }
+
+    /// 旧组名里的冒号是名字的一部分，不是产品分隔符。
+    ///
+    /// 反例（改坏会红）：把匹配改回 `split_once(':')` ⇒ `客户:甲` 被拆成
+    /// 产品「客户」+ 组「甲」，`wb:主力` 被当成 wb 的「主力」，升级瞬间改权限。
+    #[test]
+    fn legacy_group_names_with_colons_are_not_parsed_as_products() {
+        let colon = scope_policy(&[], &["客户:甲"]);
+        assert!(policy_allows(&colon, "wb", "u1", Some("客户:甲")));
+        assert!(!policy_allows(&colon, "wb", "u1", Some("甲")));
+
+        let lookalike = scope_policy(&[], &["wb:主力"]);
+        assert!(
+            !policy_allows(&lookalike, "wb", "u1", Some("主力")),
+            "旧组名恰好叫 `wb:主力` 时不能被解释成 wb 的「主力」"
+        );
+        assert!(policy_allows(&lookalike, "wb", "u1", Some("wb:主力")));
     }
 
     /// 旧的无前缀条目保持并集语义（升级不收回历史权限）；两侧空白必须归一。

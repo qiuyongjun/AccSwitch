@@ -1,29 +1,48 @@
 /**
- * 分组授权的**产品作用域**（审查 P1：整组授权会放行界面外的其它产品账号）。
+ * 带产品作用域的分组授权（审查 P1；格式在复核后改为**无歧义编码**）。
  *
- * ## 为什么需要前缀
+ * ## 为什么不能只是 `<product>:<group>`
  *
- * 统一网关的一把 Key 可以同时允许 WorkBuddy 与 Qoder，但账号选择器一次只展示
- * **一个产品**的账号。此前 `scopeGroups` 只存裸组名（`"主力"`），而后端对每条
- * 产品线都用同一份组名做并集判定 ⇒ 在 WB 页勾选「主力」，Qoder 里同名的「主力」
- * 也一并被授权，且界面上完全看不出来。
+ * 分组名是自由文本，历史数据里完全可能有 `客户:甲`、甚至就叫 `wb:主力`。
+ * 用冒号当分隔符会把这些**旧组名**误读成「产品 + 组」：`客户:甲` 失去授权，
+ * `wb:主力` 反而被解释成另一个组 —— 升级瞬间改权限，比不修更坏。
  *
- * 新写入的分组一律带 `<product>:` 前缀。判定规则：
+ * ## 编码规则
  *
- * - `wb:主力` 只在 `product === "wb"` 时命中；
- * - 裸 `主力` 视为**旧条目**，仍然命中所有产品 —— 不能因为一次升级就收回
- *   历史 Key 已有的权限；要收紧就重新勾选一次（写新前缀，同时移除旧的裸条目）。
+ * 新条目 = `U+001E` + JSON `{"product":"wb","group":"主力"}`。
  *
- * ## 为什么 trim
+ * - 只有以 `U+001E` 开头的条目才是结构化授权；其余**一律按旧组名精确匹配**，
+ *   包括带冒号的名称。JSON 负责转义引号 / 反斜杠 / 任意 Unicode，组名内容无限制。
+ * - `U+001E` 是控制字符，正常分组名（界面输入 / 导入）不会以它开头。
  *
- * Qoder 导入的组名可能带首尾空格（`" 主力 "`），界面此前 trim 后保存，后端却按
- * 原文严格比较 ⇒ 界面显示已授权、后端拒绝。这里统一 trim 两侧；后端
- * `scope_allows` 也做同样的 trim（见 `apikey.rs`）。
+ * ## trim
+ *
+ * Qoder 导入会保留组名首尾空格、界面保存却 trim。两侧都 trim 后再比较，
+ * 否则会出现「界面显示已授权、后端拒绝」。后端 `scope_allows` 同口径。
  */
 
-/** 一条分组授权的规范形式（产品前缀 + 去空白组名）。 */
+const GRANT_PREFIX = "\u001e";
+
+interface GroupGrant {
+  product: string;
+  group: string;
+}
+
+function parseGrant(entry: string): GroupGrant | null {
+  if (!entry.startsWith(GRANT_PREFIX)) return null;
+  try {
+    const value = JSON.parse(entry.slice(GRANT_PREFIX.length)) as Partial<GroupGrant>;
+    if (typeof value?.product !== "string" || typeof value?.group !== "string") return null;
+    return { product: value.product, group: value.group.trim() };
+  } catch {
+    // 损坏的结构化条目按旧组名处理，绝不让它“命中所有产品”。
+    return null;
+  }
+}
+
+/** 一条分组授权的规范形式（无歧义前缀 + JSON）。 */
 export function groupGrantKey(product: string, group: string): string {
-  return `${product}:${group.trim()}`;
+  return `${GRANT_PREFIX}${JSON.stringify({ product, group: group.trim() })}`;
 }
 
 /** 该分组在当前产品下是否已授权（含旧的无前缀条目）。 */
@@ -35,11 +54,10 @@ export function isGroupGranted(
   const name = group.trim();
   if (!name) return false;
   return grants.some((entry) => {
-    const trimmed = entry.trim();
-    if (trimmed === name) return true; // 旧条目：未带产品前缀，保持原有并集语义
-    const separator = trimmed.indexOf(":");
-    if (separator <= 0) return false;
-    return trimmed.slice(0, separator) === product && trimmed.slice(separator + 1).trim() === name;
+    const grant = parseGrant(entry);
+    if (grant) return grant.product === product && grant.group === name;
+    // 旧条目：整串就是组名。冒号、空格都只是名字的一部分，不做任何拆分。
+    return entry.trim() === name;
   });
 }
 
@@ -53,7 +71,7 @@ export function grantGroup(
   return [...grants, groupGrantKey(product, group)];
 }
 
-/** 取消授权：同时移除带前缀条目与同名的旧裸条目。 */
+/** 取消授权：同时移除结构化条目与同名的旧组名条目。 */
 export function revokeGroup(
   grants: readonly string[],
   product: string,
@@ -61,11 +79,9 @@ export function revokeGroup(
 ): string[] {
   const name = group.trim();
   return grants.filter((entry) => {
-    const trimmed = entry.trim();
-    if (trimmed === name) return false;
-    const separator = trimmed.indexOf(":");
-    if (separator <= 0) return true;
-    return !(trimmed.slice(0, separator) === product && trimmed.slice(separator + 1).trim() === name);
+    const grant = parseGrant(entry);
+    if (grant) return !(grant.product === product && grant.group === name);
+    return entry.trim() !== name;
   });
 }
 
