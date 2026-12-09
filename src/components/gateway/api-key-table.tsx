@@ -147,6 +147,44 @@ export function ApiKeyTable({ className }: { className?: string }) {
    * 旧台账的 Key 没有策略字段 ⇒ **归一化**成完整策略（缺省 = 改造前行为：
    * 不限额 + 全部账号）。调用方一律先过这里，不让「字段可能缺失」渗到渲染层。
    */
+  /* 计数用的**两区**账号切片：密钥表同时展示 CN 与国际版，不能拿抽屉当前区域的
+     列表去算另一区的密钥（会把有效授权显示成 0）。`loadedRegions` 尚未加载的区域
+     返回 `null`，徽标显示「…」而不是假 0。 */
+  const cnAccountsForCount = useAccountsStore((s) => s.accounts);
+  const globalAccountsForCount = useAccountsStore((s) => s.global.accounts);
+  const [loadedRegions, setLoadedRegions] = useState<Set<Region>>(() => new Set());
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const results = await Promise.allSettled([
+        useAccountsStore.getState().reconcileAccounts("cn"),
+        useAccountsStore.getState().reconcileAccounts("global"),
+      ]);
+      if (cancelled) return;
+      const loaded = new Set<Region>();
+      if (results[0].status === "fulfilled") loaded.add("cn");
+      if (results[1].status === "fulfilled") loaded.add("global");
+      setLoadedRegions(loaded);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  const scopeCountOf = (policy: KeyPolicy, region: Region): number | null => {
+    if (!loadedRegions.has(region)) return null;
+    const source = region === "global" ? globalAccountsForCount : cnAccountsForCount;
+    return effectiveScopeCount(
+      policy,
+      source
+        .map((account) => ({
+          id: account.uid ?? "",
+          group: typeof account.groupName === "string" ? account.groupName : undefined,
+        }))
+        .filter((account) => account.id),
+      "wb",
+    );
+  };
+
   const policyOf = useMemo(
     () => (key: ApiKeyRecord): KeyPolicy => ({
       quotaMode: (key.quotaMode ?? "unlimited") as QuotaMode,
@@ -374,7 +412,7 @@ export function ApiKeyTable({ className }: { className?: string }) {
                     <td className="py-2 pr-4">
                       <KeyScopeChip
                         policy={policy}
-                        accountCount={effectiveScopeCount(policy, permAccounts, "wb")}
+                        accountCount={scopeCountOf(policy, key.region)}
                         onOpenScope={() => setPermTarget(key)}
                       />
                     </td>

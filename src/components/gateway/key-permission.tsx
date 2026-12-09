@@ -124,8 +124,8 @@ export function KeyScopeChip({
   policy: KeyPolicy;
   onOpenScope: () => void;
   className?: string;
-  /** 生效账号数（显式名单 ∪ 分组当前成员）；缺省退回「名单项数」。 */
-  accountCount?: number;
+  /** 生效账号数（显式名单 ∪ 分组当前成员）；`null` = 该区域账号尚未加载。 */
+  accountCount?: number | null;
 }) {
   const t = useT();
   const count = accountCount ?? policy.scopeAccounts.length + policy.scopeGroups.length;
@@ -147,7 +147,11 @@ export function KeyScopeChip({
     >
       <span className="size-[6px] rounded-full bg-current opacity-75" />
       {t("wbStats.keyPerm.accounts")}
-      {all ? ` ${t("wbStats.keyPerm.allAccounts")}` : ` ${count}`}
+      {all
+        ? ` ${t("wbStats.keyPerm.allAccounts")}`
+        : accountCount === null
+          ? " …"
+          : ` ${count}`}
     </button>
   );
 }

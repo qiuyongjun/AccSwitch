@@ -24,7 +24,7 @@ import { copyText } from "@/lib/clipboard";
 import { formatDate } from "@/lib/format";
 import { useT } from "@/lib/i18n";
 import { effectiveScopeCount } from "@/lib/key-group-scope";
-import { traeRegionLabelOf, traeVariantLabel } from "@/lib/trae-types";
+import { traeRegionLabelOf, traeRegionOf, traeVariantLabel } from "@/lib/trae-types";
 import { allPrograms } from "@/lib/trae-variant-status";
 import type { TraeApiKeyRecord, TraeVariantId } from "@/lib/trae-types";
 import {
@@ -203,39 +203,44 @@ export function TraeApiKeyTable({
     [],
   );
 
-  /* 账号选择器数据源：**当前程序位**的账号库（Trae 两条产品线账号分家）。
-     ★ 展示名走 `accountDisplayName`（昵称 → 脱敏邮箱 → UID·x），不得裸回落 email。 */
-  const [traeAccounts, setTraeAccounts] = useState<KeyPermissionAccount[]>([]);
+  /* 账号选择器数据源：**按区域**缓存（Trae 两条产品线账号分家，但账号数据区域纯）。
+     计数必须按每把 Key 自己的区域算；`null` = 该区域尚未加载。 */
+  const [traeByRegion, setTraeByRegion] = useState<
+    Record<"cn" | "global", KeyPermissionAccount[] | null>
+  >({ cn: null, global: null });
+  const loadTraeRegion = useCallback(async (region: "cn" | "global") => {
+    try {
+      // `getTraeAccounts` 返回 `{ accounts, groups, ... }`（不是裸数组）——
+      // 它内部把 variant 折成区域（账号数据是区域纯的）。
+      const overview = await api.getTraeAccounts(region);
+      const list = (overview.accounts ?? [])
+        .map((account) => ({
+          // ★ Trae 的账号标识是 `userId`（不是 uid/id）；`name` 已是展示名。
+          id: account.userId,
+          name: account.name,
+          // Trae 的分组是 **id**（`groupId`），与 `scopeGroups` 的「分组标识」语义一致。
+          group: account.groupId ?? undefined,
+        }))
+        .filter((account) => account.id);
+      setTraeByRegion((prev) => ({ ...prev, [region]: list }));
+    } catch {
+      // 读取失败保持 null（未知），不伪装成「空」。
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadTraeRegion("cn");
+    void loadTraeRegion("global");
+  }, [loadTraeRegion]);
+
   useEffect(() => {
     if (!permTarget) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        // `getTraeAccounts` 返回 `{ accounts, groups, ... }`（不是裸数组）——
-        // 它内部把 variant 折成区域（账号数据是区域纯的）。
-        const overview = await api.getTraeAccounts(permTarget.variant);
-        if (cancelled) return;
-        setTraeAccounts(
-          (overview.accounts ?? [])
-            .map((account) => ({
-              // ★ Trae 的账号标识是 `userId`（不是 uid/id）；`name` 已是展示名，
-              //   不含邮箱 ⇒ 无需再过 `accountDisplayName`（那是给 AccountMeta 用的）。
-              id: account.userId,
-              name: account.name,
-              // Trae 的分组是 **id**（`groupId`），WB 是自由文本 `groupName` ——
-              // 两者在 `scopeGroups` 里都只当「分组标识」用，语义一致。
-              group: account.groupId ?? undefined,
-            }))
-            .filter((account) => account.id),
-        );
-      } catch {
-        if (!cancelled) setTraeAccounts([]);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [permTarget]);
+    void loadTraeRegion(traeRegionOf(permTarget.variant));
+  }, [permTarget, loadTraeRegion]);
+
+  const traeAccounts = permTarget
+    ? (traeByRegion[traeRegionOf(permTarget.variant)] ?? [])
+    : [];
 
   /* 用量：**只拉「限额」的 Key**（不限额显示「不限」，拉它没意义）。 */
   useEffect(() => {
@@ -482,7 +487,15 @@ export function TraeApiKeyTable({
                     <td className="py-2 pr-4">
                       <KeyScopeChip
                         policy={policy}
-                        accountCount={effectiveScopeCount(policy, traeAccounts, "trae")}
+                        accountCount={
+                          traeByRegion[traeRegionOf(key.variant)]
+                            ? effectiveScopeCount(
+                                policy,
+                                traeByRegion[traeRegionOf(key.variant)] as KeyPermissionAccount[],
+                                "trae",
+                              )
+                            : null
+                        }
                         onOpenScope={() => setPermTarget(key)}
                       />
                     </td>

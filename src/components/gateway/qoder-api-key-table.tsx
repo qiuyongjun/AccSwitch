@@ -114,9 +114,9 @@ export function QoderApiKeyTable({
   const [permTarget, setPermTarget] = useState<QoderApiKeyRecord | null>(null);
   const [permSaving, setPermSaving] = useState(false);
   const [usageMap, setUsageMap] = useState<Record<string, KeyUsageSnapshot>>({});
-  const [qoderAccounts, setQoderAccounts] = useState<KeyPermissionAccount[]>([]);
-
-  /** 旧台账的 Key 没有策略字段 ⇒ 归一化成完整策略（缺省 = 改造前行为）。 */
+  /**
+   * 旧台账的 Key 没有策略字段 ⇒ 归一化成完整策略（缺省 = 改造前行为）。
+   */
   const policyOf = useCallback(
     (key: QoderApiKeyRecord): KeyPolicy => ({
       quotaMode: (key.quotaMode ?? "unlimited") as QuotaMode,
@@ -130,35 +130,46 @@ export function QoderApiKeyTable({
     [],
   );
 
-  /* 账号选择器：**当前 Key 归属区域**的账号库（Qoder 两个区域分家）。
-     ★ 展示名走 `accountDisplayName` 的等价口径：`nickname → 脱敏邮箱`由后端给
-     （`QoderAccountView.name` 已是展示名）；分组是自由文本 `group`。 */
+  /**
+   * 账号选择器的数据源：**按区域**缓存。
+   *
+   * 计数必须按每把 Key 自己的区域算：只加载「抽屉当前区域」会让其它区域的 Key
+   * 用错列表，刚进页面时还会把有效的分组授权显示成「账号 0」。
+   * `null` = 该区域尚未加载（与「确实为空」区分）。
+   */
+  const [qoderByRegion, setQoderByRegion] = useState<
+    Record<Region, KeyPermissionAccount[] | null>
+  >({ cn: null, global: null });
+
+  const loadQoderRegion = useCallback(async (region: Region) => {
+    try {
+      const view = await api.getQoderAccounts(
+        `qoder-${region}` as Parameters<typeof api.getQoderAccounts>[0],
+      );
+      const list = (view.accounts ?? [])
+        .map((account) => ({
+          id: account.uid,
+          name: account.name || account.uid,
+          group: account.group ?? undefined,
+        }))
+        .filter((account) => account.id);
+      setQoderByRegion((prev) => ({ ...prev, [region]: list }));
+    } catch {
+      // 读取失败保持 null（未知），不伪装成「空」。
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadQoderRegion("cn");
+    void loadQoderRegion("global");
+  }, [loadQoderRegion]);
+
   useEffect(() => {
     if (!permTarget) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const view = await api.getQoderAccounts(
-          `qoder-${permTarget.region}` as Parameters<typeof api.getQoderAccounts>[0],
-        );
-        if (cancelled) return;
-        setQoderAccounts(
-          (view.accounts ?? [])
-            .map((account) => ({
-              id: account.uid,
-              name: account.name || account.uid,
-              group: account.group ?? undefined,
-            }))
-            .filter((account) => account.id),
-        );
-      } catch {
-        if (!cancelled) setQoderAccounts([]);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [permTarget]);
+    void loadQoderRegion(keyRegion(permTarget));
+  }, [permTarget, loadQoderRegion]);
+
+  const qoderAccounts = permTarget ? (qoderByRegion[keyRegion(permTarget)] ?? []) : [];
 
   /* 用量：只拉「限额」的 Key。 */
   useEffect(() => {
@@ -403,7 +414,15 @@ export function QoderApiKeyTable({
                     <td className="py-2 pr-4">
                       <KeyScopeChip
                         policy={policy}
-                        accountCount={effectiveScopeCount(policy, qoderAccounts, "qoder")}
+                        accountCount={
+                          qoderByRegion[keyRegion(key)]
+                            ? effectiveScopeCount(
+                                policy,
+                                qoderByRegion[keyRegion(key)] as KeyPermissionAccount[],
+                                "qoder",
+                              )
+                            : null
+                        }
                         onOpenScope={() => setPermTarget(key)}
                       />
                     </td>
