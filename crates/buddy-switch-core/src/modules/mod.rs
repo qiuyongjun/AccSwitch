@@ -61,6 +61,8 @@ pub mod migrate;
 pub mod net;
 pub mod oauth;
 pub mod official_usage;
+// 操作关联日志（E07）：一次写操作的开始 / 阶段 / 收尾共用一个编号。
+pub mod operation_log;
 pub mod process;
 pub mod product;
 // P5 §2.5 · WorkBuddy 程序位表（`ProgramSpec` + `ProgramAdapter` trait）—— 表驱动 + 统一操作面。

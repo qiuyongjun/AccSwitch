@@ -262,14 +262,30 @@ pub fn unknown_scope_keys(envelope: &Value) -> Vec<String> {
 /// - **凭据剥离**：`strip_credentials` 递归剔除 [`CREDENTIAL_KEYS`] + 信封对象；
 ///   代理 URL 的 `user:pass@` 也一并剥离（与账号凭据同一条红线）。
 pub fn export_backup(selection: &BackupSelection) -> Result<Value, String> {
+    let op = crate::modules::operation_log::Operation::start("backup-export", "global");
+    let result = export_backup_inner(selection, &op);
+    match &result {
+        Ok(_) => op.finish("ok"),
+        Err(error) => op.fail("failed", error),
+    }
+    result
+}
+
+fn export_backup_inner(
+    selection: &BackupSelection,
+    op: &crate::modules::operation_log::Operation,
+) -> Result<Value, String> {
+    op.stage("build_envelope");
     let mut envelope = build_envelope(selection, selection.includes_credentials)?;
 
     // ★ 凭据红线：递归剥离凭据键（含信封）。`includesCredentials=true` 时保留明文凭据，
     //   但**信封照旧剥离**（换机解不开，无搬运价值，§1.3）。
+    op.stage("strip_credentials");
     strip_credentials(&mut envelope, selection.includes_credentials);
     // ★ 本机状态红线：设备绑定（`device_bindings`）**永不**进导出文件 —— 它是
     //   「这台机器的 iCube deviceId」，跟着账号走会让接收方拿本机的设备身份续期。
     //   本地快照（`snapshot_before_import` / `auto_backup`）不经过本函数，故快照仍保真。
+    op.stage("strip_local_state");
     strip_local_state(&mut envelope);
 
     Ok(envelope)
@@ -497,13 +513,38 @@ pub fn import_backup(
     selection: &BackupSelection,
     only_scopes: &[String],
 ) -> Result<Value, String> {
+    let op = crate::modules::operation_log::Operation::start("backup-import", "global");
+    let result = import_backup_inner(text, policy, selection, only_scopes, &op);
+    match &result {
+        // 有分区失败时是 `partial`：调用方据此区分「全成功」与「部分成功」。
+        Ok(value) if value.get("failed").and_then(Value::as_u64).unwrap_or(0) > 0 => {
+            op.finish("partial")
+        }
+        Ok(_) => op.finish("ok"),
+        Err(error) => op.fail("failed", error),
+    }
+    result
+}
+
+fn import_backup_inner(
+    text: &str,
+    policy: ConflictPolicy,
+    selection: &BackupSelection,
+    only_scopes: &[String],
+    op: &crate::modules::operation_log::Operation,
+) -> Result<Value, String> {
+    op.stage("parse_envelope");
     let envelope = parse_envelope(text)?;
 
     // ★ 导入前强制快照（D18，不可关）：UI 才敢承诺「可撤销」（§2.5 第 3 条）。
+    op.stage("snapshot_before_import");
     let snapshot_path = snapshot_before_import()?;
 
     // `appSettings` 的**后端来源**：更新代理（前端 localStorage 段由前端负责，§7 #3）。
+    op.stage("restore_update_proxy");
     restore_update_proxy(&envelope);
+
+    op.stage("import_scopes");
 
     let mut per_scope: Vec<Value> = Vec::new();
     let mut retryable_scopes: Vec<String> = Vec::new();

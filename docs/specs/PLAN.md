@@ -2333,7 +2333,7 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 
 ## 9. 工程收敛实施计划（2026-12-09）
 
-> 状态：实施中（E01–E06、E08 已交付；E07、E09–E10 待实施）。
+> 状态：实施中（E01–E08 已交付；E09–E10 待实施）。
 > 目标：保持现有业务效果和接口兼容，降低维护成本，提高回归质量与排障效率。
 > 交付方式：不走 PR，按 §9.2 的提交批次逐次落到开发分支，每次提交独立可回退。
 > 本轮审查发现的缺陷由当前修复任务处理；以下新增文件、命令及接口均为拟新增。
@@ -2498,6 +2498,8 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 **验收**：交错操作能按编号区分；失败可定位阶段和恢复结果；日志 IO 失败不影响业务；分片 / 大小 / 保留规则不变；合成 token、JWT、密码不出现在输出中。诊断包错误摘要有界、白名单化，不带会话正文和用户路径。
 
 **入口**：operation_log / runtime_log / diagnostics 定向测试；切换只用现有进程替身及临时目录验证。
+
+> **实施记录（2026-12-09）**：新增 `operation_log`（`start` / `with_id` / `stage` / `finish` / `fail`；行格式 `op= kind= scope= event= stage= elapsed_ms= result=[error=]`）。首批接入 WB 切换（`locate_account → backup_auth → close_client → [copy_sessions] → write_auth → [launch_client → verify_session]`，两条回滚路径标记 `stage=rollback`）与备份导出 / 导入（导入含 `partial` 结果类别）。`runtime_log` 写入路径未改，分片 / 大小 / 保留规则原样；操作日志只调它，自身不做 IO。诊断包新增 `recentErrors`：只读 ERROR 级、只取 `scope` + `message`、家目录替换为 `~`、≤8 行 / 单行 ≤240 字符 / 总 ≤1600 字符；诊断幂等用例改为剔除该时间窗快照（否则并行用例写日志会造成假红）。**未复用宿主请求编号**：切换与备份的现有入口没有请求 id，`with_id` 留给有 id 的调用方。验证：operation_log 2 条、switch 28、backup 30、diagnostics 4；`cargo check --workspace --all-targets` 通过。
 
 ### 9.10 E08：性能基线
 

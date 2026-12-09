@@ -113,6 +113,36 @@ fn switch_account_cross_with_process(
     restart: bool,
     copy_session_ids: &[String],
 ) -> Result<Value, String> {
+    // 一次切换 = 一个操作编号。日志行都带它，交错操作（连点 / 双宿主并发）可区分。
+    let op = crate::modules::operation_log::Operation::start("wb-switch", region.as_str());
+    let result = switch_account_cross_inner(
+        process,
+        region,
+        source_region,
+        progress_fn,
+        account_id,
+        restart,
+        copy_session_ids,
+        &op,
+    );
+    match &result {
+        Ok(_) => op.finish("ok"),
+        // 失败行带最后一个阶段（含 rollback），恢复结果已在错误文案里。
+        Err(error) => op.fail("failed", error),
+    }
+    result
+}
+
+fn switch_account_cross_inner(
+    process: &ProcessOps,
+    region: Region,
+    source_region: Region,
+    progress_fn: Option<&ProgressFn>,
+    account_id: &str,
+    restart: bool,
+    copy_session_ids: &[String],
+    op: &crate::modules::operation_log::Operation,
+) -> Result<Value, String> {
     let progress = |message: &str| {
         eprintln!("[switch] progress: {message}");
         if let Some(p) = progress_fn {
@@ -121,6 +151,7 @@ fn switch_account_cross_with_process(
     };
 
     progress("开始切换账号…");
+    op.stage("locate_account");
     let mut acc = account::find_account_for(region, account_id)
         .ok_or_else(|| format!("账号不存在: {account_id}"))?;
     /* ★ 切换会整体覆盖认证文件：先把**当前文件**里更新的一代抄回账号库。
@@ -135,17 +166,20 @@ fn switch_account_cross_with_process(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    op.stage("backup_auth");
     let backup = auth_file::backup_auth_file_for(region);
 
     /* ★ 关闭客户端是**写入前置条件**，与「要不要重开」无关（2026-12-07 评审 P1）：
     运行中的客户端会监视认证文件，在它活着时写入会被判「存储被篡改」并登出。
     `restart` 只决定写完要不要拉起客户端。关闭失败 ⇒ 直接返回，认证文件不改。 */
     progress("正在关闭 WorkBuddy…");
+    op.stage("close_client");
     (process.close)(region)?;
 
     let mut copy_report: Option<Value> = None;
     // 客户端已停止 ⇒ 数据库可以安全写入，会话复制不再依赖 restart。
     if !copy_session_ids.is_empty() {
+        op.stage("copy_sessions");
         // 逐会话进度直接透传：正文复制是 GB 级 I/O，切成 (i/N) 步进
         // 才能让用户知道「还在动」，而不是盯着一行消息以为卡死。
         copy_report = session::copy_sessions_for_switch_cross(
@@ -157,6 +191,7 @@ fn switch_account_cross_with_process(
         );
     }
     progress("正在写入认证文件…");
+    op.stage("write_auth");
     auth_file::write_account_to_auth_file_for(region, &acc)?;
     // ★ 记录「最近使用」：切换即代表该账号被**实际使用**（时间戳口径与账号库既有
     // `createdAt` / `refreshedAt` 一致）。写入失败**不阻断**切换 —— 认证文件已写好、
@@ -164,6 +199,7 @@ fn switch_account_cross_with_process(
     let _ = account::touch_last_used_for(region, account_id);
     if restart {
         progress("正在启动 WorkBuddy…");
+        op.stage("launch_client");
         let launch_at = std::time::SystemTime::now();
         if let Err(error) = (process.launch)(region, Some(&progress)) {
             /* 启动报错**不保证进程没起来**（例如 macOS 客户端启动较晚、未满足连续
@@ -171,6 +207,7 @@ fn switch_account_cross_with_process(
             必须与下面「验证失败」分支同一顺序：关闭 → 回滚 → 启动 → 复核原账号
             （评审 P2，2026-12-07）。 */
             progress("客户端启动失败，正在回滚…");
+            op.stage("rollback");
             let original_uid = backup_account_uid(backup.as_deref());
             let close = (process.close)(region);
             let rollback = match &close {
@@ -207,12 +244,14 @@ fn switch_account_cross_with_process(
             return Err(message);
         }
         progress("正在确认客户端登录态…");
+        op.stage("verify_session");
         if let Err(reason) = verify_client_session(region, &target_uid, launch_at) {
             /* 客户端没守住这份登录态：必须**先关掉再回写**。
             运行中的客户端会监视认证文件，直接回滚会被它再次清除，却对外报告
             「已恢复」（评审 P2，2026-12-07）。顺序固定为：关闭 → 回滚 → 启动 →
             复核原账号。 */
             progress("客户端未保持登录，正在回滚…");
+            op.stage("rollback");
             let original_uid = backup_account_uid(backup.as_deref());
             let close = (process.close)(region);
             let rollback = match &close {

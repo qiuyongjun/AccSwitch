@@ -26,6 +26,7 @@ use serde_json::{json, Map, Value};
 
 use crate::modules::backup::{contains_credential_key, CREDENTIAL_KEYS};
 use crate::modules::config;
+use crate::modules::runtime_log;
 
 /// 诊断包类型标识（前端据此识别，勿与备份 envelope 混用）。
 pub const DIAGNOSTIC_KIND: &str = "buddy-switch-diagnostic";
@@ -41,6 +42,7 @@ pub fn export_diagnostic() -> Result<String, String> {
         "app": app_info(),
         "dataSources": data_sources(),
         "gateway": gateway_summary(),
+        "recentErrors": recent_errors(),
     });
 
     let text = serde_json::to_string_pretty(&bundle)
@@ -173,6 +175,77 @@ fn scrub_credentials(value: &mut Value) {
     }
 }
 
+/// 诊断包里错误摘要的上限：**有界**是硬约束（这份文件会被贴进 issue / 邮件）。
+const MAX_ERROR_LINES: usize = 8;
+const MAX_ERROR_LINE_CHARS: usize = 240;
+const MAX_ERROR_TOTAL_CHARS: usize = 1_600;
+
+/// 近期错误摘要：只读运行日志的 ERROR 级，**白名单取字段**。
+///
+/// 只保留 `scope` 与 `message`，并把用户家目录替换成 `~` —— 诊断包是**发给别人**
+/// 的产物，与运行日志「本机保留全路径」的规则相反。
+fn recent_errors() -> Value {
+    let snapshot = runtime_log::read(&json!({ "level": "error", "limit": MAX_ERROR_LINES }));
+    let home = dirs::home_dir();
+    let mut lines: Vec<Value> = Vec::new();
+    let mut used = 0usize;
+
+    for entry in snapshot
+        .get("entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let scope = entry.get("scope").and_then(Value::as_str).unwrap_or("");
+        let message = entry.get("message").and_then(Value::as_str).unwrap_or("");
+        if message.is_empty() {
+            continue;
+        }
+        let line = sanitize_error_line(scope, message, home.as_deref());
+        if line.is_empty() {
+            continue;
+        }
+        let cost = line.chars().count();
+        if used + cost > MAX_ERROR_TOTAL_CHARS {
+            break;
+        }
+        used += cost;
+        lines.push(Value::String(line));
+    }
+
+    json!({ "available": true, "count": lines.len(), "lines": lines })
+}
+
+/// 单行脱敏 + 截断：去掉换行、把家目录替换为 `~`、限制字符数。
+fn sanitize_error_line(scope: &str, message: &str, home: Option<&std::path::Path>) -> String {
+    let mut text = message.replace(['\r', '\n'], " ");
+    if let Some(home) = home {
+        let raw = home.to_string_lossy();
+        text = text.replace(raw.as_ref(), "~");
+        // Windows 日志里是反斜杠形式；两种都替换，避免只认一种写法。
+        let backslash = raw.replace('/', "\\");
+        if backslash != raw.as_ref() {
+            text = text.replace(&backslash, "~");
+        }
+    }
+    let scope = scope.trim();
+    let body = if scope.is_empty() {
+        text
+    } else {
+        format!("[{scope}] {text}")
+    };
+    truncate_chars(&body, MAX_ERROR_LINE_CHARS)
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push('…');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,18 +267,45 @@ mod tests {
         // 本用例读进程级 HOME / 网关配置：必须与「改 HOME 的用例」串行，
         // 否则并行跑时会读到别人临时改过的家目录（曾因此 flaky）。
         let _env = crate::modules::config::env_lock();
-        // `generatedAt` 是时间戳，两次导出必然不同 ⇒ 比对前先剔除它。
-        let strip_ts = |text: &str| -> Value {
+        // `generatedAt` 是时间戳；`recentErrors` 是运行日志的时间窗快照 ——
+        // 并行用例可能恰好在两次导出之间写入一条错误，导致本用例假红。
+        // 错误摘要的**有界性与脱敏**由 `error_summary_strips_home_and_is_bounded` 单独钉。
+        let strip_volatile = |text: &str| -> Value {
             let mut value: Value = serde_json::from_str(text).expect("诊断包应是合法 JSON");
-            value.as_object_mut().unwrap().remove("generatedAt");
+            let object = value.as_object_mut().unwrap();
+            object.remove("generatedAt");
+            object.remove("recentErrors");
             value
         };
-        let first = strip_ts(&export_diagnostic().expect("首次导出"));
-        let second = strip_ts(&export_diagnostic().expect("二次导出"));
+        let first = strip_volatile(&export_diagnostic().expect("首次导出"));
+        let second = strip_volatile(&export_diagnostic().expect("二次导出"));
         assert_eq!(
             first, second,
             "除时间戳外两次导出应一致（证明无写入、无随机字段漂移）"
         );
+    }
+
+    /// 错误摘要：家目录必须替换成 `~`，且单行有界、无换行。
+    #[test]
+    fn error_summary_strips_home_and_is_bounded() {
+        let home = std::path::Path::new(r"C:\Users\perf-user");
+        let message = format!(
+            r"失败于 {}\.buddy-switch\logs\a.log：{}",
+            home.display(),
+            "x".repeat(500)
+        );
+
+        let line = sanitize_error_line("switch", &message, Some(home));
+        assert!(
+            !line.contains("perf-user"),
+            "诊断包不得出现用户名 / 家目录：{line}"
+        );
+        assert!(line.contains('~'), "家目录应被替换成 ~：{line}");
+        assert!(
+            line.chars().count() <= MAX_ERROR_LINE_CHARS + 1,
+            "单行应有界（含省略号）"
+        );
+        assert!(!line.contains('\n'), "摘要是逐行格式，不得含换行");
     }
 
     /// 剥离是**递归**的：嵌套在数组 / 对象里的凭据同样拿不到。
