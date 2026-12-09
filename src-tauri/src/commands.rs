@@ -8,9 +8,9 @@ use serde_json::{json, Value};
 use std::sync::Mutex;
 
 use buddy_switch_core::modules::{
-    account, app_prefs, auth_file, backup, cache, capability, checkin, client_limits,
-    client_settings, cloud_sync, config, credit_usage, credits, diagnostics, export_import,
-    growth_tasks, migrate, oauth, process, programs, qoder, refresh, region::Region,
+    account, account_service, app_prefs, auth_file, backup, cache, capability, checkin,
+    client_limits, client_settings, cloud_sync, config, credit_usage, credits, diagnostics,
+    export_import, growth_tasks, migrate, oauth, process, programs, qoder, refresh, region::Region,
     region::RegionFilter, rotate, runtime_log, session, skill, switch, token_daily, token_stats,
     trae, travel, update, vscode_session,
 };
@@ -268,24 +268,8 @@ pub fn account_remark(
     account_id: String,
     remark: Option<String>,
 ) -> Result<Value, String> {
-    let scope = resolve_scope_param(Some(&scope))?;
-    if account_id.trim().is_empty() {
-        return Err("缺少 accountId".to_string());
-    }
-    match scope.product() {
-        Product::Workbuddy => account::set_account_remark_for(
-            require_wb_region(scope)?,
-            &account_id,
-            remark.as_deref(),
-        ),
-        Product::Trae => {
-            let variant = trae_variant_of_region(require_trae_region(scope)?);
-            // Trae 侧「缺 remark ⇒ 清空」：与 `trae_set_account_remark` 的契约一致（空串即清空）。
-            let remark = remark.unwrap_or_default();
-            trae::handlers::set_remark_for(variant, &account_id, Some(remark.as_str()))
-        }
-        Product::Qoder => qoder_scope_not_applicable(),
-    }
+    // 双宿主共用一份实现（解析 / 校验 / 平台分支 / 变体映射），见 core 的 account_service。
+    account_service::set_remark(&scope, &account_id, remark.as_deref())
 }
 
 /// ★ 参数化命令：删除账号（Trae 侧可选一并删除登录态快照）。

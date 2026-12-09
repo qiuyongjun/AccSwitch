@@ -2333,7 +2333,7 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 
 ## 9. 工程收敛实施计划（2026-12-09）
 
-> 状态：实施中（E01–E05、E08 已交付；E06–E07、E09–E10 待实施）。
+> 状态：实施中（E01–E06、E08 已交付；E07、E09–E10 待实施）。
 > 目标：保持现有业务效果和接口兼容，降低维护成本，提高回归质量与排障效率。
 > 交付方式：不走 PR，按 §9.2 的提交批次逐次落到开发分支，每次提交独立可回退。
 > 本轮审查发现的缺陷由当前修复任务处理；以下新增文件、命令及接口均为拟新增。
@@ -2486,6 +2486,8 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 **验收**：WB / Trae 两区域的设置、清空、缺省、空账号和账号不存在结果与原来一致；备注变化不影响凭据及其他账号字段；两宿主业务结果一致，传输形式保持兼容。
 
 **入口**：core 备注服务定向测试、宿主适配用例、check:api。
+
+> **实施记录（2026-12-09，两次提交）**：第一次只加 `account_service::set_remark` 与 5 条行为基线（无调用方，行为零变化）；第二次把桌面 `account_remark` 与 webui `POST /api/accounts/remark` 改为一行委托。Qoder 拒答文案统一为桌面端原文（webui 原先尾句是 `/api/qoder/*`）—— 这是验收「非法 scope 结果相同」的直接结果；`缺少 accountId`、`账号不存在`、原子写与返回结构均未变。`node scripts/check-api-contract.cjs` 通过（routes=256 / call=246 / 参数化=38）；`cargo check --workspace --all-targets` 通过；`cargo test -p buddy-switch-server` 61 通过；`cargo test -p buddy-switch-core --test account_service` 5 通过。
 
 ### 9.9 E07：操作关联日志
 

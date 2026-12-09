@@ -15,11 +15,11 @@ use rust_embed::RustEmbed;
 use serde_json::{json, Value};
 
 use buddy_switch_core::modules::{
-    account, auth_file, backup, checkin, client_limits, client_settings, cloud_sync, config,
-    credit_usage, credits, diagnostics, export_import, growth_tasks, migrate, oauth, process,
-    programs, qoder, refresh, region::Region, region::RegionFilter, rotate, runtime_log, schedule,
-    scheduler, session, skill, switch, token_daily, token_stats, trae, travel, update,
-    vscode_session,
+    account, account_service, auth_file, backup, checkin, client_limits, client_settings,
+    cloud_sync, config, credit_usage, credits, diagnostics, export_import, growth_tasks, migrate,
+    oauth, process, programs, qoder, refresh, region::Region, region::RegionFilter, rotate,
+    runtime_log, schedule, scheduler, session, skill, switch, token_daily, token_stats, trae,
+    travel, update, vscode_session,
 };
 use buddy_switch_gateway::unified::UnifiedGatewayConfig;
 use buddy_switch_gateway::GatewayProduct;
@@ -846,38 +846,13 @@ async fn api_accounts_list(RawQuery(query): RawQuery) -> Response {
 
 /// POST /api/accounts/remark —— 参数化设置账号备注（`scope` 决定平台与区域）。
 async fn api_account_remark(Json(body): Json<Value>) -> Response {
-    let scope = match resolve_scope_param(body.get("scope").and_then(Value::as_str)) {
-        Ok(scope) => scope,
-        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
-    };
+    // 与桌面端 `account_remark` 共用 core 的一份实现；这里只做 HTTP 参数与错误映射。
+    let scope = body.get("scope").and_then(Value::as_str).unwrap_or("");
     let account_id = body.get("accountId").and_then(Value::as_str).unwrap_or("");
-    if account_id.trim().is_empty() {
-        return json_err("缺少 accountId".to_string(), StatusCode::BAD_REQUEST);
-    }
     let remark = body.get("remark").and_then(Value::as_str);
-    match scope.product() {
-        Product::Workbuddy => match require_wb_region(scope) {
-            Ok(region) => match account::set_account_remark_for(region, account_id, remark) {
-                Ok(meta) => json_ok(meta),
-                Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-            },
-            Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-        },
-        Product::Trae => match require_trae_region(scope) {
-            Ok(region) => {
-                let variant = trae_variant_of_region(region);
-                match trae::handlers::set_remark_for(
-                    variant,
-                    account_id,
-                    Some(remark.unwrap_or("")),
-                ) {
-                    Ok(value) => json_ok(value),
-                    Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-                }
-            }
-            Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-        },
-        Product::Qoder => qoder_scope_not_applicable(),
+    match account_service::set_remark(scope, account_id, remark) {
+        Ok(meta) => json_ok(meta),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }
 }
 
