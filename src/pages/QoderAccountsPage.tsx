@@ -120,6 +120,7 @@ import { mapWithConcurrency } from "@/lib/concurrency";
 import { useT } from "@/lib/i18n";
 import { platformDescriptor, platformOfPath, type Product } from "@/lib/platforms/registry";
 import { scopeOf, type Scope } from "@/lib/scope";
+import { resourceKeys } from "@/lib/resource-keys";
 import type { Region } from "@/lib/types";
 import { useScope } from "@/lib/use-scope";
 import { useMediaQuery } from "@/lib/use-media-query";
@@ -186,10 +187,10 @@ function QoderAccountsPanel({
   const t = useT();
 
   // 来源探测不阻塞本地列表；缓存按完整作用域隔离，返回页面时直接复用快照。
-  const accountResource = useCachedResource(`qoder:accounts:${scope}`, () => api.getQoderAccounts(scope));
+  const accountResource = useCachedResource(resourceKeys.qoder.accounts(scope), () => api.getQoderAccounts(scope));
   /* 后台保活会直接改写账号库；定时重取账号列表，让「已过期 / 需重新登录」自愈。 */
   useVisibleRevalidate(accountResource.revalidate);
-  const sourceResource = useCachedResource(`qoder:local-sources:${scope}`, () => api.getQoderLocalSources(scope));
+  const sourceResource = useCachedResource(resourceKeys.qoder.localSources(scope), () => api.getQoderLocalSources(scope));
   const accounts = useMemo(
     () => accountResource.data?.accounts ?? (accountResource.loading ? null : []),
     [accountResource.data, accountResource.loading],

@@ -140,6 +140,7 @@ import type {
   TraeRegionId,
 } from "@/lib/trae-types";
 import { scopeOf } from "@/lib/scope";
+import { resourceKeys } from "@/lib/resource-keys";
 import { useCachedResource } from "@/lib/use-cached-resource";
 import { useCheckinStatusFill } from "@/lib/use-checkin-status-fill";
 import { useRefreshAction } from "@/lib/use-refresh-action";
@@ -283,7 +284,7 @@ export default function TraeAccountsPage() {
 function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   const t = useT();
   const accountResource = useCachedResource<TraeAccountsOverview>(
-    `trae:account-list:${variant}`,
+    resourceKeys.trae.accountList(variant),
     () => api.getTraeAccounts(variant),
   );
   /* 后台 JWT 自动续期直接写账号库；不重读的话卡片会一直停在「已过期」。

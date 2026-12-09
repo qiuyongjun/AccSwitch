@@ -16,8 +16,10 @@
  */
 
 import * as api from "@/lib/api";
+import { resourceKeys } from "@/lib/resource-keys";
 import { SCOPES } from "@/lib/scope";
 import type { ImportSummary } from "@/lib/types";
+import type { TraeRegionId } from "@/lib/trae-types";
 import { useAccountsStore } from "@/stores/accounts";
 import { useGatewayStore } from "@/stores/gateway";
 import { useResourceStore } from "@/stores/resources";
@@ -28,17 +30,21 @@ function touchedScopes(summary: ImportSummary | null): Set<string> {
 }
 
 /** 重读 Trae 账号列表快照（键与 `TraeAccountsPage` 同源）。 */
-function reloadTraeAccountList(region: "cn" | "global"): Promise<unknown> {
+function reloadTraeAccountList(region: TraeRegionId): Promise<unknown> {
   return useResourceStore
     .getState()
-    .load(`trae:account-list:${region}`, () => api.getTraeAccounts(region), { force: true });
+    .load(resourceKeys.trae.accountList(region), () => api.getTraeAccounts(region), {
+      force: true,
+    });
 }
 
 /** 重读 Qoder 账号视图快照（键与 `QoderAccountsPage` 同源）。 */
 function reloadQoderAccounts(scope: "qoder-cn" | "qoder-global"): Promise<unknown> {
   return useResourceStore
     .getState()
-    .load(`qoder:accounts:${scope}`, () => api.getQoderAccounts(scope), { force: true });
+    .load(resourceKeys.qoder.accounts(scope), () => api.getQoderAccounts(scope), {
+      force: true,
+    });
 }
 
 /**
