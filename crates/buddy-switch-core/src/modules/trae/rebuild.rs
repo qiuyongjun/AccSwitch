@@ -1943,6 +1943,174 @@ fn missing_snapshot_flag_and_probe_agree() {
     ));
 }
 
+/// V4 **只读预检**：不联网、不轮换、不写盘，只回答「`v4_refresh_probe` 会不会因前置条件失败」。
+///
+/// 运行：
+/// ```bat
+/// set ACC_V4_UID=<uid>
+/// set ACC_V4_VARIANT=merged   :: 可选：trae|work|global|merged
+/// cargo test -p buddy-switch-core --lib v4_precheck -- --ignored --nocapture
+/// ```
+///
+/// 四项判据（任一 FAIL 都会在末尾断言失败并给出处理建议）：
+/// 1. 槽位 `cloudide` 可解，且 `refreshToken` 与**账号库同一代**；
+/// 2. `refreshExpiredAt` 未过期（过期 ⇒ 探针必然失败，不必白跑真机）；
+/// 3. 本机 `icube-dc` 存在，且与账号库 `device_bindings` 一致（不一致 ⇒ 20405）；
+/// 4. 客户端是否在运行（仅告警：在运行说明现场可能不是最新，探针前必须退出）。
+///
+/// 为什么先做这一步：探针会轮换 refresh 且不可撤销。预检把「关客户端 → 跑 → 失败 →
+/// 重新授权」这条代价高昂的路径，压缩成一次零风险的读取。
+#[ignore = "只读预检：需 ACC_V4_UID；不联网、不轮换、不写盘"]
+#[test]
+fn v4_precheck() {
+    use crate::modules::trae::account;
+    use crate::modules::trae::icube;
+    use crate::modules::trae::paths;
+    use crate::modules::trae::platform;
+
+    let variant = match std::env::var("ACC_V4_VARIANT").as_deref() {
+        Ok("trae") => TraeVariant::Trae,
+        Ok("work") => TraeVariant::TraeWork,
+        Ok("global") => TraeVariant::Global,
+        Ok("merged") => TraeVariant::TraeMerged,
+        Ok("") | Err(_) => TraeVariant::default(),
+        Ok(other) => panic!("未知 ACC_V4_VARIANT={other}（trae|work|global|merged）"),
+    };
+    let uid = std::env::var("ACC_V4_UID").expect("必须设置 ACC_V4_UID");
+    let mut failures: Vec<String> = Vec::new();
+
+    // ① 槽位与 cloudide 明文
+    let slot = paths::profile_dir_for(variant, &uid).expect("非法 uid");
+    let storage_path = icube::storage_path_in_dir(&slot);
+    let plain = match std::fs::read_to_string(&storage_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|object| {
+            object
+                .get(icube::CLOUDIDE_KEY)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }) {
+        Some(envelope) => {
+            println!("[v4-precheck] 槽位: {}", slot.display());
+            match icube::tc_decrypt(&envelope, icube::TcMode::Aes)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            {
+                Some(plain) => plain,
+                None => {
+                    failures.push("槽位 cloudide 解不开".into());
+                    Value::Null
+                }
+            }
+        }
+        None => {
+            failures.push(format!(
+                "槽位不存在或缺 cloudide: {}",
+                storage_path.display()
+            ));
+            Value::Null
+        }
+    };
+    let slot_refresh = plain.get("refreshToken").and_then(Value::as_str);
+    if slot_refresh.is_none() && !plain.is_null() {
+        failures.push("cloudide 缺 refreshToken".into());
+    }
+
+    // ② 与账号库同代；③ 设备绑定（一起读一次账号库）
+    let accounts = account::load_accounts_for(variant);
+    match accounts
+        .accounts
+        .iter()
+        .find(|record| account::resolve_user_id(record) == uid)
+    {
+        None => failures.push("账号不在账号库".into()),
+        Some(record) => match (slot_refresh, record.refresh_token.as_deref()) {
+            (Some(slot_token), Some(account_token)) if slot_token == account_token => {
+                println!("[v4-precheck] 槽位与账号库同代: PASS");
+            }
+            (Some(_), Some(_)) => failures.push(
+                "槽位与账号库不是同一代 refresh：先切到该账号一次，让代次闸门对齐".into(),
+            ),
+            (_, None) => failures.push("账号库没有 refresh_token：只能重新授权".into()),
+            (None, _) => {}
+        },
+    }
+
+    // ②' refresh 剩余有效期
+    match plain
+        .get("refreshExpiredAt")
+        .and_then(Value::as_str)
+        .and_then(iso_to_ms)
+    {
+        None => failures.push("cloudide 缺 refreshExpiredAt（无法判断是否过期）".into()),
+        Some(ms) => {
+            let left_ms = ms - Utc::now().timestamp_millis();
+            let when = iso_ms(ms);
+            if left_ms <= 0 {
+                failures.push(format!("refresh 已于 {when} 过期：探针必然失败"));
+            } else {
+                println!(
+                    "[v4-precheck] refresh 剩余: {:.1} 小时（到期 {when}）",
+                    left_ms as f64 / 3_600_000.0
+                );
+            }
+        }
+    }
+
+    // ②'' access token 剩余（只报告）：客户端按 `expiredAt` 排续期，这个值决定
+    // V4 的自然到期窗口；与 D 步记录的 `tokenExpiresAt` 对得上才说明槽位没被旧值污染。
+    if let Some(ms) = plain
+        .get("expiredAt")
+        .and_then(Value::as_str)
+        .and_then(iso_to_ms)
+    {
+        println!(
+            "[v4-precheck] access token 剩余: {:.1} 小时（到期 {}）",
+            (ms - Utc::now().timestamp_millis()) as f64 / 3_600_000.0,
+            iso_ms(ms)
+        );
+    }
+
+    // ③' 本机设备身份与账号库绑定
+    match icube::device_identity_for(variant) {
+        Err(error) => failures.push(format!(
+            "本机取不到 icube-dc 设备身份（{}）：先启动一次客户端",
+            error.user_message(variant)
+        )),
+        Ok(identity) => match accounts.device_bindings.get(&uid) {
+            None => println!(
+                "[v4-precheck] 设备身份: {}（账号库无绑定，续期回落活跃目录）",
+                identity.device_id
+            ),
+            Some(device_id) if device_id == &identity.device_id => {
+                println!(
+                    "[v4-precheck] 设备身份: {}，账号库绑定: 一致",
+                    identity.device_id
+                );
+            }
+            Some(device_id) => failures.push(format!(
+                "账号库绑定的 deviceId（{device_id}）与本机信封（{}）不一致：续期会 20405，需重新授权",
+                identity.device_id
+            )),
+        },
+    }
+
+    // ④ 客户端运行状态（只告警）
+    if platform::is_running_for(variant) {
+        println!("[v4-precheck] 客户端正在运行：槽位可能不是最新；探针前必须完全退出");
+    } else {
+        println!("[v4-precheck] 客户端未运行: PASS");
+    }
+
+    assert!(
+        failures.is_empty(),
+        "V4 预检未通过：\n- {}",
+        failures.join("\n- ")
+    );
+    println!("[v4-precheck] 结论: 可以运行 v4_refresh_probe");
+}
+
 /// V4：用**槽位里的 refresh token** 走一次生产续期路径，验证「到期后能续」。
 ///
 /// 运行：

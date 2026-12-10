@@ -3,8 +3,9 @@
 > 状态：**已落地**（2026-10-20，前端 + 后端命令）。仅剩前端组件测试基建（§4 第 12 项）。
 > §2.1（2026-12-10）本机凭据重建登录态：**A–E 全部落地**，C 步沙箱与 D/E 步真机均已确认
 > （无需先在客户端登录即可切换、客户端显示目标账号、对话正常）。
-> 仍未验证的只有 V4 的**真实**到期续期（调度已验证，约 12-13 到期）与并发续期 / 重新授权 /
-> A→B→A 等回归场景。在这些补齐前，重建路线是「可用但实验性」的能力，不要写成稳定功能。
+> 仍未验证的只有 V4 的**真实**到期续期（调度已验证；真实重建槽位的 access token
+> `2026-12-24` 到期）与并发续期 / 重新授权 / A→B→A 等回归场景。在这些补齐前，
+> 重建路线是「可用但实验性」的能力，不要写成稳定功能。
 > 原型：[`../prototype/`](../prototype/)；门禁：`docs/prototype/verify-clientless.cjs`。
 > 缘起：用户在服务器上部署（`/root/...`），本机没装任何平台的客户端。账号页只给「重新检测 / 从本机导入」两条路 —— 登录不了，网关也就没有上游账号可用。
 
@@ -301,12 +302,18 @@ set APPDATA=%TEMP%\accswitch-rebuild-sandbox\appdata
 | V1 首次启动 | ✅ | 客户端在沙箱里重建了 `iCubeServerData`（storage.json 4 → 21 键），日志目录落在沙箱内 |
 | V2 真实请求 | ✅ | 界面显示 QYJ，对话正常返回（令牌与 `account` 被上游接受） |
 | V3 再次启动 | ✅ | 二次启动仍显示 QYJ；`cloudide.userId` 未变；日志无 `corrupted local storage` / `forcing logout` |
-| V4 到期续期 | ◐ 调度已验证 | `[TokenManager] Schedule next JWT token refresh in 302399935 ms, remaining: 604799870` —— 续期已按**我们写入的** `expiredAt` / `tokenReleaseAt` 排定；实际 refresh 要等到约 12-13，未强求 |
+| V4 到期续期 | ◐ 调度已验证 | `[TokenManager] Schedule next JWT token refresh in 302399935 ms, remaining: 604799870` —— 续期已按**我们写入的** `expiredAt` / `tokenReleaseAt` 排定。沙箱现场按约 12-13 排定；**D 步真实重建槽位的 access token 到期是 `2026-12-24T04:01:40Z`**（预检实测），自然到期验证以它为准 |
 
 **V4 主动探针（2026-12-10 新增，未运行）**：`rebuild::v4_refresh_probe`（`#[ignore]`）用槽位里的
 `refreshToken` 走**生产同一条**续期链路（含 `DeviceProof` 与事务写回），再把新一代同步回槽位。
 它证明「材料有效、续期链路可用」，**不证明**客户端自己的到期调度；运行前后都必须关闭 / 重启
 客户端（会轮换 refresh），操作步骤见函数文档。
+
+**V4 只读预检（2026-12-10 实测）**：`rebuild::v4_precheck` 不联网、不轮换、不写盘，先核对
+四项前置条件。账号 QYJ 的结果：槽位与账号库**同代**、设备绑定**一致**、refresh 到期
+`2027-06-08`、access token 到期 `2026-12-24T04:01:40Z`（与 D 步记录的 `tokenExpiresAt` 逐字
+一致，说明槽位没有被旧值污染）。当时客户端在运行，所以探针未执行——**这是 V4 目前唯一
+的阻塞项**。
 
 客户端日志里 `[updateUserInfo]` 打印的 `cloudide` 与我们写入的逐字段一致（`userId` 取 `oldUid`、
 `uidFusionInfo` 四键、`storeRegion: CN`、`userTag: cn`、`loginScope: trae`、`storeCountryCode: ""`），
@@ -445,8 +452,10 @@ Trae 设备身份自举：自建 EC P-256 密钥对并验证上游注册流程�
   （账号在 ⇒ 放行、软删除后 ⇒ 报错并撤销槽位），组合时序由真机脚本覆盖；② 新增
   `v4_refresh_probe`（`#[ignore]`）：用槽位 refresh 走生产续期并同步槽位，把 V4 从「等自然
   到期」变成可主动执行，但**尚未运行**（需真机窗口）；③ `live_target_backup_ready` 补注
-  「为何用回灌口径而不是 `is_switchable`」，防止后人统一口径。`modules::trae::` **592 条全绿**
-  （4 条 ignored 为沙箱 / D 步 / V4 探针）。
+  「为何用回灌口径而不是 `is_switchable`」，防止后人统一口径；④ 新增 `v4_precheck` 只读预检
+  并实测通过（同代 / 设备绑定一致 / access token 12-24 到期），把 V4 的前置检查从
+  「关客户端后才知道」提前到「随时可查」。`modules::trae::` **592 条全绿**
+  （4 条 ignored 为沙箱 / D 步 / V4 两条）。
 - **2026-10-20** 后端命令落地：`accounts_paste_credential` / `trae_oauth_submit_callback`，
   四处接线齐全（`api.ts` ROUTES + `call()`、`generate_handler!`、server `.route`、命令本体），
   `check:api` 由 221/204/231 → **223/206/233**。新增 core 单测 6 条（粘贴凭据 3 条 + 手工回调护栏 3 条），
