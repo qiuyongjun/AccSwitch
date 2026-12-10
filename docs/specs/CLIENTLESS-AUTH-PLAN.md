@@ -212,8 +212,14 @@
 通过）；② 代次闸门判 `Current` 而不是 `Stale`，重建写回的账号库与槽位确实是同一代。
 旧槽位备份（含已作废 refresh）已删除。
 
-⚠️ 移开的那份旧快照（`<uid>.bak-dstep`）里的 refresh 已被本轮轮换作废：**不要**再恢复它，
-确认新现场可用后直接删除（本次清理被宿主沙箱策略拒绝，由用户手动删除）。
+**A→B→A 三连切（2026-12-10 晚，QYJ ↔ LF）**：三次 `switch_account` 全部成功，每次
+`credential` 都判「快照与账号库是同一代凭据」（无 `Stale` / `Divergent`），restore 分别恢复
+5614 / 5615 个文件，最终现场 `uid=QYJ`、`complete=true`。重建出的槽位在跨账号往返中
+没有被代次闸门挡住，也没有把「无派生缓存」的重建现场当成坏状态——`complete=false` 只在
+重建后首次切换时出现，恢复完整槽位后回到 `true`。
+
+⚠️ 移开的那份旧快照（`<uid>.bak-dstep`）里的 refresh 已被本轮轮换作废：**不要**再恢复它。
+QYJ 与 LF 的备份均已在确认新现场可用后删除（2026-12-10）。
 
 #### E 步：登录引导与实验入口收尾（2026-12-10）
 
@@ -474,6 +480,8 @@ Trae 设备身份自举：自建 EC P-256 密钥对并验证上游注册流程�
   **第二账号真机（2026-12-10 晚，LF）**：refresh 先被上游吊销（`20101/040012`），重建拒绝且
   未写盘；在本应用重新授权后重建 + 切换成功，自检通过、代次 `Current`、恢复 1 文件、
   客户端显示 LF 且对话正常；旧槽位备份（含已作废 refresh）已删除。
+  **A→B→A 三连切（同日）**：QYJ ↔ LF 往返三次，每次 `credential` 均判同一代、restore 完整、
+  最终回 QYJ 且 `complete=true`；新增 `abc_switch_probe`（`#[ignore]`）固定这条回归。
 - **2026-10-20** 后端命令落地：`accounts_paste_credential` / `trae_oauth_submit_callback`，
   四处接线齐全（`api.ts` ROUTES + `call()`、`generate_handler!`、server `.route`、命令本体），
   `check:api` 由 221/204/231 → **223/206/233**。新增 core 单测 6 条（粘贴凭据 3 条 + 手工回调护栏 3 条），

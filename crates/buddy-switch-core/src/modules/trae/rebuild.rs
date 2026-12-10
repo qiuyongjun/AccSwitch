@@ -2208,6 +2208,82 @@ async fn v4_refresh_probe() {
     println!("[v4] 结论：V4 无法用工具主动验证；真实到期验证等 access token 到期（§2.1）");
 }
 
+/// A→B→A 三连切（手动）：验证重建出的槽位在跨账号切换时不会被代次闸门挡住。
+///
+/// 运行：
+/// ```bat
+/// set ACC_ABC_UIDS=<uidA>,<uidB>
+/// cargo test -p buddy-switch-core --lib abc_switch_probe -- --ignored --nocapture
+/// ```
+///
+/// 前置：客户端已退出；两个账号**都有**可用槽位（各跑一次重建 / 保存登录态）。
+/// 断言：每次 `switch_account` 成功，且 `credential` 步骤不出现 `fail`；最终现场回到 A。
+/// 切换用 `launch=false`，不启动客户端 —— 跑完由人启动确认。
+#[ignore = "会改写真实客户端登录态：确认客户端已退出后手动运行"]
+#[tokio::test]
+async fn abc_switch_probe() {
+    use crate::modules::trae::platform;
+    use crate::modules::trae::profile;
+
+    let variant = match std::env::var("ACC_ABC_VARIANT").as_deref() {
+        Ok("trae") => TraeVariant::Trae,
+        Ok("work") => TraeVariant::TraeWork,
+        Ok("global") => TraeVariant::Global,
+        Ok("merged") => TraeVariant::TraeMerged,
+        Ok("") | Err(_) => TraeVariant::default(),
+        Ok(other) => panic!("未知 ACC_ABC_VARIANT={other}（trae|work|global|merged）"),
+    };
+    let raw = std::env::var("ACC_ABC_UIDS").expect("必须设置 ACC_ABC_UIDS=<uidA>,<uidB>");
+    let uids: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(uids.len(), 2, "ACC_ABC_UIDS 必须是两个 uid");
+    assert!(
+        !platform::is_running_for(variant),
+        "请先完全退出客户端：三连切会改写真实登录态"
+    );
+
+    for (round, uid) in [&uids[0], &uids[1], &uids[0]].iter().enumerate() {
+        let options = profile::SwitchOptions {
+            user_id: (*uid).clone(),
+            launch: false,
+            variant,
+            ..Default::default()
+        };
+        let outcome = profile::switch_account(&options, |step| {
+            println!(
+                "[abc {}] {} {} {}",
+                round + 1,
+                step.stage,
+                step.status,
+                step.message
+            );
+        });
+        assert!(
+            outcome.success,
+            "第 {} 次切到 {uid} 失败: {}",
+            round + 1,
+            outcome.error.as_deref().unwrap_or_default()
+        );
+        let gate_failed = outcome
+            .steps
+            .iter()
+            .any(|step| step.stage == "credential" && step.status == "fail");
+        assert!(!gate_failed, "第 {} 次切换的代次闸门判 fail", round + 1);
+    }
+
+    let (live_uid, complete) = profile::live_snapshot_state_for(variant);
+    assert_eq!(
+        live_uid.as_deref(),
+        Some(uids[0].as_str()),
+        "三连切后现场应回到 A"
+    );
+    println!("[abc] PASS 三连切完成，最终现场 uid={live_uid:?} complete={complete}");
+}
+
 /// D 步端到端（手动）：重建槽位 → 走既有 `switch_account`（默认不启动客户端）。
 ///
 /// 运行：`ACC_D_STEP_UID=<uid> cargo test -p buddy-switch-core --lib d_step_materialize_and_switch -- --ignored --nocapture`
