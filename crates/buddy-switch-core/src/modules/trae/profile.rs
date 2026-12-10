@@ -1846,6 +1846,11 @@ pub(crate) fn live_snapshot_state_for(variant: TraeVariant) -> (Option<String>, 
 ///
 /// **只读**。真正的落盘必须等第 3 步关闭客户端之后（第 4b 步）——
 /// 运行中的客户端会锁住 `state.vscdb` / Cookies，此时复制只会得到坏快照。
+///
+/// ★ 这里用 `client_state_looks_complete`（`cloudide` + `iCubeServerData`），**不是**
+/// `is_switchable`：本判据守的是「这份现场能存成快照、之后回灌不出未登录」，与
+/// 「客户端会不会立刻要求重取」是两个问题。统一成 `is_switchable` 会放行缺派生缓存的
+/// 现场去补存，正是 09-29 那类破坏的入口（见 [`ClientLoginState`] 的分档说明）。
 fn live_target_backup_ready(variant: TraeVariant, target: &str) -> bool {
     let Some(dir) = snapshot_data_dir_for(variant).filter(|dir| dir.is_dir()) else {
         return false;

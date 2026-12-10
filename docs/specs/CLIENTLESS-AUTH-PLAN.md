@@ -303,6 +303,11 @@ set APPDATA=%TEMP%\accswitch-rebuild-sandbox\appdata
 | V3 再次启动 | ✅ | 二次启动仍显示 QYJ；`cloudide.userId` 未变；日志无 `corrupted local storage` / `forcing logout` |
 | V4 到期续期 | ◐ 调度已验证 | `[TokenManager] Schedule next JWT token refresh in 302399935 ms, remaining: 604799870` —— 续期已按**我们写入的** `expiredAt` / `tokenReleaseAt` 排定；实际 refresh 要等到约 12-13，未强求 |
 
+**V4 主动探针（2026-12-10 新增，未运行）**：`rebuild::v4_refresh_probe`（`#[ignore]`）用槽位里的
+`refreshToken` 走**生产同一条**续期链路（含 `DeviceProof` 与事务写回），再把新一代同步回槽位。
+它证明「材料有效、续期链路可用」，**不证明**客户端自己的到期调度；运行前后都必须关闭 / 重启
+客户端（会轮换 refresh），操作步骤见函数文档。
+
 客户端日志里 `[updateUserInfo]` 打印的 `cloudide` 与我们写入的逐字段一致（`userId` 取 `oldUid`、
 `uidFusionInfo` 四键、`storeRegion: CN`、`userTag: cn`、`loginScope: trae`、`storeCountryCode: ""`），
 这是「构造结构被接受」的直接证据，也反证了下面四条更正。
@@ -436,6 +441,12 @@ Trae 设备身份自举：自建 EC P-256 密钥对并验证上游注册流程�
   窗口）；③ 重建失败后**冻结**轮询与倒计时并保留错误，另给「直接继续切换」入口，避免
   `hasSnapshot` 把失败悄悄变成一次自动切换；④ 回读失败与「保存后是否重开」按实际行为
   改写文案。`modules::trae::` 591 条仍全绿、`cargo check` 零告警。
+  **同日补测（2026-12-10 第三轮）**：① 提交后复核抽成 `ensure_account_still_present` 并加单测
+  （账号在 ⇒ 放行、软删除后 ⇒ 报错并撤销槽位），组合时序由真机脚本覆盖；② 新增
+  `v4_refresh_probe`（`#[ignore]`）：用槽位 refresh 走生产续期并同步槽位，把 V4 从「等自然
+  到期」变成可主动执行，但**尚未运行**（需真机窗口）；③ `live_target_backup_ready` 补注
+  「为何用回灌口径而不是 `is_switchable`」，防止后人统一口径。`modules::trae::` **592 条全绿**
+  （4 条 ignored 为沙箱 / D 步 / V4 探针）。
 - **2026-10-20** 后端命令落地：`accounts_paste_credential` / `trae_oauth_submit_callback`，
   四处接线齐全（`api.ts` ROUTES + `call()`、`generate_handler!`、server `.route`、命令本体），
   `check:api` 由 221/204/231 → **223/206/233**。新增 core 单测 6 条（粘贴凭据 3 条 + 手工回调护栏 3 条），

@@ -1713,24 +1713,35 @@ fn persist_rebuilt_slot(
         );
     }
     let target = write_rebuilt_slot_locked(variant, uid, storage)?;
-    // 复核③（**提交之后**，评审 P2，2026-12-10）：删除是**软删除**，只改账号库、
-    // 不持本锁（`account::delete_for`），所以「复核① → rename」之间仍有窗口：
-    // 账号恰在此刻被删除，就会留下一个含凭据的孤儿槽位。rename 后再确认一次，
-    // 账号确实不在了就撤掉刚写的槽位。
-    //
-    // 读失败时**保留**槽位：读失败不等于账号被删，误删一份可用材料比留个孤儿更糟。
-    let still_exists = match super::account::load_accounts_checked_for(variant) {
-        Ok(accounts) => accounts
-            .accounts
-            .iter()
-            .any(|record| super::account::resolve_user_id(record) == uid),
-        Err(_) => true,
-    };
-    if !still_exists {
+    // 复核③（**提交之后**，评审 P2，2026-12-10）：删除是**软删除**、只改账号库、
+    // 不持本锁（`account::delete_for`），所以「复核① → rename」之间仍有窗口。
+    // 这里在 rename 之后再确认一次；账号确实不在了就撤掉刚写的槽位。
+    if let Err(error) = ensure_account_still_present(variant, uid) {
         let _ = std::fs::remove_dir_all(&target);
-        return Err("重建期间账号已被删除，已撤销刚写入的槽位".into());
+        return Err(error);
     }
     Ok(target)
+}
+
+/// 提交后复核：账号是否仍在库中。
+///
+/// 只有「确认不存在」才报错；**读失败返回 `Ok`** —— 读失败不等于账号被删，
+/// 误删一份可用材料比留下一个孤儿槽位更糟。
+pub(crate) fn ensure_account_still_present(variant: TraeVariant, uid: &str) -> Result<(), String> {
+    match super::account::load_accounts_checked_for(variant) {
+        Ok(accounts) => {
+            if accounts
+                .accounts
+                .iter()
+                .any(|record| super::account::resolve_user_id(record) == uid)
+            {
+                Ok(())
+            } else {
+                Err("重建期间账号已被删除，已撤销刚写入的槽位".into())
+            }
+        }
+        Err(_) => Ok(()),
+    }
 }
 
 /// [`persist_rebuilt_slot`] 的**无锁实现**：调用方必须已持有进程锁与跨进程租约。
@@ -1847,6 +1858,36 @@ fn rebuilt_slot_refuses_after_the_account_is_deleted() {
     );
 }
 
+/// 提交后复核：`rename` 之后账号才被删除 ⇒ 判据必须报「已被删除」。
+///
+/// 组合路径（persist 内自动撤销）依赖「rename 与复核之间删除账号」的时序，单线程
+/// 无法稳定复现；这里钉住判据本身，撤销动作在 `persist_rebuilt_slot` 的调用点执行。
+/// 组合路径由真机脚本覆盖（见 `CLIENTLESS-AUTH-PLAN.md` §2.1 的复审修复记录）。
+#[test]
+fn post_commit_check_detects_account_deleted_after_write() {
+    let _env = crate::modules::trae::test_support::TempEnv::empty();
+    let variant = TraeVariant::TraeMerged;
+    let uid = "post-commit-uid";
+    let expected = seed_account(variant, uid);
+    let slot = persist_rebuilt_slot(
+        variant,
+        uid,
+        json!({ "iCubeAuthInfo://icube.cloudide": "x" }),
+        &expected,
+    )
+    .expect("首次写入");
+
+    assert!(
+        ensure_account_still_present(variant, uid).is_ok(),
+        "账号仍在库时必须放行"
+    );
+
+    crate::modules::trae::account::delete_for(variant, uid, false).expect("软删除");
+    let error = ensure_account_still_present(variant, uid).expect_err("删除后必须报错");
+    assert!(error.contains("已被删除"), "{error}");
+    assert!(slot.is_dir(), "判据只负责报错，撤销由 persist 完成");
+}
+
 /// 落盘前必须复核**凭据代次**：期间被续期 / 重新授权推进 ⇒ 拒绝写槽位。
 ///
 /// 反例（改坏会红）：写进槽位的 refresh token 已被上游轮换掉 ⇒ 客户端启动时
@@ -1900,6 +1941,114 @@ fn missing_snapshot_flag_and_probe_agree() {
     assert!(handlers::wants_missing_snapshot_rebuild(
         &json!({ "rebuildMissingSnapshot": true })
     ));
+}
+
+/// V4：用**槽位里的 refresh token** 走一次生产续期路径，验证「到期后能续」。
+///
+/// 运行：
+/// ```bat
+/// set ACC_V4_UID=<uid>
+/// set ACC_V4_VARIANT=merged   :: 可选：trae|work|global|merged，缺省按变体默认
+/// cargo test -p buddy-switch-core --lib v4_refresh_probe -- --ignored --nocapture
+/// ```
+///
+/// ## 会改真实数据，必须按顺序手工执行
+///
+/// 1. **完全退出客户端**（探针会先断言；客户端在运行时会读 `storage.json` 写坏现场）；
+/// 2. 跑探针：读槽位 → 生产续期（轮换 + 事务写回）→ 用新一代**更新槽位**；
+/// 3. **跑完再启动客户端**，否则客户端手里那份旧 refresh 已被作废。
+///
+/// ## 它证明什么、不证明什么
+///
+/// - 证明：槽位里的 refresh 材料有效，生产续期链路（含 `DeviceProof` 与写回）能换到新 JWT；
+/// - 不证明：客户端自己的**到期调度**会触发续期。后者只能看客户端日志
+///   `[TokenManager] Schedule next JWT token refresh` 与真实到期后的行为
+///   （§2.1「C 步结果」的 V4 行）。
+///
+/// 失败排查：`20405` / 设备不匹配 ⇒ 槽位与账号库不是同一代，或本机设备私钥已换，
+/// 只能重新授权；`20101/040012` ⇒ refresh 已被上游吊销。
+#[ignore = "需真机：先完全退出客户端；会轮换 refresh token 并改写槽位"]
+#[tokio::test]
+async fn v4_refresh_probe() {
+    use crate::modules::trae::account;
+    use crate::modules::trae::icube;
+    use crate::modules::trae::paths;
+    use crate::modules::trae::platform;
+    use crate::modules::trae::snapshot_update;
+
+    let variant = match std::env::var("ACC_V4_VARIANT").as_deref() {
+        Ok("trae") => TraeVariant::Trae,
+        Ok("work") => TraeVariant::TraeWork,
+        Ok("global") => TraeVariant::Global,
+        Ok("merged") => TraeVariant::TraeMerged,
+        Ok("") | Err(_) => TraeVariant::default(),
+        Ok(other) => panic!("未知 ACC_V4_VARIANT={other}（trae|work|global|merged）"),
+    };
+    let uid = std::env::var("ACC_V4_UID").expect("必须设置 ACC_V4_UID");
+    assert!(
+        !platform::is_running_for(variant),
+        "请先完全退出客户端：探针会轮换 refresh token"
+    );
+    // 与生产写路径同一把锁：`update_snapshot_credentials_locked` 的调用约定是
+    // **调用方已持锁**。探针是手动单跑，但绕过锁会让「只读一次现场」的假设失效。
+    let _guard = crate::modules::trae::profile::profile_op_lock();
+    let _lease = crate::modules::trae::profile_lease::try_acquire(variant, "v4_probe")
+        .expect("获取登录态租约失败")
+        .expect("另一个进程正在操作登录态：先停止 server / 关闭切换窗口");
+
+    let slot = paths::profile_dir_for(variant, &uid).expect("非法 uid");
+    let storage_path = icube::storage_path_in_dir(&slot);
+    let object: Value = serde_json::from_str(
+        &std::fs::read_to_string(&storage_path)
+            .unwrap_or_else(|error| panic!("读槽位 {} 失败: {error}", storage_path.display())),
+    )
+    .expect("槽位 storage.json 不是 JSON");
+    let envelope = object
+        .get(icube::CLOUDIDE_KEY)
+        .and_then(Value::as_str)
+        .expect("槽位里没有 cloudide：先完成一次重建或切换");
+    let plain: Value = serde_json::from_str(
+        &icube::tc_decrypt(envelope, icube::TcMode::Aes).expect("槽位 cloudide 解不开"),
+    )
+    .expect("槽位 cloudide 明文不是 JSON");
+    let slot_refresh = plain
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .expect("cloudide 缺 refreshToken")
+        .to_string();
+    let before_jwt = plain
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let account_before = account::find_for(variant, &uid).expect("账号不在账号库");
+    assert_eq!(
+        account_before.refresh_token.as_deref(),
+        Some(slot_refresh.as_str()),
+        "槽位与账号库不是同一代凭据：先切到该账号一次，让代次闸门对齐"
+    );
+
+    let refreshed = account::refresh_jwt_forced_for(variant, &uid)
+        .await
+        .expect("续期失败：材料无效或设备私钥不匹配");
+    assert_ne!(
+        refreshed.jwt, before_jwt,
+        "换回的 JWT 与旧值相同，续期没有真正发生"
+    );
+    println!("[v4] source={:?}", refreshed.source);
+
+    let account_after = account::find_for(variant, &uid).expect("续期后账号消失");
+    assert_ne!(
+        account_after.refresh_token.as_deref(),
+        Some(slot_refresh.as_str()),
+        "refresh 未轮换：上游可能没有返回新值"
+    );
+
+    let patch =
+        snapshot_update::update_snapshot_credentials_locked(variant, &uid).expect("槽位更新失败");
+    assert!(patch.updated, "槽位未更新：{}", patch.message);
+    println!("[v4] PASS 续期成功且槽位已同步: {}", patch.message);
 }
 
 /// D 步端到端（手动）：重建槽位 → 走既有 `switch_account`（默认不启动客户端）。
