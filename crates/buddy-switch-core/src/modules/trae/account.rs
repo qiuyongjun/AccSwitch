@@ -1496,6 +1496,27 @@ impl RefreshExchangeError {
         code == "20101" || standard == "040012"
     }
 
+    /// 是否属于「refresh token 已被上游吊销」这一档（`20101` / `040012`）。
+    ///
+    /// ## 判据必须与 [`Self::refresh_token_invalid`] **同口径**
+    ///
+    /// 分类侧是「任一码成立即吊销」，文案侧若只认两码同时出现，standard 缺失
+    /// （`code=20101/: …`）时会回退到被卡片 `truncate` 截断的旧文案。因此这里
+    /// 按「我们自己拼出的码串」分别命中：
+    ///
+    /// | 来源 | `message` 形态 | 命中片段 |
+    /// |:--|:--|:--|
+    /// | 火山信封（[`Self::envelope`]） | `code=20101/{standard}: …`（`standard` 可为空） | `code=20101/` 或 `/040012:` |
+    /// | 旧形态数字 code | `code=20101: …` | `code=20101:` |
+    ///
+    /// 聚合路径（`全部刷新变体失败 → …`）原样保留各变体的消息，故 `contains` 对两条路
+    /// 都成立。只认我们自己拼出的码串，不认上游 `Message`（文案随语言/版本变）。
+    fn refresh_revoked(&self) -> bool {
+        self.message.contains("code=20101/")
+            || self.message.contains("/040012:")
+            || self.message.contains("code=20101:")
+    }
+
     /// 设备身份不匹配的两种码（`20403` Device not match / `20405` Device proof required）。
     fn device_identity_error(code: &str, standard: &str) -> bool {
         code == "20403" || code == "20405" || standard == "040005"
@@ -1933,7 +1954,14 @@ async fn exchange_token_with_secret(
 /// 后台每轮重试同一条死配置、日志又不留痕，用户只看到卡片上「凭据已过期」。
 pub(crate) fn refresh_error_message(error: &RefreshExchangeError) -> String {
     if error.server_rejected {
-        format!("凭据已失效，请重新登录该账号（{}）", error.message)
+        if error.refresh_revoked() {
+            // ★ 2026-12-10：`20101/040012` 单独成句。原先把码与上游原文一股脑塞进括号，
+            //   卡片那行是 `truncate`，用户只看得到「凭据已失效，请重新登录该账号（code…」——
+            //   真正该做的事（重新登录）被截在省略号里，码也看不全。
+            "刷新令牌已被上游吊销（20101/040012），请在本应用重新登录该账号".to_string()
+        } else {
+            format!("凭据已失效，请重新登录该账号（{}）", error.message)
+        }
     } else if error.invalid_param {
         format!(
             "上游拒绝续期请求的参数 —— 请求形状与上游协议不符，重试无用；请先手动重新登录/重新导入该账号，并反馈此问题（{}）",
@@ -2292,6 +2320,13 @@ fn login_with_exchanged_inner(
 ///
 /// 新 JWT 解析不出 uid 时**放行**：上游可能不总是带 `data.id`，
 /// 而这里没有更可信的来源；拒绝反而会让正常续期失败。
+///
+/// ## 与 uid 融合的关系
+///
+/// 命中 `GetUIDFusionInfo` 的账号有两个 uid（`GetUserInfo.Result.UserID` 是新 uid、
+/// `OldUID` 是槽位 uid，真机实测 2026-12-10），而本判据只看 JWT 声明。需要融合语义的
+/// 调用方必须再以 `GetUserInfo` 的归一结果为准（`rebuild` 的 `parse_user_info` 已按
+/// `OldUID` 归一），不要把本函数的结论当成最终裁决。
 fn ensure_refreshed_uid_matches(expected: &str, actual: Option<&str>) -> Result<(), String> {
     match actual {
         Some(actual) if actual != expected => Err(format!(
@@ -2519,18 +2554,31 @@ async fn refresh_jwt_typed_with(
     user_id: &str,
     force: bool,
 ) -> Result<RefreshedJwt, JwtRefreshFailure> {
-    // ★ 同一条账号的续期必须串行。
-    //
-    // 为什么不能只靠「写事务」：续期的危险动作在**网络那一段**——两个并发调用会拿
-    // **同一个** refresh_token 去 exchange。上游轮换后，后到的那个用的是已失效的旧
-    // token，要么直接失败，要么（更坏）拿回一个与库里不同的 refresh_token 再写回去。
-    // 写事务只能保证「写不互相覆盖」，保证不了「不重复消费同一份材料」。
-    //
-    // 闸门放在 core ⇒ HTTP 与 Tauri 两条通道都受约束（前端去重只挡 UI 重复点击）。
+    with_refresh_gate(variant, user_id, refresh_jwt_inner(variant, user_id, force)).await
+}
+
+/// 在**该账号的续期闸门**内执行一段会消费 `refresh_token` 的异步逻辑。
+///
+/// ## 为什么必须是唯一入口
+///
+/// 危险动作在**网络那一段**：两个并发调用会拿**同一个** refresh_token 去 exchange。
+/// 上游轮换后，后到的那个用的是已失效的旧 token，要么直接失败，要么（更坏）拿回一个
+/// 与库里不同的 refresh_token 再写回去。写事务只能保证「写不互相覆盖」，保证不了
+/// 「不重复消费同一份材料」。
+///
+/// 除自动续期 / 401 恢复外，**缺快照本地重建**（`rebuild::materialize_snapshot_for`）
+/// 同样会 exchange 并轮换 refresh token —— 它必须走这里，否则会与后台续期并发
+/// 消费同一份材料（评审 P1，2026-12-10）。
+///
+/// 闸门放在 core ⇒ HTTP 与 Tauri 两条通道都受约束（前端去重只挡 UI 重复点击）。
+pub(crate) async fn with_refresh_gate<F, T>(variant: TraeVariant, user_id: &str, run: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
     let gate = refresh_gate_for(variant, user_id);
     let outcome = {
         let _permit = gate.lock().await;
-        refresh_jwt_inner(variant, user_id, force).await
+        run.await
     };
     release_refresh_gate(variant, user_id, &gate);
     outcome
@@ -2912,13 +2960,12 @@ pub async fn recover_jwt_exhaustive_for(
     variant: TraeVariant,
     user_id: &str,
 ) -> Result<RefreshedJwt, JwtRefreshFailure> {
-    let gate = refresh_gate_for(variant, user_id);
-    let outcome = {
-        let _permit = gate.lock().await;
-        recover_jwt_exhaustive_locked(variant, user_id).await
-    };
-    release_refresh_gate(variant, user_id, &gate);
-    outcome
+    with_refresh_gate(
+        variant,
+        user_id,
+        recover_jwt_exhaustive_locked(variant, user_id),
+    )
+    .await
 }
 
 /// [`recover_jwt_exhaustive_for`] 的**无锁实现**：调用方必须已持有该账号的续期闸门。
@@ -3378,7 +3425,7 @@ fn release_refresh_gate(
 /// `parent` 是**本次 exchange 实际使用的那份材料** `(jwt, refresh_token)`：
 /// 谱系必须登记「实际前驱 → 新代」，不能用被覆盖的账号库记录冒充父节点
 /// （恢复候选 B 与账号库 A 不同链时，那会把两条会话误连，评审 P1，2026-12-08）。
-fn apply_refreshed_tokens_for(
+pub(crate) fn apply_refreshed_tokens_for(
     variant: TraeVariant,
     user_id: &str,
     new_jwt: &str,
@@ -4980,9 +5027,56 @@ hLkrYGiVNhsErnjKIgS7/EIHdsihRANCAARznG0WLhenNiMW5jA3SwFpTNyet2zw\n\
         );
         assert!(!error.invalid_param);
         let message = refresh_error_message(&error);
-        assert!(message.contains("凭据已失效"), "{message}");
+        // ★ 2026-12-10：`20101/040012` 有**专属**文案（原先前缀统一写「凭据已失效」，
+        //   卡片 `truncate` 后用户只看到「凭据已失效，请重新登录该账号（code…」）。
+        assert!(message.contains("刷新令牌已被上游吊销"), "{message}");
         assert!(message.contains("重新登录"), "{message}");
+        assert!(
+            message.contains("20101/040012"),
+            "码必须保留，用户报障时要能对上游：{message}"
+        );
         assert!(!message.contains("稍后重试"), "{message}");
+
+        // ★ 文案判据必须与 `refresh_token_invalid`（任一码成立）同口径：只回一个码时
+        //   也要给专属短句，否则 standard 缺失会回退到被截断的旧句子。
+        for (code, standard) in [("20101", ""), ("20101", "999999"), ("99999", "040012")] {
+            let single = RefreshExchangeError::envelope(code, standard, "Token 无效");
+            assert!(
+                single.server_rejected,
+                "{code}/{standard} 任一码都应归入服务端拒绝"
+            );
+            let text = refresh_error_message(&single);
+            assert!(
+                text.contains("刷新令牌已被上游吊销"),
+                "{code}/{standard} 必须命中专属文案: {text}"
+            );
+        }
+        // 旧形态数字 code（非信封）同码同义。
+        let legacy = RefreshExchangeError {
+            message: "code=20101: invalid".into(),
+            server_rejected: true,
+            invalid_param: false,
+            device_mismatch: false,
+        };
+        assert!(
+            refresh_error_message(&legacy).contains("刷新令牌已被上游吊销"),
+            "旧形态数字 20101 也必须命中专属文案"
+        );
+
+        // 其它「服务端拒绝」（旧形态数字 code，非 20101）仍走通用文案：
+        // 不能把「某次拒绝」一律说成「刷新令牌被吊销」。
+        let other = RefreshExchangeError {
+            message: "code=1001: invalid".into(),
+            server_rejected: true,
+            invalid_param: false,
+            device_mismatch: false,
+        };
+        let other_message = refresh_error_message(&other);
+        assert!(other_message.contains("凭据已失效"), "{other_message}");
+        assert!(
+            !other_message.contains("刷新令牌已被上游吊销"),
+            "{other_message}"
+        );
 
         // 参数无效与设备错误两种信道不得被这条规则误伤。
         let invalid = RefreshExchangeError::envelope("10101", "040004", "无效参数");

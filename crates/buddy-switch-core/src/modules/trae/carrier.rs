@@ -11,11 +11,25 @@
 //! | `cloudide` 里的 `account` 富对象 | `UserInfoManager` 校验 `storeRegion`/`userTag`/`migrateToSG` 失败 ⇒ 判缓存损坏 ⇒ **强制登出** |
 //! | 与 `cloudide` 同源的 `state.vscdb` 缓存 | `_updateByOriginUserInfo` 的 `UserInfoNotMatchError` ⇒ 登出 |
 //!
-//! 这三样**都拿不到、也造不出**——只能从「那台已经登录过的机器」搬。
-//! 2026-09-29 的事故正是试图用账号库凭据**合成**它们（`materialize_login_in_dir`，
-//! 已整条删除，见 `docs/history/trae-login-materialize-probe-2026-09-29.md`）。
+//! 这三样里有两样**并非不可得**（2026-11-13 逆向后修订，勿再引用旧结论）：
+//!
+//! - `account` 富对象是 `GetUserInfo` 响应的**确定性映射**（公式见
+//!   `docs/history/trae-import-without-login-2026-11-13.md` §1.2，`scope` 恒为 `marscode`）；
+//! - `state.vscdb` 的同源缓存可以**删掉让客户端重建**，不必搬。
+//!
+//! 真正搬不动的是**设备私钥**：它只存在于「那台已登录机器」的 `icube-dc` 信封里，
+//! 跨机只能随包搬运。本机（该产品线客户端启动过）用本机凭据重建登录态的路线见
+//! `docs/specs/CLIENTLESS-AUTH-PLAN.md` §2.1（**待验证，未实施**）。
+//!
+//! 2026-09-29 的事故是**不完整注入**（`account` 只写了 `{username}`，三条校验全缺），
+//! **不是**「合成这条路必然失败」。`materialize_login_in_dir` 已整条删除，取证见
+//! `docs/history/trae-login-materialize-probe-2026-09-29.md`。
 //!
 //! ## 本模块的边界：**只搬运，不构造**
+//!
+//! 理由不是「构造不可能」，而是**跨机私钥搬不动** + 只搬运可以完全不解密、不重组，
+//! 少掉一整类「构造出客户端不认的信封」的失败路径。本机重建是另一条独立路线，
+//! 不改变本模块的边界。
 //!
 //! - `storage` 段是 `storage.json` 里相关键的**密文原值**，一个字节都不改；
 //! - `files` 段是 `state.vscdb` 系列的**原文**（base64）；
@@ -249,6 +263,14 @@ pub struct Readiness {
     /// 客户端此刻是否正登录着这个账号。
     #[serde(rename = "clientLoggedIn")]
     pub client_logged_in: bool,
+    /// 客户端此刻的登录态是否属于该账号、完整、且**能过实际保存守卫**（写侧目录口径）。
+    ///
+    /// 只用于前端等待「登录完成」：`client_logged_in` 只看 uid，信封刚出现时
+    /// `iCubeServerData` 可能还没落盘；凭据过期时 uid 也仍能读出来。
+    /// 因此这里必须与 `ensure_save_target_matches_client` 同口径 —— 否则前端会
+    /// 误报「登录完成」，自动触发一次注定被后端守卫拒绝的切换。
+    #[serde(rename = "clientStateComplete")]
+    pub client_state_complete: bool,
     /// 能否**在这台机器上**采集载体（= 客户端里存的登录态就是这个账号）。
     #[serde(rename = "canCaptureHere")]
     pub can_capture_here: bool,
@@ -657,6 +679,7 @@ pub fn readiness_for(variant: TraeVariant, user_id: &str) -> Result<Readiness, S
             reason: "账号库里没有这个账号".to_string(),
             has_snapshot: false,
             client_logged_in: false,
+            client_state_complete: false,
             can_capture_here: false,
         });
     }
@@ -665,6 +688,12 @@ pub fn readiness_for(variant: TraeVariant, user_id: &str) -> Result<Readiness, S
         .map(|dir| dir.is_dir())
         .unwrap_or(false);
     let client_logged_in = profile::client_login_uid_for(variant).as_deref() == Some(uid);
+    // 与切换写侧同源：写侧目录里确实是该账号、现场完整，**且实际保存守卫通过**
+    // （守卫还会拒绝过期 / 解不开的信封），才算「登录完成可保存」。
+    let (write_uid, write_complete) = profile::live_snapshot_state_for(variant);
+    let client_state_complete = write_complete
+        && write_uid.as_deref() == Some(uid)
+        && profile::ensure_save_target_matches_client(variant, uid).is_ok();
     // 归属判定要与 `capture_for` 同源：那个走 `dir_logged_in_as`（遍历候选目录），
     // 本函数若只看「最近活跃目录」，会出现 readiness 说不能采集、导出却能成功。
     // 注意 `canCaptureHere` 表达的是「这台机器上有没有它的登录态」，**不含**
@@ -679,7 +708,7 @@ pub fn readiness_for(variant: TraeVariant, user_id: &str) -> Result<Readiness, S
     } else if client_logged_in {
         (
             "live_client",
-            "Trae 客户端当前正登录着该账号，切换时会自动补存登录态".to_string(),
+            "Trae 客户端当前正登录着该账号，切换时会先关闭客户端并自动保存这份登录态".to_string(),
         )
     } else {
         (
@@ -695,6 +724,7 @@ pub fn readiness_for(variant: TraeVariant, user_id: &str) -> Result<Readiness, S
         reason,
         has_snapshot,
         client_logged_in,
+        client_state_complete,
         can_capture_here,
     })
 }
@@ -1010,11 +1040,51 @@ mod tests {
         // 客户端正登录着它但没有快照 ⇒ 切换第 4 步会自动补存，属「可切」。
         let variant = TraeVariant::default();
         let uid = "9000000000000001";
-        let (_env, _dir) = seed_client(variant, uid);
+        let (_env, dir) = seed_client(variant, uid);
         seed_account(variant, uid);
         let ready = readiness_for(variant, uid).unwrap();
         assert_eq!(ready.verdict, "live_client");
         assert!(ready.can_capture_here);
+        // 这个 fixture 只有 `cloudide`、没有 `iCubeServerData` ⇒ 结构不完整；
+        // 前端轮询必须等 `clientStateComplete`，不能只看 uid 就自动继续。
+        assert!(
+            !ready.client_state_complete,
+            "缺服务端数据时不得报告「登录完成可保存」"
+        );
+
+        // 补上服务端数据缓存后，写侧现场完整 ⇒ clientStateComplete = true。
+        let storage_path = icube::storage_path_in_dir(&dir);
+        let mut value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&storage_path).unwrap()).unwrap();
+        value[icube::SERVER_DATA_KEY] = json!("{}");
+        std::fs::write(&storage_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let ready = readiness_for(variant, uid).unwrap();
+        assert!(
+            ready.client_state_complete,
+            "写侧现场完整时必须报告「可保存」"
+        );
+        let serialized = serde_json::to_value(&ready).unwrap();
+        assert_eq!(
+            serialized["clientStateComplete"],
+            json!(true),
+            "前端读取的字段名必须是 clientStateComplete"
+        );
+
+        // 过期信封：uid 仍能读出（`clientLoggedIn` 为真），但实际保存守卫会拒绝
+        // ⇒ `clientStateComplete` 必须为假，否则前端会误报「登录完成」并触发一次
+        // 注定被后端挡下的切换。
+        value[icube::CLOUDIDE_KEY] =
+            json!(icube::test_support::synthetic_cloudide_envelope(uid, 1_000));
+        std::fs::write(&storage_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let ready = readiness_for(variant, uid).unwrap();
+        assert!(
+            ready.client_logged_in,
+            "信封过期不影响 uid 读取（`clientLoggedIn` 的既有语义）"
+        );
+        assert!(
+            !ready.client_state_complete,
+            "过期登录态不得报告「登录完成可保存」"
+        );
     }
 
     #[cfg(windows)]

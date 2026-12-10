@@ -3641,7 +3641,33 @@ pub async fn trae_switch_preflight(
 /// 放在异步运行时上会阻塞事件循环，导致进度事件无法及时送达前端。
 #[tauri::command]
 pub async fn trae_switch_account(app: tauri::AppHandle, options: Value) -> Result<Value, String> {
-    let options = trae::handlers::parse_switch_options(&options)?;
+    let parsed = trae::handlers::parse_switch_options(&options)?;
+    // 实验性：缺快照时先本地重建登录态，再走既有切换（docs/specs/CLIENTLESS-AUTH-PLAN.md §2.1 D 步）。
+    // 默认关闭（请求不带 `rebuildMissingSnapshot` 时行为与之前完全一致）；网络 exchange 只能
+    // 放在异步层，所以重建必须在 `spawn_blocking(switch_account)` 之前完成。
+    if trae::handlers::wants_missing_snapshot_rebuild(&options)
+        && trae::handlers::missing_snapshot_for(parsed.variant, &parsed.user_id)
+    {
+        let uid = parsed.user_id.clone();
+        match trae::handlers::materialize_missing_snapshot(parsed.variant, &uid).await {
+            Ok(report) => {
+                let _ = app.emit(
+                    TRAE_SWITCH_PROGRESS_EVENT,
+                    trae::profile::SwitchStep::new(
+                        "rebuild",
+                        "ok",
+                        format!(
+                            "已本地重建 {uid} 的登录态（refreshRotated={}）",
+                            report["refreshRotated"]
+                        ),
+                    )
+                    .to_json(),
+                );
+            }
+            Err(error) => return Err(format!("本地重建登录态失败：{error}")),
+        }
+    }
+    let options = parsed;
     tauri::async_runtime::spawn_blocking(move || {
         let outcome = trae::profile::switch_account(&options, |step| {
             let _ = app.emit(TRAE_SWITCH_PROGRESS_EVENT, step.to_json());

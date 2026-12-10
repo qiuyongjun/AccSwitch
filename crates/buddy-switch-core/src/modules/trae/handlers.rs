@@ -1887,3 +1887,45 @@ mod tests {
         }
     }
 }
+
+/// 缺快照时**本地重建**登录态（实验性，`docs/specs/CLIENTLESS-AUTH-PLAN.md` §2.1 D 步）。
+///
+/// 命令层在真正切换**之前**调用：网络 exchange 必须跑在异步上下文里，而
+/// `profile::switch_account` 是同步的（内部还要复制 9 类文件、杀进程）。因此
+/// 「先重建槽位、再走既有切换」是唯一不把网络塞进同步路径的接法。
+///
+/// 成功返回重建报告；失败直接把原因抛给调用方（登录引导仍是兜底路径）。
+pub async fn materialize_missing_snapshot(
+    variant: TraeVariant,
+    user_id: &str,
+) -> Result<Value, String> {
+    let report = crate::modules::trae::rebuild::materialize_snapshot_for(variant, user_id).await?;
+    store::append_log(
+        &paths::switcher_log_file_for(variant),
+        &format!(
+            "本地重建登录态成功: user={} slot={} rotated={}",
+            report["uid"].as_str().unwrap_or(""),
+            report["slot"].as_str().unwrap_or(""),
+            report["refreshRotated"].as_bool().unwrap_or(false)
+        ),
+    );
+    Ok(report)
+}
+
+/// 请求里是否显式要求「缺快照就本地重建」。
+///
+/// 单独成函数是为了两条通道（Tauri / HTTP）共用同一判据，避免一边认 `rebuild`、
+/// 另一边认 `rebuildMissingSnapshot` 这种只有测试会发现的漂移。
+pub fn wants_missing_snapshot_rebuild(params: &Value) -> bool {
+    params
+        .get("rebuildMissingSnapshot")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// 目标账号当前是否**没有**登录态槽位（重建的前置条件）。
+pub fn missing_snapshot_for(variant: TraeVariant, user_id: &str) -> bool {
+    crate::modules::trae::paths::profile_dir_for(variant, user_id.trim())
+        .map(|dir| !dir.is_dir())
+        .unwrap_or(false)
+}

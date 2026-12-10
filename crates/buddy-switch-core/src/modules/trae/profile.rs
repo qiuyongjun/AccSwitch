@@ -1572,7 +1572,236 @@ fn copy_dir_recursive_strict(source: &Path, target: &Path) -> Result<u64, String
     Ok(copied)
 }
 
+/// 客户端登录态的**分级**判定结果（2026-12-10）。
+///
+/// ## 为什么必须分成两档
+///
+/// 旧判据（[`client_state_looks_complete`]）只用「`cloudide` + `iCubeServerData` 两个键都在」
+/// 回答一个问题：**这份现场能不能当快照回灌**。它回答不了另一个问题：
+/// **客户端会不会接受这份登录态**。两件事在本机重建路线（`docs/specs/CLIENTLESS-AUTH-PLAN.md` §2.1）
+/// 里会**明确分离**：
+///
+/// - 重建写出的现场**必然没有** `iCubeServerData` —— 它是派生缓存，客户端启动后自建
+///   （`docs/history/trae-import-without-login-2026-11-13.md` §1.1）；
+/// - 但它**是**可切换的 —— `cloudide` 能解、`account` 的校验字段齐全。
+///
+/// 若只有旧判据，重建结果会被自家守卫一票否决（自动补存跳过、预检查不放行、回滚判坏）。
+///
+/// | 档 | 判据 | 回答什么 | 谁用 |
+/// |:--|:--|:--|:--|
+/// | [`Self::is_complete`] | `cloudide` **且** `iCubeServerData` | 能否当「完整现场」回灌槽位 / 作回滚兜底 | 既有全部调用点（语义与 2026-12-10 之前**逐字节等价**） |
+/// | [`Self::is_switchable`] | `cloudide` 可解 + `userId` + `account` 字段齐全 | 客户端会不会**立刻要求重取**这份登录态（`NEED_UPDATE`） | 重建写盘前的自检（`rebuild::materialize_snapshot_gated`）与单测 |
+///
+/// ★ 两档**不是包含关系**，不能互相推断：
+///
+/// - `is_complete` 真、`is_switchable` 假是真实存在的 —— `cloudide` 不可解但 `serverData` 还在，
+///   正是 09-29 那种「看起来完整」的现场；
+/// - `is_switchable` 真、`is_complete` 假也成立 —— 重建出的现场。
+///
+/// 依据：`docs/specs/CLIENTLESS-AUTH-PLAN.md` §2.1、
+/// `docs/history/trae-import-without-login-2026-11-13.md` §1.2 / §1.4。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientLoginState {
+    /// `storage.json` 里是否存在 `iCubeAuthInfo://icube.cloudide`（登录发生过）。
+    has_cloudide: bool,
+    /// 派生缓存 `iCubeServerData` 是否存在（客户端拉过一次服务端数据）。
+    has_server_data: bool,
+    /// 客户端**不会接受**这份 `cloudide` 的原因；`None` = 可切换，或压根没登录。
+    ///
+    /// 读者：`is_switchable` / `blocker`（重建写盘前的自检）与单测。
+    blocker: Option<CloudideBlocker>,
+}
+
+impl ClientLoginState {
+    /// 旧口径（2026-12-10 之前 `client_state_looks_complete` 的语义）：只数两个键，不看结构。
+    ///
+    /// 保留它是因为这条判据守的是**回灌安全**：缺派生缓存的现场写回槽位后，
+    /// 用户切过去仍会变成未登录（2026-09-29 第二次报障）。**不要**拿它判断可切换性。
+    pub(crate) fn is_complete(&self) -> bool {
+        self.has_cloudide && self.has_server_data
+    }
+
+    /// 客户端会接受这份登录态、启动后**不立刻要求重取**：`cloudide` 解得开、有 `userId`、
+    /// `account` 校验字段齐全。
+    ///
+    /// 不要求派生缓存 —— 客户端启动后会自行重建 `iCubeServerData`。
+    /// 生产读者：重建写盘前的自检（`rebuild::materialize_snapshot_gated`）。
+    pub(crate) fn is_switchable(&self) -> bool {
+        self.has_cloudide && self.blocker.is_none()
+    }
+
+    /// 不可切换的具体原因（诊断 / 界面提示用；可切换时为空）。
+    pub(crate) fn blocker(&self) -> Option<CloudideBlocker> {
+        self.blocker
+    }
+}
+
+/// 客户端**不会直接接受**一份 `cloudide` 的原因。
+///
+/// ## 与「强制登出」的区别（2026-12-10 按源码更正）
+///
+/// 09-29 的登出来自 `UserInfoManager` 的**解析失败**路径（`corrupted local storage,
+/// forcing logout`）。而 `account` **字段缺失**走的是另一条路：校验式 `Que()` 返回
+/// `NEED_UPDATE`，客户端启动后会去服务端**重取并回写**。
+///
+/// 两条都不该被重建路线接受，所以本枚举把两类原因合并成「不可切换」；但文案与
+/// 排查方向不同，别把字段缺失说成「必然登出」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloudideBlocker {
+    /// `storage.json` 读不到或不是 JSON ⇒ 任何状态都无法确认（旧判据同样返回「不完整」）。
+    StorageUnreadable,
+    /// `cloudide` 存在但解不开，或明文不是 JSON。
+    EnvelopeUnreadable,
+    /// 解得开但没有 `userId`（客户端无法确认这份登录态属于谁）。
+    UserIdMissing,
+    /// `account` 富对象缺失，或缺客户端会校验的某个字段（缺哪个就报哪个）。
+    ///
+    /// 09-29 的注入只写了 `{username}` ⇒ 全部缺 ⇒ 客户端判 `NEED_UPDATE` 并重取；
+    /// 若重取失败，用户看到的就是登出。
+    /// 字段集合按客户端校验式 `Que()` 取（2026-12-10 直读源码更正，见下）。
+    AccountIncomplete(&'static str),
+}
+
+impl CloudideBlocker {
+    /// 面向用户的简短原因（诊断与「拒绝写盘」的错误文案用）。
+    ///
+    /// 不写成「必然登出」：字段缺失走的是 `NEED_UPDATE` 重取路径，与 09-29 的
+    /// `forcing logout` 是两条路（见本类型的文档注释）。
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::StorageUnreadable => "读不到 storage.json".to_string(),
+            Self::EnvelopeUnreadable => "cloudide 密文解不开".to_string(),
+            Self::UserIdMissing => "cloudide 缺 userId".to_string(),
+            Self::AccountIncomplete(field) => format!("account 缺字段 {field}"),
+        }
+    }
+}
+
+/// 客户端校验式里**必须非空**的 `account` 字段。
+///
+/// ★ 2026-12-10 两次按证据修正：
+///
+/// 1. 源码 `Que()` 除 `storeRegion` / `userTag` / `migrateToSG` 外还看 `storeCountryCode`；
+/// 2. 但**真机快照**（CN 账号）里 `storeCountryCode` 就是空串 —— CN 产品线的
+///    `YINLI` 分支不写国家码。因此空值**不是**「坏状态」，只有**键缺失**才判需要更新。
+///    这一条若不改，真实可用的 CN 快照会被本判据误判成不可切换。
+///
+/// `migrateToSG` 单独处理：`userTag === "usttp"` 时允许缺失（校验式的例外分支）；
+/// `scope` 非 `marscode` 的账号在校验式里**短路**为「无需更新」，本判据同样短路。
+const ACCOUNT_REQUIRED_FIELDS: [&str; 2] = ["storeRegion", "userTag"];
+/// `storeCountryCode` 只要求**键存在**（值可以是空串，见上）。
+const ACCOUNT_REQUIRED_KEY_COUNTRY: &str = "storeCountryCode";
+
+/// 读一次客户端目录，给出**两档共用的**判定。读取失败与「没登录」区分开。
+///
+/// 与旧实现读的是**同一份** `storage.json`、同一个键集合 —— 分档不引入第二次读取，
+/// 避免两档看到不同的磁盘快照。
+pub(crate) fn assess_client_login_state(dir: &Path) -> ClientLoginState {
+    let object = std::fs::read_to_string(icube::storage_path_in_dir(dir))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    match object {
+        // 读不到 ≠ 没登录：前者是「无法确认」，后者是「等着用户去登录」，提示文案不同。
+        None => ClientLoginState {
+            has_cloudide: false,
+            has_server_data: false,
+            blocker: Some(CloudideBlocker::StorageUnreadable),
+        },
+        Some(object) => client_login_state_of(&object),
+    }
+}
+
+/// 对一份**已在内存里**的 `storage.json` 对象做同一套判定（不读盘）。
+///
+/// 重建路线在写盘**之前**校验自己构造的结果（`rebuild.rs` 的 `materialize_snapshot_gated`），
+/// 那里只有内存对象。两条路径共用本函数，避免「判据对磁盘文件和对构造物口径不同」——
+/// 判据与构造侧的字段约定必须同源（`docs/specs/CLIENTLESS-AUTH-PLAN.md` §2.1）。
+pub(crate) fn client_login_state_of(object: &Value) -> ClientLoginState {
+    let has_cloudide = object.get(icube::CLOUDIDE_KEY).is_some();
+    ClientLoginState {
+        has_cloudide,
+        has_server_data: object.get(icube::SERVER_DATA_KEY).is_some(),
+        // 没登录就没有「不接受」可言：未登录的现场不是坏状态。
+        blocker: if has_cloudide {
+            cloudide_blocker(object)
+        } else {
+            None
+        },
+    }
+}
+
+/// 结构校验：客户端读到这份 `cloudide` 会不会判缓存损坏。
+///
+/// 只做**只读**解密（`tc_decrypt`），不校验 token 是否过期 —— 过期是续期的事，
+/// 与「客户端认不认这份登录态」无关（过期现场仍可切换，客户端会自行 refresh）。
+///
+/// 读者：`client_login_state_of`（读盘与重建自检共用）与单测。构造侧改字段时，
+/// 重建写盘前会走同一条判据，不再只有测试能发现「构造出客户端不接受的结构」。
+fn cloudide_blocker(object: &Value) -> Option<CloudideBlocker> {
+    let Some(envelope) = object.get(icube::CLOUDIDE_KEY).and_then(Value::as_str) else {
+        return Some(CloudideBlocker::EnvelopeUnreadable);
+    };
+    let Ok(plain) = icube::tc_decrypt(envelope, icube::TcMode::Aes) else {
+        return Some(CloudideBlocker::EnvelopeUnreadable);
+    };
+    let Ok(cloudide) = serde_json::from_str::<Value>(&plain) else {
+        return Some(CloudideBlocker::EnvelopeUnreadable);
+    };
+    let user_id = cloudide
+        .get("userId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if user_id.is_empty() {
+        return Some(CloudideBlocker::UserIdMissing);
+    }
+    // `account` 必须是对象：写成字符串（09-29 的注入形态）客户端解析即失败。
+    let Some(account) = cloudide.get("account").and_then(Value::as_object) else {
+        return Some(CloudideBlocker::AccountIncomplete("account"));
+    };
+    // `scope` 非 `marscode` 的账号（如 `BYTEDANCE`）在校验式里**短路为「无需更新」**，
+    // 根本不走下面这组字段校验 ⇒ 这里同样短路，否则会给它们造出假阴性。
+    if let Some(scope) = account.get("scope").and_then(Value::as_str) {
+        if scope != crate::modules::trae::rebuild::ACCOUNT_SCOPE {
+            return None;
+        }
+    }
+    for field in ACCOUNT_REQUIRED_FIELDS {
+        if account
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            return Some(CloudideBlocker::AccountIncomplete(field));
+        }
+    }
+    // 国家码只要求键在：CN 线的合法值就是空串（真机快照实测）。
+    if !account.contains_key(ACCOUNT_REQUIRED_KEY_COUNTRY) {
+        return Some(CloudideBlocker::AccountIncomplete(
+            ACCOUNT_REQUIRED_KEY_COUNTRY,
+        ));
+    }
+    // `migrateToSG` 允许缺失**仅当** `userTag === "usttp"`（校验式的例外分支）。
+    // 其它档位缺失即判坏 —— 09-29 的注入正是三条全缺。
+    let user_tag_is_usttp = account.get("userTag").and_then(Value::as_str) == Some("usttp");
+    let migrate_missing = account
+        .get("migrateToSG")
+        .map(Value::is_null)
+        .unwrap_or(true);
+    if !user_tag_is_usttp && migrate_missing {
+        return Some(CloudideBlocker::AccountIncomplete("migrateToSG"));
+    }
+    None
+}
+
 /// 客户端**当前**登录态是否结构完整。
+///
+/// > 2026-12-10：本函数已改为 [`assess_client_login_state`] 的「完整」一档的薄封装，
+/// > 语义与之前**逐字节等价**（只数 `cloudide` + `iCubeServerData` 两个键）。
+/// > 它回答的是「能不能当完整现场回灌」，**不**回答「客户端会不会接受」——
+/// > 后者见 [`ClientLoginState::is_switchable`]。两档不可互相推断，理由见该类型。
 ///
 /// ## 判据（2026-09-29 真机实测）
 ///
@@ -1595,13 +1824,42 @@ fn copy_dir_recursive_strict(source: &Path, target: &Path) -> Result<u64, String
 /// 写回 `profiles/1189017012674171`；用户再切到 Jackey，恢复出来的就是它 ⇒ **又变成未登录**。
 /// 而且 `last`（回滚兜底）同样被它覆盖 ⇒ 回滚能力一起消失。
 pub(crate) fn client_state_looks_complete(dir: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(icube::storage_path_in_dir(dir)) else {
+    assess_client_login_state(dir).is_complete()
+}
+
+/// 写侧目录里的「当前登录 uid + 现场是否完整」。
+///
+/// 与 `backup_to_slot_for` 读的是**同一个目录**（[`snapshot_data_dir_for`]）——
+/// readiness 回答「现在这份现场能不能直接存成快照」时必须与切换写侧同源，
+/// 不能借道「最近活跃」目录（真机上两者可以是不同目录）。
+pub(crate) fn live_snapshot_state_for(variant: TraeVariant) -> (Option<String>, bool) {
+    let Some(dir) = snapshot_data_dir_for(variant).filter(|dir| dir.is_dir()) else {
+        return (None, false);
+    };
+    (
+        client_login_uid_in(&dir, variant),
+        client_state_looks_complete(&dir),
+    )
+}
+
+/// 预检查放行：客户端正登录着 `target`、现场完整、且能过保存守卫。
+///
+/// **只读**。真正的落盘必须等第 3 步关闭客户端之后（第 4b 步）——
+/// 运行中的客户端会锁住 `state.vscdb` / Cookies，此时复制只会得到坏快照。
+fn live_target_backup_ready(variant: TraeVariant, target: &str) -> bool {
+    let Some(dir) = snapshot_data_dir_for(variant).filter(|dir| dir.is_dir()) else {
         return false;
     };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    value.get(icube::CLOUDIDE_KEY).is_some() && value.get(icube::SERVER_DATA_KEY).is_some()
+    // 与 `autosave_login_locked` 同口径：只给账号库里的账号建槽位，
+    // 否则会留下界面不可见、也永远不会被切到的孤儿槽位。
+    let known = account::load_accounts_for(variant)
+        .accounts
+        .iter()
+        .any(|record| account::resolve_user_id(record) == target);
+    known
+        && client_login_uid_in(&dir, variant).as_deref() == Some(target)
+        && client_state_looks_complete(&dir)
+        && ensure_save_target_matches_client(variant, target).is_ok()
 }
 
 /// 写前留档保留份数（见 [`backup_storage_before_write`]）。
@@ -1868,6 +2126,156 @@ fn missing_snapshot_reason(variant: TraeVariant, target: &str, can_save: bool) -
     }
 }
 
+/// 切换前的凭据代次闸门（第 1b 步 / live 补存后的第 4b-1 步共用）。
+///
+/// 与原先的内联块逐条一致：
+/// - `Stale`：先用账号库当前一代就地更新快照（只写槽位，不碰客户端）；
+///   更新不了且用户未确认 ⇒ 返回 `Err`，调用方必须中止；
+/// - `Newer`：把快照里更新的一代采纳进账号库；
+/// - `Divergent`：两条不同登录会话，未确认 ⇒ `Err`；
+/// - `Current` / `Missing` / `Unverifiable`：只记录步骤。
+///
+/// ## ★ 为什么 live 补存后还要再跑一次
+///
+/// 第 1b 步在补存**之前**执行：那时目标快照还不存在，`inspect_for` 只能给 `Missing`，
+/// 闸门整段跳过。补存出的快照可能比账号库旧（客户端登录后账号库又续期过）或来自
+/// 另一条登录会话；不重新检查就直接恢复，会把客户端带回旧一代凭据（可能再次登录
+/// 失效），也绕过了「旧快照必须先确认」的强制流程。
+fn credential_gate_for_switch(
+    variant: TraeVariant,
+    target: &str,
+    allow_stale_snapshot: bool,
+    emit: &mut dyn FnMut(SwitchStep),
+) -> Result<(), String> {
+    match credential_sync::inspect_for(variant, target).state {
+        SnapshotCredentialState::Stale {
+            snapshot_exp,
+            account_exp,
+        } => {
+            // 先尝试用账号库**当前一代**就地更新快照（只写槽位，不碰客户端）。
+            // 成功则快照已与账号库同代，直接切换；失败/不适用再走原的人工确认路径。
+            match crate::modules::trae::snapshot_update::update_snapshot_credentials_locked(
+                variant, target,
+            ) {
+                Ok(patch) if patch.updated => {
+                    emit(SwitchStep::new("credential", "ok", patch.message));
+                }
+                Ok(patch) => {
+                    emit(SwitchStep::new("credential", "skip", patch.message));
+                    if !allow_stale_snapshot {
+                        let message = credential_sync::stale_switch_message(
+                            target,
+                            snapshot_exp,
+                            account_exp,
+                        );
+                        emit(SwitchStep::new("credential", "fail", message.clone()));
+                        return Err(message);
+                    }
+                    emit(SwitchStep::new(
+                        "credential",
+                        "skip",
+                        "快照凭据比账号库旧（已按用户确认强制切换）",
+                    ));
+                }
+                Err(error) => {
+                    emit(SwitchStep::new(
+                        "credential",
+                        "skip",
+                        format!("自动更新快照失败（不阻断人工确认）: {error}"),
+                    ));
+                    if !allow_stale_snapshot {
+                        let message = credential_sync::stale_switch_message(
+                            target,
+                            snapshot_exp,
+                            account_exp,
+                        );
+                        emit(SwitchStep::new("credential", "fail", message.clone()));
+                        return Err(message);
+                    }
+                    emit(SwitchStep::new(
+                        "credential",
+                        "skip",
+                        "快照凭据比账号库旧（已按用户确认强制切换）",
+                    ));
+                }
+            }
+        }
+        SnapshotCredentialState::Newer { .. } => {
+            match credential_sync::adopt_newer_tokens_for(variant, target) {
+                Ok(true) => emit(SwitchStep::new(
+                    "credential",
+                    "ok",
+                    "已把快照里更新的凭据采纳进账号库",
+                )),
+                Ok(false) => emit(SwitchStep::new(
+                    "credential",
+                    "skip",
+                    "快照凭据不落后于账号库",
+                )),
+                Err(error) => emit(SwitchStep::new(
+                    "credential",
+                    "skip",
+                    format!("采纳快照凭据失败（不阻断切换）: {error}"),
+                )),
+            }
+        }
+        SnapshotCredentialState::Divergent => {
+            // 两侧各属不同的登录会话：按 exp 无法判断新旧，**不得自动放行**。
+            if !allow_stale_snapshot {
+                let message = credential_sync::divergent_switch_message(target);
+                emit(SwitchStep::new("credential", "fail", message.clone()));
+                return Err(message);
+            }
+            emit(SwitchStep::new(
+                "credential",
+                "skip",
+                "快照与账号库不是同一条登录会话（已按用户确认强制切换）",
+            ));
+        }
+        SnapshotCredentialState::Current => emit(SwitchStep::new(
+            "credential",
+            "ok",
+            "快照与账号库是同一代凭据",
+        )),
+        SnapshotCredentialState::Missing | SnapshotCredentialState::Unverifiable => emit(
+            SwitchStep::new("credential", "skip", "无法比对快照与账号库的凭据代次，跳过"),
+        ),
+    }
+    Ok(())
+}
+
+/// 关闭客户端之后才失败时的统一收尾：把客户端尽量拉回来。
+///
+/// 返回可拼在错误末尾的说明；步骤通过 `emit` 记录，调用方负责把 `Err` 变 fatal。
+fn restart_client_after_abort(
+    variant: TraeVariant,
+    proxy_port: Option<u16>,
+    client_was_running: bool,
+    emit: &mut dyn FnMut(SwitchStep),
+) -> String {
+    if !client_was_running {
+        return "客户端此前未在运行，无需重启。".to_string();
+    }
+    match platform::detect_install_for(variant).exe {
+        Some(exe) => match platform::launch_client_for(variant, &exe, proxy_port) {
+            Ok(()) => {
+                emit(SwitchStep::new("rollback", "ok", "已重新启动原客户端"));
+                "已重新启动客户端。".to_string()
+            }
+            Err(launch_error) => {
+                let detail = format!("重新启动客户端失败: {launch_error}，请手动打开");
+                emit(SwitchStep::new("rollback", "skip", detail.clone()));
+                format!("{detail}。")
+            }
+        },
+        None => {
+            let detail = "找不到客户端可执行文件，未能重新启动，请手动打开";
+            emit(SwitchStep::new("rollback", "skip", detail));
+            format!("{detail}。")
+        }
+    }
+}
+
 /// `last` 是否由本次切换保存；保留的历史兜底不能冒充本次现场。
 #[derive(Clone, Copy)]
 enum RollbackSource {
@@ -2075,47 +2483,62 @@ where
     //    客户端读到缺 `iCubeServerData` 的 `cloudide` 后**把整份登录态判为无效并清掉**
     //    ⇒ 用户的两个客户端双双变成未登录。实测取证与结论见
     //    `docs/history/trae-login-materialize-probe-2026-09-29.md`。
-    let target_slot = match paths::profile_dir_for(variant, &target) {
-        Some(dir) if dir.is_dir() => dir,
-        _ => {
-            // ★ 缺快照时先做一次自动补存：用户可能刚在客户端登录了目标账号、随后关掉了
-            //   客户端（这正是「按提示登录后回来重试」的路径）。补存**不会关闭客户端**
-            //   （运行中直接跳过），所以这里可以安全调用；补完再判一次，成功就继续切换。
-            let autosaved = autosave_login_locked(variant).ok().flatten();
-            match paths::profile_dir_for(variant, &target) {
-                Some(dir) if dir.is_dir() => {
-                    if let Some((user_id, count)) = autosaved {
-                        emit(
-                            &mut outcome,
-                            SwitchStep::new(
-                                "precheck",
-                                "ok",
-                                format!("已自动保存账号 {user_id} 的登录态（{count} 个文件）"),
-                            ),
-                        );
-                    }
-                    dir
-                }
-                _ => {
-                    let can_save = snapshot_data_dir_for(variant)
-                        .filter(|dir| dir.is_dir())
-                        .is_some();
-                    let message = missing_snapshot_reason(variant, &target, can_save);
-                    emit(
-                        &mut outcome,
-                        SwitchStep::new("fatal", "fail", message.clone()),
-                    );
-                    outcome.error = Some(message);
-                    return outcome;
-                }
+    //
+    // ★ 例外（方案 B）：目标快照不存在，但客户端**此刻正登录着目标账号**且现场完整时，
+    //   预检查放行。真正的补存必须等第 3 步关闭客户端之后（第 4b 步）—— 运行中的
+    //   客户端锁着 `state.vscdb` / Cookies，在这里复制只会产出坏快照。
+    let mut live_target_backup = false;
+    let target_slot_ready = paths::profile_dir_for(variant, &target)
+        .map(|dir| dir.is_dir())
+        .unwrap_or(false);
+    if !target_slot_ready {
+        // ★ 缺快照时先做一次自动补存：用户可能刚在客户端登录了目标账号、随后关掉了
+        //   客户端（这正是「按提示登录后回来重试」的路径）。补存**不会关闭客户端**
+        //   （运行中直接跳过），所以这里可以安全调用；补完再判一次，成功就继续切换。
+        let autosaved = autosave_login_locked(variant).ok().flatten();
+        if paths::profile_dir_for(variant, &target)
+            .map(|dir| dir.is_dir())
+            .unwrap_or(false)
+        {
+            if let Some((user_id, count)) = autosaved {
+                emit(
+                    &mut outcome,
+                    SwitchStep::new(
+                        "precheck",
+                        "ok",
+                        format!("已自动保存账号 {user_id} 的登录态（{count} 个文件）"),
+                    ),
+                );
             }
+        } else if live_target_backup_ready(variant, &target) {
+            live_target_backup = true;
+            emit(
+                &mut outcome,
+                SwitchStep::new(
+                    "precheck",
+                    "ok",
+                    format!("客户端正登录着 {target}，切换时会先关闭客户端并自动保存其登录态"),
+                ),
+            );
+        } else {
+            let can_save = snapshot_data_dir_for(variant)
+                .filter(|dir| dir.is_dir())
+                .is_some();
+            let message = missing_snapshot_reason(variant, &target, can_save);
+            emit(
+                &mut outcome,
+                SwitchStep::new("fatal", "fail", message.clone()),
+            );
+            outcome.error = Some(message);
+            return outcome;
         }
-    };
-    let _ = target_slot;
-    emit(
-        &mut outcome,
-        SwitchStep::new("precheck", "ok", "目标账号快照已就绪"),
-    );
+    }
+    if !live_target_backup {
+        emit(
+            &mut outcome,
+            SwitchStep::new("precheck", "ok", "目标账号快照已就绪"),
+        );
+    }
 
     // 1b. 凭据代次检查（**必须在关闭客户端之前**）。
     //
@@ -2123,129 +2546,18 @@ where
     // 「保存登录态」只更新快照。恢复旧快照可能导致客户端要求重新登录，
     // 但代次落后不等于令牌已过期；2026-12-05 的真机事故由此保护。
     // 这里默认拒绝；前端在用户确认后带 `allowStaleSnapshot: true` 再调一次。
-    match credential_sync::inspect_for(variant, &target).state {
-        SnapshotCredentialState::Stale {
-            snapshot_exp,
-            account_exp,
-        } => {
-            // 先尝试用账号库**当前一代**就地更新快照（只写槽位，不碰客户端）。
-            // 成功则快照已与账号库同代，直接切换；失败/不适用再走原的人工确认路径。
-            match crate::modules::trae::snapshot_update::update_snapshot_credentials_locked(
-                variant, &target,
-            ) {
-                Ok(patch) if patch.updated => emit(
-                    &mut outcome,
-                    SwitchStep::new("credential", "ok", patch.message),
-                ),
-                Ok(patch) => {
-                    emit(
-                        &mut outcome,
-                        SwitchStep::new("credential", "skip", patch.message),
-                    );
-                    if !options.allow_stale_snapshot {
-                        let message = credential_sync::stale_switch_message(
-                            &target,
-                            snapshot_exp,
-                            account_exp,
-                        );
-                        emit(
-                            &mut outcome,
-                            SwitchStep::new("credential", "fail", message.clone()),
-                        );
-                        outcome.error = Some(message);
-                        return outcome;
-                    }
-                    emit(
-                        &mut outcome,
-                        SwitchStep::new(
-                            "credential",
-                            "skip",
-                            "快照凭据比账号库旧（已按用户确认强制切换）",
-                        ),
-                    );
-                }
-                Err(error) => {
-                    emit(
-                        &mut outcome,
-                        SwitchStep::new(
-                            "credential",
-                            "skip",
-                            format!("自动更新快照失败（不阻断人工确认）: {error}"),
-                        ),
-                    );
-                    if !options.allow_stale_snapshot {
-                        let message = credential_sync::stale_switch_message(
-                            &target,
-                            snapshot_exp,
-                            account_exp,
-                        );
-                        emit(
-                            &mut outcome,
-                            SwitchStep::new("credential", "fail", message.clone()),
-                        );
-                        outcome.error = Some(message);
-                        return outcome;
-                    }
-                    emit(
-                        &mut outcome,
-                        SwitchStep::new(
-                            "credential",
-                            "skip",
-                            "快照凭据比账号库旧（已按用户确认强制切换）",
-                        ),
-                    );
-                }
-            }
-        }
-        SnapshotCredentialState::Newer { .. } => {
-            match credential_sync::adopt_newer_tokens_for(variant, &target) {
-                Ok(true) => emit(
-                    &mut outcome,
-                    SwitchStep::new("credential", "ok", "已把快照里更新的凭据采纳进账号库"),
-                ),
-                Ok(false) => emit(
-                    &mut outcome,
-                    SwitchStep::new("credential", "skip", "快照凭据不落后于账号库"),
-                ),
-                Err(error) => emit(
-                    &mut outcome,
-                    SwitchStep::new(
-                        "credential",
-                        "skip",
-                        format!("采纳快照凭据失败（不阻断切换）: {error}"),
-                    ),
-                ),
-            }
-        }
-        SnapshotCredentialState::Divergent => {
-            // 两侧各属不同的登录会话：按 exp 无法判断新旧，**不得自动放行**。
-            // 与 Stale 同一条人工确认路径（`allowStaleSnapshot`），但文案讲清原因。
-            if !options.allow_stale_snapshot {
-                let message = credential_sync::divergent_switch_message(&target);
-                emit(
-                    &mut outcome,
-                    SwitchStep::new("credential", "fail", message.clone()),
-                );
-                outcome.error = Some(message);
-                return outcome;
-            }
-            emit(
-                &mut outcome,
-                SwitchStep::new(
-                    "credential",
-                    "skip",
-                    "快照与账号库不是同一条登录会话（已按用户确认强制切换）",
-                ),
-            );
-        }
-        SnapshotCredentialState::Current => emit(
-            &mut outcome,
-            SwitchStep::new("credential", "ok", "快照与账号库是同一代凭据"),
-        ),
-        SnapshotCredentialState::Missing | SnapshotCredentialState::Unverifiable => emit(
-            &mut outcome,
-            SwitchStep::new("credential", "skip", "无法比对快照与账号库的凭据代次，跳过"),
-        ),
+    let credential_gate = {
+        let mut gate_emit = |step: SwitchStep| emit(&mut outcome, step);
+        credential_gate_for_switch(
+            variant,
+            &target,
+            options.allow_stale_snapshot,
+            &mut gate_emit,
+        )
+    };
+    if let Err(message) = credential_gate {
+        outcome.error = Some(message);
+        return outcome;
     }
 
     // 2. 设备标识重置（可选）。
@@ -2393,6 +2705,88 @@ where
                 "客户端当前登录态不完整（缺服务端数据），不覆盖 last 槽位 —— 保留上一次可回滚的现场",
             ),
         );
+    }
+
+    // 4b-0. ★ live 目标补存：预检查因「客户端正登录着目标账号」放行时，
+    //   目标槽位此刻仍不存在（第 4 步只写了 `last`）。客户端已在第 3 步关闭，
+    //   这里重新取证并把这份现场原子写进目标槽位；随后第 6 步恢复它。
+    //
+    //   ★ 失败**不恢复 `last`**：本步之前只写过 `last` 与快照暂存目录，
+    //     客户端磁盘现场仍是切换前现场；而 `last` 在不完整场景可能来自历史切换，
+    //     恢复它反而会把用户当前账号换掉。这与第 6 步之后的失败路径（必须回滚）
+    //     是两种不同的中间态，不能套用同一套处置。
+    if live_target_backup
+        && !paths::profile_dir_for(variant, &target)
+            .map(|dir| dir.is_dir())
+            .unwrap_or(false)
+    {
+        match backup_live_target_slot(variant, &target) {
+            Ok(count) => {
+                emit(
+                    &mut outcome,
+                    SwitchStep::new(
+                        "backup-current",
+                        "ok",
+                        format!("已把客户端当前登录态保存为账号 {target} 的快照（{count} 个文件）"),
+                    ),
+                );
+                // 代次同步统一交给 4b-1 的闸门（Newer 采纳 / Stale 更新），
+                // 这里不再单独采纳 —— 两套判据会分叉。
+            }
+            Err(error) => {
+                let message = format!(
+                    "切换已中止：{}。客户端登录态未被改动。",
+                    error.describe(&target)
+                );
+                emit(
+                    &mut outcome,
+                    SwitchStep::new("fatal", "fail", message.clone()),
+                );
+                let restart_note = {
+                    let mut restart_emit = |step: SwitchStep| emit(&mut outcome, step);
+                    restart_client_after_abort(
+                        variant,
+                        options.proxy_port,
+                        client_was_running,
+                        &mut restart_emit,
+                    )
+                };
+                outcome.error = Some(format!("{message}{restart_note}"));
+                return outcome;
+            }
+        }
+    }
+
+    // 4b-1. ★ live 补存出的快照必须重新过一次代次闸门（第 1b 步当时是 Missing）。
+    //   Stale ⇒ 就地用账号库当前一代更新快照（只写槽位）；更新不了且用户未确认 ⇒ 中止；
+    //   Divergent ⇒ 另一条登录会话，未确认 ⇒ 中止；Newer ⇒ 采纳进账号库。
+    //   不重跑就会把旧一代凭据恢复给客户端（可能再次登录失效），
+    //   也绕过了「旧快照必须先确认」的强制流程。
+    if live_target_backup {
+        let credential_gate = {
+            let mut gate_emit = |step: SwitchStep| emit(&mut outcome, step);
+            credential_gate_for_switch(
+                variant,
+                &target,
+                options.allow_stale_snapshot,
+                &mut gate_emit,
+            )
+        };
+        if let Err(message) = credential_gate {
+            let restart_note = {
+                let mut restart_emit = |step: SwitchStep| emit(&mut outcome, step);
+                restart_client_after_abort(
+                    variant,
+                    options.proxy_port,
+                    client_was_running,
+                    &mut restart_emit,
+                )
+            };
+            let full = format!("{message}{restart_note}");
+            emit(&mut outcome, SwitchStep::new("fatal", "fail", full.clone()));
+            outcome.error = Some(full);
+            return outcome;
+        }
     }
 
     // 4b. 若已知当前账号，额外保存到它自己的槽位，使该账号可被再次切回。
@@ -2867,6 +3261,63 @@ pub(crate) fn ensure_save_target_matches_client(
          否则之后切到该账号，恢复出来的还是现在这个人（症状：切换怎么切都是同一个账号）。\
          请先在 Trae 客户端里登录【{user_id}】再保存，或改用「OAuth 网页登录」。"
     ))
+}
+
+/// 「客户端现场 → 目标槽位」补存失败的分型。
+///
+/// 每一种都要给用户一句**可操作**的话，且必须能区分「现场不完整」「实际登录的是别人」
+/// 「守卫拒绝」「拷贝失败」—— 这四种下一步动作完全不同。
+#[derive(Debug)]
+enum LiveTargetBackupError {
+    /// 客户端现场不完整（缺 `iCubeServerData` 或数据目录不存在）。
+    Incomplete,
+    /// 实际登录的不是目标账号；`None` = 读取不到登录态。
+    ForeignAccount(Option<String>),
+    /// [`ensure_save_target_matches_client`] 拒绝（凭据过期 / 归属不符）。
+    Guard(String),
+    /// 快照拷贝失败（磁盘 / 权限 / 文件锁）。
+    Backup(String),
+}
+
+impl LiveTargetBackupError {
+    fn describe(&self, target: &str) -> String {
+        match self {
+            Self::Incomplete => {
+                "客户端当前登录态不完整（缺服务端数据），不能保存成快照；请重新登录后再试"
+                    .to_string()
+            }
+            Self::ForeignAccount(Some(other)) => {
+                format!("关闭客户端后检测到实际登录的是 {other}，不是目标账号 {target}")
+            }
+            Self::ForeignAccount(None) => "关闭客户端后读不到客户端登录态".to_string(),
+            Self::Guard(reason) => {
+                format!("不能把客户端当前登录态保存到 {target} 名下：{reason}")
+            }
+            Self::Backup(reason) => format!("保存登录态快照失败：{reason}"),
+        }
+    }
+}
+
+/// 第 4b 步的 live 目标补存：**客户端已关闭后**重新取证并原子写入目标槽位。
+///
+/// 不复用预检查阶段读到的事实 —— 从预检查到关闭客户端之间，用户可能改了登录账号，
+/// 客户端也可能把现场写成半截。所有判定都以关闭后的磁盘现场为准。
+fn backup_live_target_slot(
+    variant: TraeVariant,
+    target: &str,
+) -> Result<u64, LiveTargetBackupError> {
+    let Some(dir) = snapshot_data_dir_for(variant).filter(|dir| dir.is_dir()) else {
+        return Err(LiveTargetBackupError::Incomplete);
+    };
+    if !client_state_looks_complete(&dir) {
+        return Err(LiveTargetBackupError::Incomplete);
+    }
+    let actual = client_login_uid_in(&dir, variant);
+    if actual.as_deref() != Some(target) {
+        return Err(LiveTargetBackupError::ForeignAccount(actual));
+    }
+    ensure_save_target_matches_client(variant, target).map_err(LiveTargetBackupError::Guard)?;
+    backup_to_slot_for(variant, target).map_err(LiveTargetBackupError::Backup)
 }
 
 /// 保存当前登录态到指定账号槽位（不切换、不重启客户端；默认变体，兼容壳）。
@@ -4111,6 +4562,151 @@ mod tests {
         assert!(!stages.contains(&"stop"));
     }
 
+    /// 铺一份「客户端实时目录」：写侧目录 + 完整的 `storage.json`（可去掉服务端数据）
+    /// + 一份假 `state.vscdb`（供 `CORE_ENTRIES` 复制）。
+    fn seed_live_client_state(variant: TraeVariant, uid: &str, complete: bool) -> PathBuf {
+        let dir = platform::detect_data_dir_for(variant).expect("应能定位写侧数据目录");
+        let global = dir.join("User").join("globalStorage");
+        std::fs::create_dir_all(&global).expect("建 fixture 目录");
+        let mut storage = serde_json::json!({
+            icube::CLOUDIDE_KEY:
+                icube::test_support::synthetic_cloudide_envelope(uid, 9_999_999_999i64),
+        });
+        if complete {
+            storage[icube::SERVER_DATA_KEY] = serde_json::json!("{}");
+        }
+        std::fs::write(
+            global.join("storage.json"),
+            serde_json::to_vec(&storage).unwrap(),
+        )
+        .expect("写 storage.json");
+        std::fs::write(global.join("state.vscdb"), b"fixture").expect("写 state.vscdb");
+        dir
+    }
+
+    fn seed_live_account(variant: TraeVariant, uid: &str) {
+        account::save_accounts_for(
+            variant,
+            &crate::modules::trae::account::AccountsFile {
+                accounts: vec![crate::modules::trae::account::RawAccount {
+                    name: "live-target".into(),
+                    user_id: Some(uid.into()),
+                    jwt: icube::test_support::bare_jwt(uid, 9_999_999_999i64),
+                    refresh_token: Some("rt-live".into()),
+                    added_at: None,
+                    updated_at: None,
+                    remark: None,
+                }],
+                device_bindings: Default::default(),
+            },
+        )
+        .expect("账号库应能写入");
+    }
+
+    /// ★ live 预检查放行的三条硬条件：**账号库里有它**、**现场完整**、**uid 匹配**。
+    ///
+    /// 反例（改坏会红）：只看 `cloudide` 在不在 ⇒ 半份登录态也会被放行，
+    /// 第 4b 步把坏状态存成快照，之后切到该账号恢复出未登录（2026-09-29 事故形态）。
+    #[test]
+    fn live_target_backup_ready_requires_matching_uid_complete_state_and_known_account() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "u-live-ready";
+
+        seed_live_client_state(variant, uid, true);
+        // 账号库里还没有它 ⇒ 不放行（与 autosave 同口径，避免孤儿槽位）。
+        assert!(
+            !live_target_backup_ready(variant, uid),
+            "账号库没有该账号时不得放行"
+        );
+
+        seed_live_account(variant, uid);
+        assert!(
+            live_target_backup_ready(variant, uid),
+            "uid 匹配 + 现场完整 + 账号库有记录必须放行"
+        );
+
+        // 缺服务端数据 ⇒ 半份登录态，不放行。
+        seed_live_client_state(variant, uid, false);
+        assert!(
+            !live_target_backup_ready(variant, uid),
+            "缺 iCubeServerData 的半份登录态不得放行"
+        );
+
+        // 客户端登录的是别人 ⇒ 不放行。
+        seed_live_client_state(variant, "u-live-other", true);
+        assert!(
+            !live_target_backup_ready(variant, uid),
+            "现场 uid 与目标账号不符时不得放行"
+        );
+    }
+
+    /// ★ 关闭客户端后的 live 补存：只在「uid 匹配 + 现场完整」时建槽位；
+    /// 失败时**不得**留下半份槽位。
+    #[test]
+    fn backup_live_target_slot_creates_slot_only_for_matching_complete_state() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "u-live-backup";
+        seed_live_account(variant, uid);
+
+        let slot = paths::profile_dir_for(variant, uid).expect("安全 uid 应有槽位路径");
+        let _ = std::fs::remove_dir_all(&slot);
+
+        seed_live_client_state(variant, uid, true);
+        let count = backup_live_target_slot(variant, uid).expect("完整现场应能补存");
+        assert!(count > 0, "至少应复制 storage.json / state.vscdb");
+        assert!(
+            slot.join("User/globalStorage/storage.json").is_file(),
+            "补存后目标槽位必须存在"
+        );
+
+        // 不完整 ⇒ 拒绝，且不建槽位。
+        std::fs::remove_dir_all(&slot).expect("清掉上一步的槽位");
+        seed_live_client_state(variant, uid, false);
+        assert!(matches!(
+            backup_live_target_slot(variant, uid),
+            Err(LiveTargetBackupError::Incomplete)
+        ));
+        assert!(!slot.is_dir(), "失败时不得留下半份槽位");
+
+        // 实际登录的是别人 ⇒ 拒绝，且不建槽位。
+        seed_live_client_state(variant, "u-live-other", true);
+        assert!(matches!(
+            backup_live_target_slot(variant, uid),
+            Err(LiveTargetBackupError::ForeignAccount(Some(ref other)))
+                if other == "u-live-other"
+        ));
+        assert!(!slot.is_dir(), "账号不符时不得建槽位");
+    }
+
+    /// 结构断言：live 补存必须在第 6 步恢复**之前**，且失败分支不得回滚 `last`。
+    ///
+    /// 关闭后、写客户端前的失败，客户端磁盘现场仍是切换前现场；此时恢复 `last`
+    /// 反而可能把用户当前账号换掉（`last` 在不完整场景可能来自历史切换）。
+    #[test]
+    fn switch_backs_up_live_target_before_restore_without_last_rollback() {
+        let body = fn_body_in_source(include_str!("profile.rs"), "switch_account");
+        let backup_at = body
+            .find("backup_live_target_slot(")
+            .expect("switch_account 必须调用 live 目标补存 helper");
+        let restore_at = body
+            .find("restore_from_slot_in_dir(&restore_dir,")
+            .expect("switch_account 必须有第 6 步恢复");
+        assert!(
+            backup_at < restore_at,
+            "live 目标补存必须发生在恢复之前（否则目标槽位还不存在）"
+        );
+        assert!(
+            body[backup_at..restore_at].contains("credential_gate_for_switch("),
+            "live 补存后必须重新执行凭据代次闸门（否则旧一代快照会绕过强制切换确认）"
+        );
+        assert!(
+            !body[backup_at..restore_at].contains("rollback_after_failed_switch"),
+            "关闭后、写客户端前的失败不得恢复 last"
+        );
+    }
+
     /// ★ 「客户端当前登录态是否完整」必须认**服务端下发的那份缓存**在不在。
     ///
     /// 反例（改坏会红）：把判据改成「只看 `cloudide` 在不在」⇒ 被写坏的那份
@@ -4147,6 +4743,302 @@ mod tests {
         assert!(!client_state_looks_complete(&dir));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // 登录态分级判据（2026-12-10；设计依据 docs/specs/CLIENTLESS-AUTH-PLAN.md §2.1）
+    // -----------------------------------------------------------------------
+
+    /// 造一个只有 `storage.json` 的 userData，返回 `(目录, storage.json 路径)`。
+    fn state_fixture(tag: &str, storage: &Value) -> (PathBuf, PathBuf) {
+        let dir = temp_data_dir(tag, &[]);
+        std::fs::create_dir_all(dir.join("User").join("globalStorage")).expect("建 globalStorage");
+        let path = icube::storage_path_in_dir(&dir);
+        std::fs::write(&path, storage.to_string()).expect("写 storage.json");
+        (dir, path)
+    }
+
+    /// ★ 两档判据**不可互推**。这是分档的全部理由，也是重构最容易搞错的地方：
+    ///
+    /// - 重建出的现场：富 `account`、**没有** `iCubeServerData` ⇒ 可切换、不完整；
+    /// - 09-29 那种现场：`cloudide` 解不开、`serverData` 还在 ⇒ 完整、**不可切换**。
+    ///
+    /// 反例（改坏会红）：把结构校验塞进 `is_complete` ⇒ 第一种被判不可切换，
+    /// 重建结果会被自家守卫否决；或把缓存判据塞进 `is_switchable` ⇒ 第二种被放行，
+    /// 客户端启动即强制登出。
+    #[test]
+    fn client_state_tiers_do_not_imply_each_other() {
+        let uid = "tier-uid";
+        let (dir, path) = state_fixture(
+            "tiers-rebuilt",
+            &json!({
+                icube::CLOUDIDE_KEY:
+                    icube::test_support::synthetic_cloudide_envelope_with_rich_account(uid, 1_900_000_000)
+            }),
+        );
+        let state = assess_client_login_state(&dir);
+        assert!(
+            state.is_switchable(),
+            "富 account 的 cloudide 必须判为可切换"
+        );
+        assert!(state.blocker().is_none(), "可切换时不得报 blocker");
+        assert!(
+            !state.is_complete(),
+            "缺 iCubeServerData 不能判完整（否则重建现场会被回灌进槽位）"
+        );
+        assert!(
+            !client_state_looks_complete(&dir),
+            "旧判据语义必须不变：缺派生缓存仍是不完整"
+        );
+
+        // 反向：两个键都在，但 cloudide 解不开 —— 旧口径「完整」，客户端却会强制登出。
+        std::fs::write(
+            &path,
+            json!({
+                icube::CLOUDIDE_KEY: "tC-not-a-valid-envelope",
+                icube::SERVER_DATA_KEY: "{}",
+            })
+            .to_string(),
+        )
+        .expect("写看似完整态");
+        let state = assess_client_login_state(&dir);
+        assert!(state.is_complete(), "两个键都在：旧口径必须仍判完整");
+        assert!(!state.is_switchable(), "解不开的 cloudide 客户端不会接受");
+        assert_eq!(
+            state.blocker(),
+            Some(CloudideBlocker::EnvelopeUnreadable),
+            "不可切换的原因必须可指名"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 客户端校验式要求的 `account` 字段（`storeCountryCode` / `storeRegion` / `userTag`）：
+    /// 缺任何一个都必须判「不可切换」，且 blocker 指名缺的是哪个。
+    ///
+    /// 09-29 的注入只写了 `{username}`（全缺）⇒ 判缓存损坏 ⇒ 强制登出，
+    /// 所以这条不是形式主义：它是事故的直接判据。
+    #[test]
+    fn client_state_switchable_requires_each_account_field() {
+        for missing in ACCOUNT_REQUIRED_FIELDS {
+            let mut cloudide: Value = serde_json::from_str(
+                &icube::test_support::cloudide_plain_with_rich_account("acct-uid", 1_900_000_000),
+            )
+            .expect("解析富 account 明文");
+            cloudide["account"]
+                .as_object_mut()
+                .expect("account 必须是对象")
+                .remove(missing);
+            let envelope = icube::test_support::seal(cloudide.to_string().as_bytes());
+            let (dir, _) = state_fixture(
+                &format!("acct-missing-{missing}"),
+                &json!({ icube::CLOUDIDE_KEY: envelope }),
+            );
+
+            let state = assess_client_login_state(&dir);
+            assert!(!state.is_switchable(), "缺 {missing} 必须判为不可切换");
+            assert_eq!(
+                state.blocker(),
+                Some(CloudideBlocker::AccountIncomplete(missing)),
+                "缺哪个字段就必须报哪个"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// `migrateToSG` 的规则与其它字段不同：**缺失即判坏，除非 `userTag == "usttp"`。**
+    ///
+    /// 依据：客户端校验式 `Que()` 的例外分支（`userTag !== "usttp" && migrateToSG == null`）。
+    /// 反例（改坏会红）：把 `migrateToSG` 一律当必填 ⇒ `usttp` 档位的真实现场被误判不可切换；
+    /// 或一律当可选 ⇒ 09-29 那种「三缺一」的现场被放行，客户端启动即登出。
+    #[test]
+    fn client_state_migrate_flag_is_required_except_for_usttp() {
+        let build = |user_tag: &str, migrate: Option<bool>| {
+            let mut cloudide: Value = serde_json::from_str(
+                &icube::test_support::cloudide_plain_with_rich_account("acct-uid", 1_900_000_000),
+            )
+            .expect("解析明文");
+            let account = cloudide["account"].as_object_mut().expect("account 对象");
+            account["userTag"] = json!(user_tag);
+            match migrate {
+                Some(value) => account["migrateToSG"] = json!(value),
+                None => {
+                    account.remove("migrateToSG");
+                }
+            }
+            let (dir, _) = state_fixture(
+                &format!("migrate-{user_tag}-{}", migrate.is_some()),
+                &json!({
+                    icube::CLOUDIDE_KEY: icube::test_support::seal(cloudide.to_string().as_bytes())
+                }),
+            );
+            let state = assess_client_login_state(&dir);
+            (dir, state)
+        };
+
+        // 普通档位：缺 ⇒ 不可切换，且指名 migrateToSG。
+        let (dir, state) = build("row", None);
+        assert!(!state.is_switchable());
+        assert_eq!(
+            state.blocker(),
+            Some(CloudideBlocker::AccountIncomplete("migrateToSG"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 普通档位：false 也必须算「有」（不能把 false 当成缺失）。
+        let (dir, state) = build("row", Some(false));
+        assert!(state.is_switchable(), "false 是合法值");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // usttp 档位：允许缺失。
+        let (dir, state) = build("usttp", None);
+        assert!(state.is_switchable(), "usttp 档位允许缺 migrateToSG");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 三条容易误判的边界：外来 `scope` **不是**阻塞（校验式短路）；空 `storeCountryCode`
+    /// 是 CN 线的**合法值**；只有**缺键**才触发 `NEED_UPDATE`。
+    #[test]
+    fn client_state_scope_short_circuits_and_country_rules() {
+        let base: Value = serde_json::from_str(
+            &icube::test_support::cloudide_plain_with_rich_account("acct-uid", 1_900_000_000),
+        )
+        .expect("解析明文");
+
+        // 别名账号（`BYTEDANCE` 等）走客户端另一条分支：字段校验被短路。
+        // 这里故意再删掉一个必填字段来证明「短路发生在字段校验之前」——
+        // 若短路没生效，这条会以 `storeRegion` 缺失失败。
+        let mut foreign_scope = base.clone();
+        foreign_scope["account"]["scope"] = json!("bytedance");
+        foreign_scope["account"]
+            .as_object_mut()
+            .expect("account 对象")
+            .remove("storeRegion");
+        let (dir, _) = state_fixture(
+            "scope-foreign",
+            &json!({
+                icube::CLOUDIDE_KEY:
+                    icube::test_support::seal(foreign_scope.to_string().as_bytes())
+            }),
+        );
+        let state = assess_client_login_state(&dir);
+        assert!(state.is_switchable(), "外来 scope 不应被本判据拦下");
+        assert!(state.blocker().is_none(), "短路后不得报任何字段缺失");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 空国家码是 CN 线的**合法**现场（真机快照即如此）⇒ 不得拦截。
+        let mut empty_country = base.clone();
+        empty_country["account"]["storeCountryCode"] = json!("");
+        let (dir, _) = state_fixture(
+            "country-empty",
+            &json!({
+                icube::CLOUDIDE_KEY:
+                    icube::test_support::seal(empty_country.to_string().as_bytes())
+            }),
+        );
+        let state = assess_client_login_state(&dir);
+        assert!(state.is_switchable(), "CN 线的空国家码是合法值");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 但**键缺失**不行：客户端 `!storeCountryCode` 会判需要更新。
+        let mut no_country = base;
+        no_country["account"]
+            .as_object_mut()
+            .expect("account 对象")
+            .remove("storeCountryCode");
+        let (dir, _) = state_fixture(
+            "country-missing",
+            &json!({
+                icube::CLOUDIDE_KEY:
+                    icube::test_support::seal(no_country.to_string().as_bytes())
+            }),
+        );
+        assert_eq!(
+            assess_client_login_state(&dir).blocker(),
+            Some(CloudideBlocker::AccountIncomplete("storeCountryCode")),
+            "缺键与空串不同：缺键会触发 NEED_UPDATE"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 「没登录」与「读不到」必须区分：前者等待用户去登录（blocker 为空），
+    /// 后者是无法确认（`StorageUnreadable`）。界面文案不同，判据就不能合流。
+    #[test]
+    fn client_state_distinguishes_absent_login_from_unverifiable() {
+        // ① 没登录：没有 cloudide ⇒ 不可切换、不完整，但**不是**坏状态。
+        let (dir, path) = state_fixture("state-absent", &json!({ "iCubeAuthInfo://usertag": {} }));
+        let state = assess_client_login_state(&dir);
+        assert!(!state.is_switchable());
+        assert!(!state.is_complete());
+        assert!(state.blocker().is_none(), "未登录不得报 blocker");
+
+        // ② cloudide 在，但没有 userId ⇒ 客户端无法确认这份登录态属于谁。
+        let mut cloudide: Value = serde_json::from_str(
+            &icube::test_support::cloudide_plain_with_rich_account("no-uid", 1_900_000_000),
+        )
+        .expect("解析明文");
+        cloudide
+            .as_object_mut()
+            .expect("必须是对象")
+            .remove("userId");
+        std::fs::write(
+            &path,
+            json!({ icube::CLOUDIDE_KEY: icube::test_support::seal(cloudide.to_string().as_bytes()) })
+                .to_string(),
+        )
+        .expect("写缺 userId 态");
+        assert_eq!(
+            assess_client_login_state(&dir).blocker(),
+            Some(CloudideBlocker::UserIdMissing)
+        );
+
+        // ③ storage.json 读不到 ⇒ 无法确认，与 ① 的语义不同。
+        std::fs::remove_file(&path).expect("删 storage.json");
+        let state = assess_client_login_state(&dir);
+        assert!(!state.is_switchable());
+        assert_eq!(state.blocker(), Some(CloudideBlocker::StorageUnreadable));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★ 回归护栏：重构后 `client_state_looks_complete` 必须仍是「只数两个键」。
+    ///
+    /// 分档最危险的坏法是把结构校验顺手塞进旧判据 —— 既有全部调用点（回滚留档、
+    /// 自动补存、预检查）会因此对所有历史快照改变判定，且只在真机上才暴露。
+    #[test]
+    fn legacy_completeness_matches_key_presence_only() {
+        let cases: [(&str, &str, bool); 5] = [
+            (
+                "both",
+                r#"{"iCubeAuthInfo://icube.cloudide":"x","iCubeServerData://icube.cloudide":"{}"}"#,
+                true,
+            ),
+            (
+                "cloudide-only",
+                r#"{"iCubeAuthInfo://icube.cloudide":"x"}"#,
+                false,
+            ),
+            (
+                "server-only",
+                r#"{"iCubeServerData://icube.cloudide":"{}"}"#,
+                false,
+            ),
+            ("empty", "{}", false),
+            ("not-json", "not json", false),
+        ];
+        for (tag, storage, expected) in cases {
+            let dir = temp_data_dir(&format!("legacy-{tag}"), &[]);
+            std::fs::create_dir_all(dir.join("User").join("globalStorage"))
+                .expect("建 globalStorage");
+            std::fs::write(icube::storage_path_in_dir(&dir), storage).expect("写 storage.json");
+            assert_eq!(
+                client_state_looks_complete(&dir),
+                expected,
+                "旧判据漂移: {tag}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// ★ 写前留档必须**只增不改**：连续两次留档要得到**两个**文件，内容各自保留。

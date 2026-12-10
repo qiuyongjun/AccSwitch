@@ -111,6 +111,9 @@ pub mod paths;
 pub mod platform;
 pub mod profile;
 pub mod profile_lease;
+/// 本机凭据 → 客户端登录态的**明文构造**（只构造，不写盘；见模块头与
+/// `docs/specs/CLIENTLESS-AUTH-PLAN.md` §2.1）。
+pub mod rebuild;
 /// 区域 × 程序两根正交轴（区域=持久化轴、程序=执行轴）。
 ///
 /// 见模块头说明；这是把「产品线」单轴升级为双轴的落地层。

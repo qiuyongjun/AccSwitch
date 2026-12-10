@@ -4400,6 +4400,20 @@ async fn api_trae_switch(Json(body): Json<Value>) -> Response {
         Ok(parsed) => parsed,
         Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
     };
+    // 实验性：缺快照时先本地重建登录态（docs/specs/CLIENTLESS-AUTH-PLAN.md §2.1 D 步）。
+    // 默认关闭；重建必须在异步层完成（网络 exchange），再交给同步的 switch_account。
+    if trae::handlers::wants_missing_snapshot_rebuild(&options)
+        && trae::handlers::missing_snapshot_for(parsed.variant, &parsed.user_id)
+    {
+        if let Err(error) =
+            trae::handlers::materialize_missing_snapshot(parsed.variant, &parsed.user_id).await
+        {
+            return json_err(
+                format!("本地重建登录态失败：{error}"),
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    }
     match tokio::task::spawn_blocking(move || {
         trae::profile::switch_account(&parsed, |_| {}).to_json()
     })

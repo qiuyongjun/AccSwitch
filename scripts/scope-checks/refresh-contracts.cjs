@@ -255,7 +255,7 @@ check("★ Trae 切换前凭据代次检查：旧快照不得写回客户端（2
     throw new Error("找不到 `switch_account` 的实现块");
   }
   const switchBody = profile.slice(switchStart, switchEnd);
-  const guardAt = switchBody.indexOf("credential_sync::inspect_for(");
+  const guardAt = switchBody.indexOf("credential_gate_for_switch(");
   const killAt = switchBody.indexOf("platform::kill_client_for(");
   if (guardAt < 0) {
     throw new Error("切换没有做凭据代次检查 —— 旧快照会被写回客户端");
@@ -263,8 +263,33 @@ check("★ Trae 切换前凭据代次检查：旧快照不得写回客户端（2
   if (killAt < 0 || guardAt > killAt) {
     throw new Error("凭据代次检查必须**在关闭客户端之前**执行（否则拦不住且已造成中间态）");
   }
-  if (!/stale_switch_message\(/.test(switchBody) || !/allow_stale_snapshot/.test(switchBody)) {
+  if (!/allow_stale_snapshot/.test(switchBody)) {
     throw new Error("旧快照分支没有「默认拒绝 + 用户确认后放行」的两条路");
+  }
+  /*
+    2026-12-10（方案 B）：代次检查抽成 `credential_gate_for_switch`，
+    因为 live 补存后必须**再执行一次**（第 1b 步当时是 Missing）。
+    闸门本体仍必须包含 inspect_for / stale_switch_message / allow_stale_snapshot；
+    且 live 补存之后必须再次调用它。
+  */
+  const gateStart = profile.indexOf("fn credential_gate_for_switch(");
+  const gateEnd = profile.indexOf("\nfn ", gateStart + 10);
+  if (gateStart < 0 || gateEnd <= gateStart) {
+    throw new Error("找不到 `credential_gate_for_switch` —— 代次闸门被删了");
+  }
+  const gateBody = profile.slice(gateStart, gateEnd);
+  if (!gateBody.includes("credential_sync::inspect_for(")) {
+    throw new Error("代次闸门内部没有 `inspect_for` —— 检查成了空壳");
+  }
+  if (!/stale_switch_message\(/.test(gateBody) || !/allow_stale_snapshot/.test(gateBody)) {
+    throw new Error("旧快照分支没有「默认拒绝 + 用户确认后放行」的两条路");
+  }
+  const backupAt = switchBody.indexOf("backup_live_target_slot(");
+  if (backupAt < 0) {
+    throw new Error("找不到 live 目标补存调用");
+  }
+  if (switchBody.indexOf("credential_gate_for_switch(", backupAt) <= backupAt) {
+    throw new Error("live 补存后没有重新执行代次检查 —— 旧一代快照会绕过强制切换确认");
   }
   if (!/adopt_newer_tokens_for\(/.test(profile)) {
     throw new Error("快照更新时没有把较新令牌采纳进账号库");

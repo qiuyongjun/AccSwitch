@@ -1250,6 +1250,44 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEc5xtFi4XpzYjFuYwN0sBaUzcnrds\n\
         seal(cloudide_plain(user_id, exp).as_bytes())
     }
 
+    /// 合成 `account` 为**富对象**的 cloudide 明文（真机 1.107.1 形态）。
+    ///
+    /// [`cloudide_plain`] 里的 `account` 是个字符串（`"acc-<uid>"`），那只是早期夹具的简化，
+    /// **不是**客户端真实写入的形状：真机写的是 `bO()` 生成的富对象
+    /// （`docs/history/trae-import-without-login-2026-11-13.md` §1.2）。
+    /// 判「客户端认不认这份登录态」必须用本函数 —— 字符串形态会被判成 account 不完整，
+    /// 而那正是 2026-09-29 注入失败的原因。
+    pub(crate) fn cloudide_plain_with_rich_account(user_id: &str, exp: i64) -> String {
+        let account = json!({
+            "username": user_id,
+            "iss": "", "iat": 0, "organization": "", "work_country": "",
+            "email": "", "avatar_url": "", "description": "",
+            // ★ `loginScope` 必须是小写 `trae`（真机 1.107.1 快照；生产侧同值见
+            //   `rebuild::ACCOUNT_LOGIN_SCOPE`）。写错大小写即「结构不符」。
+            "scope": "marscode", "loginScope": "trae",
+            "nonPlainTextMobile": "",
+            "storeCountryCode": "CN", "storeCountrySrc": "uid",
+            "storeRegion": "SG",
+            "userTag": "row",
+            "migrateToSG": false,
+        });
+        json!({
+            "token": bare_jwt(user_id, exp),
+            "refreshToken": format!("rt-{user_id}"),
+            "host": "https://api.trae.cn",
+            "userRegion": "cn",
+            "userId": user_id,
+            "expiredAt": exp,
+            "account": account,
+        })
+        .to_string()
+    }
+
+    /// [`cloudide_plain_with_rich_account`] 的信封（base64）—— 直接塞进 `storage.json`。
+    pub(crate) fn synthetic_cloudide_envelope_with_rich_account(user_id: &str, exp: i64) -> String {
+        seal(cloudide_plain_with_rich_account(user_id, exp).as_bytes())
+    }
+
     /// 铺一份**只有 tc 信封**的 userData：`storage.json` 里只有 [`CLOUDIDE_KEY`]，
     /// **没有** `icube-dc` 设备凭证、**没有**任何明文 `Cloud-IDE-JWT`、
     /// **连 `logs/` 目录都没有**。
