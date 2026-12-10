@@ -304,16 +304,21 @@ set APPDATA=%TEMP%\accswitch-rebuild-sandbox\appdata
 | V3 再次启动 | ✅ | 二次启动仍显示 QYJ；`cloudide.userId` 未变；日志无 `corrupted local storage` / `forcing logout` |
 | V4 到期续期 | ◐ 调度已验证 | `[TokenManager] Schedule next JWT token refresh in 302399935 ms, remaining: 604799870` —— 续期已按**我们写入的** `expiredAt` / `tokenReleaseAt` 排定。沙箱现场按约 12-13 排定；**D 步真实重建槽位的 access token 到期是 `2026-12-24T04:01:40Z`**（预检实测），自然到期验证以它为准 |
 
-**V4 主动探针（2026-12-10 新增，未运行）**：`rebuild::v4_refresh_probe`（`#[ignore]`）用槽位里的
-`refreshToken` 走**生产同一条**续期链路（含 `DeviceProof` 与事务写回），再把新一代同步回槽位。
-它证明「材料有效、续期链路可用」，**不证明**客户端自己的到期调度；运行前后都必须关闭 / 重启
-客户端（会轮换 refresh），操作步骤见函数文档。
+**V4 主动探针（2026-12-10 实测：设计上不可行）**：`rebuild::v4_refresh_probe` 用槽位里的
+`refreshToken` 走生产续期链路，实测返回 `JwtRefreshSource::ClientOwned` —— 客户端实时目录里
+登录着同一 uid 时，`refresh_jwt_typed_with` **主动让位**（与 WorkBuddy 的 D57 同一条纪律：
+两边同时轮换会让后手被判「已轮换」，整条会话一起掉）。因此**不能由工具替客户端续期**；
+探针已改为验证这条让位纪律（refresh 未被轮换、账号库值未变），实测通过。
+
+**V4 的真实验证只能等自然到期**：当前槽位 access token 到期 `2026-12-24T04:01:40Z`。届时
+客户端启动后应自行续期；判据是客户端仍显示该账号、能正常对话、日志出现新的
+`Schedule next JWT token refresh`，且账号库的 refresh 已轮换。**不要**在到期前用工具强刷——
+那会作废客户端手里的 refresh，把「验证」变成「制造故障」。
 
 **V4 只读预检（2026-12-10 实测）**：`rebuild::v4_precheck` 不联网、不轮换、不写盘，先核对
 四项前置条件。账号 QYJ 的结果：槽位与账号库**同代**、设备绑定**一致**、refresh 到期
 `2027-06-08`、access token 到期 `2026-12-24T04:01:40Z`（与 D 步记录的 `tokenExpiresAt` 逐字
-一致，说明槽位没有被旧值污染）。当时客户端在运行，所以探针未执行——**这是 V4 目前唯一
-的阻塞项**。
+一致，说明槽位没有被旧值污染）。
 
 客户端日志里 `[updateUserInfo]` 打印的 `cloudide` 与我们写入的逐字段一致（`userId` 取 `oldUid`、
 `uidFusionInfo` 四键、`storeRegion: CN`、`userTag: cn`、`loginScope: trae`、`storeCountryCode: ""`），
@@ -451,11 +456,13 @@ Trae 设备身份自举：自建 EC P-256 密钥对并验证上游注册流程�
   **同日补测（2026-12-10 第三轮）**：① 提交后复核抽成 `ensure_account_still_present` 并加单测
   （账号在 ⇒ 放行、软删除后 ⇒ 报错并撤销槽位），组合时序由真机脚本覆盖；② 新增
   `v4_refresh_probe`（`#[ignore]`）：用槽位 refresh 走生产续期并同步槽位，把 V4 从「等自然
-  到期」变成可主动执行，但**尚未运行**（需真机窗口）；③ `live_target_backup_ready` 补注
+  到期」变成可主动执行；② 实测发现**主动续期不可行**——生产路径在客户端持有登录态时返回
+  `ClientOwned` 让位（D57 纪律），探针改为验证该让位纪律并通过，V4 的真实验证仍只能等
+  access token 自然到期（当前槽位 `2026-12-24`）；③ `live_target_backup_ready` 补注
   「为何用回灌口径而不是 `is_switchable`」，防止后人统一口径；④ 新增 `v4_precheck` 只读预检
   并实测通过（同代 / 设备绑定一致 / access token 12-24 到期），把 V4 的前置检查从
   「关客户端后才知道」提前到「随时可查」。`modules::trae::` **592 条全绿**
-  （4 条 ignored 为沙箱 / D 步 / V4 两条）。
+  （5 条 ignored 为沙箱 / D 步 / V4 两条）。
 - **2026-10-20** 后端命令落地：`accounts_paste_credential` / `trae_oauth_submit_callback`，
   四处接线齐全（`api.ts` ROUTES + `call()`、`generate_handler!`、server `.route`、命令本体），
   `check:api` 由 221/204/231 → **223/206/233**。新增 core 单测 6 条（粘贴凭据 3 条 + 手工回调护栏 3 条），

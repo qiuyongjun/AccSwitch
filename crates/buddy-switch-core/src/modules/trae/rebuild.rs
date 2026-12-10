@@ -2111,38 +2111,30 @@ fn v4_precheck() {
     println!("[v4-precheck] 结论: 可以运行 v4_refresh_probe");
 }
 
-/// V4：用**槽位里的 refresh token** 走一次生产续期路径，验证「到期后能续」。
+/// V4：验证「客户端持有登录态时，续期权归客户端」——本工具**不会**抢轮换。
 ///
-/// 运行：
-/// ```bat
-/// set ACC_V4_UID=<uid>
-/// set ACC_V4_VARIANT=merged   :: 可选：trae|work|global|merged，缺省按变体默认
-/// cargo test -p buddy-switch-core --lib v4_refresh_probe -- --ignored --nocapture
-/// ```
+/// ## 为什么不能主动验证「到期后能续」
 ///
-/// ## 会改真实数据，必须按顺序手工执行
+/// 原计划是用槽位 refresh 主动 exchange 一次。实际运行时生产路径返回
+/// `JwtRefreshSource::ClientOwned`：`credential_sync::live_credential_for` 发现客户端
+/// 实时目录里登录着同一个 uid，于是**直接让位**（与 WorkBuddy 的 D57 同一条纪律）——
+/// 两边同时轮换 refresh token 会让后手的那个被判「已轮换」，整条会话一起掉。
 ///
-/// 1. **完全退出客户端**（探针会先断言；客户端在运行时会读 `storage.json` 写坏现场）；
-/// 2. 跑探针：读槽位 → 生产续期（轮换 + 事务写回）→ 用新一代**更新槽位**；
-/// 3. **跑完再启动客户端**，否则客户端手里那份旧 refresh 已被作废。
+/// 因此**主动轮换在当前设计下不可行**，V4 的真实验证只能等客户端自然到期
+/// （当前槽位 access token 到期 `2026-12-24T04:01:40Z`），看它自己续期后是否仍可用。
+/// 本探针留下的是**前置纪律**的回归：让位必须发生，且不得改写凭据。
 ///
-/// ## 它证明什么、不证明什么
+/// 运行：`ACC_V4_UID=<uid> cargo test -p buddy-switch-core --lib v4_refresh_probe -- --ignored --nocapture`
 ///
-/// - 证明：槽位里的 refresh 材料有效，生产续期链路（含 `DeviceProof` 与写回）能换到新 JWT；
-/// - 不证明：客户端自己的**到期调度**会触发续期。后者只能看客户端日志
-///   `[TokenManager] Schedule next JWT token refresh` 与真实到期后的行为
-///   （§2.1「C 步结果」的 V4 行）。
-///
-/// 失败排查：`20405` / 设备不匹配 ⇒ 槽位与账号库不是同一代，或本机设备私钥已换，
-/// 只能重新授权；`20101/040012` ⇒ refresh 已被上游吊销。
-#[ignore = "需真机：先完全退出客户端；会轮换 refresh token 并改写槽位"]
+/// 失败含义：若返回 `Exchanged`，说明客户端现场已不属于该账号（例如槽位来自导入、
+/// 客户端未登录），此时本断言不再适用，需要重新判断 V4 的验证方式，而不是修探针。
+#[ignore = "只读：验证 ClientOwned 让位；需 ACC_V4_UID"]
 #[tokio::test]
 async fn v4_refresh_probe() {
     use crate::modules::trae::account;
     use crate::modules::trae::icube;
     use crate::modules::trae::paths;
     use crate::modules::trae::platform;
-    use crate::modules::trae::snapshot_update;
 
     let variant = match std::env::var("ACC_V4_VARIANT").as_deref() {
         Ok("trae") => TraeVariant::Trae,
@@ -2155,14 +2147,8 @@ async fn v4_refresh_probe() {
     let uid = std::env::var("ACC_V4_UID").expect("必须设置 ACC_V4_UID");
     assert!(
         !platform::is_running_for(variant),
-        "请先完全退出客户端：探针会轮换 refresh token"
+        "请先完全退出客户端再运行（本探针只读，但要求现场稳定）"
     );
-    // 与生产写路径同一把锁：`update_snapshot_credentials_locked` 的调用约定是
-    // **调用方已持锁**。探针是手动单跑，但绕过锁会让「只读一次现场」的假设失效。
-    let _guard = crate::modules::trae::profile::profile_op_lock();
-    let _lease = crate::modules::trae::profile_lease::try_acquire(variant, "v4_probe")
-        .expect("获取登录态租约失败")
-        .expect("另一个进程正在操作登录态：先停止 server / 关闭切换窗口");
 
     let slot = paths::profile_dir_for(variant, &uid).expect("非法 uid");
     let storage_path = icube::storage_path_in_dir(&slot);
@@ -2189,6 +2175,7 @@ async fn v4_refresh_probe() {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    assert!(!before_jwt.is_empty(), "槽位 cloudide 缺 token：不是一份可用现场");
 
     let account_before = account::find_for(variant, &uid).expect("账号不在账号库");
     assert_eq!(
@@ -2199,24 +2186,26 @@ async fn v4_refresh_probe() {
 
     let refreshed = account::refresh_jwt_forced_for(variant, &uid)
         .await
-        .expect("续期失败：材料无效或设备私钥不匹配");
-    assert_ne!(
-        refreshed.jwt, before_jwt,
-        "换回的 JWT 与旧值相同，续期没有真正发生"
-    );
+        .expect("续期判定失败：材料无效或设备私钥不匹配");
     println!("[v4] source={:?}", refreshed.source);
-
+    assert_eq!(
+        refreshed.source,
+        account::JwtRefreshSource::ClientOwned,
+        "客户端现场登录着该账号时必须让位；若变成 Exchanged，说明现场已不属于该账号，\
+         请重新判断 V4 的验证方式（见 §2.1「V4 主动探针」）"
+    );
+    // 不断言 JWT 字面相等：账号库存的是 `exchanged.jwt` 原样，槽位里是 `jwt::normalize`
+    // 之后的值（去 `Bearer ` 前缀），两者可能只差这一层。让位的判据是「后手没有被改写」
+    // ——即 refresh 未轮换、账号库值未变。
+    assert!(!refreshed.jwt.is_empty(), "让位时应返回账号库现有 JWT");
     let account_after = account::find_for(variant, &uid).expect("续期后账号消失");
-    assert_ne!(
+    assert_eq!(
         account_after.refresh_token.as_deref(),
         Some(slot_refresh.as_str()),
-        "refresh 未轮换：上游可能没有返回新值"
+        "让位时不得轮换 refresh token"
     );
-
-    let patch =
-        snapshot_update::update_snapshot_credentials_locked(variant, &uid).expect("槽位更新失败");
-    assert!(patch.updated, "槽位未更新：{}", patch.message);
-    println!("[v4] PASS 续期成功且槽位已同步: {}", patch.message);
+    println!("[v4] PASS 客户端持有登录态：续期权归客户端，本次未轮换");
+    println!("[v4] 结论：V4 无法用工具主动验证；真实到期验证等 access token 到期（§2.1）");
 }
 
 /// D 步端到端（手动）：重建槽位 → 走既有 `switch_account`（默认不启动客户端）。
