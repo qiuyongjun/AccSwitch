@@ -1134,7 +1134,15 @@ export function TraeAccountCard({
               title={cooldownTip || undefined}
             >
               <Coins className="size-4 shrink-0" />
-              <span className="min-w-0 truncate">
+              {/* ★ 2026-12-10：`truncate` 会把「刷新令牌已被上游吊销（20101/040012），
+                  请在本应用重新登录该账号」截在省略号里 —— 需要人动手的那档必须给两行；
+                  纯等待类冷却仍保持单行（不挤占卡片高度）。 */}
+              <span
+                className={cn(
+                  "min-w-0",
+                  cooldownDisplay.tone === "destructive" ? "line-clamp-2" : "truncate",
+                )}
+              >
                 {/* ★ 相对时间必须在前：11 小时前的 401 与刚刚的失败，用户要做的事完全不同。 */}
                 {cooldownAge ? `${t(cooldownAge.key, { minutes: cooldownAge.minutes })} · ` : ""}
                 {account.cooldownReason ||

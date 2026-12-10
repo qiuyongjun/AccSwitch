@@ -23,6 +23,8 @@ export const zh = {
   // ---- 通用 action 结果提示 ----
   "trae.page.accounts.actionDone": "{label}完成",
   "trae.page.accounts.actionFailed": "{label}失败",
+  "trae.page.accounts.stateReloadFailedSuffix":
+    "（页面状态回读失败，请手动刷新后再确认账号与快照。）",
   "trae.page.accounts.actionSwitch": "切换{line}账号",
   "trae.page.accounts.switchLoading": "正在切换{line}账号…",
   "trae.page.accounts.switchLoadingAuto": "写完后会重新打开 {line}（运行中的会先关闭）",
@@ -183,7 +185,7 @@ export const zh = {
   "trae.page.accounts.accountAdded": "已添加账号",
   // 「账号已添加」≠「客户端已经可用」：确实缺快照时补一句客户端首登（§12.4）。
   "trae.page.accounts.accountAddedNoSnapshot":
-    "本机还没有该账号的登录态快照 —— 在对应客户端登录该账号并完全退出后回到本页，即可切换",
+    "本机还没有该账号的客户端登录态 —— 点「切换」会引导你在客户端登录一次，之后自动保存并完成切换",
   "trae.page.accounts.autoRenewSuffix": " · 支持自动续期",
   "trae.page.accounts.exportedCount": "已导出 {count} 个账号",
   "trae.page.accounts.importDone": "导入完成",
@@ -191,6 +193,12 @@ export const zh = {
   "trae.page.accounts.deleteTitle": "删除账号",
   "trae.page.accounts.deleteBody": "确定删除账号「{name}」？登录态快照会保留，可在「设置 → 登录态快照」中单独清理。删除后可在回收站恢复。",
   "trae.page.accounts.cancel": "取消",
+  "trae.page.accounts.saveLoginConfirmTitle": "保存登录态前会关闭 {client}",
+  "trae.page.accounts.saveLoginConfirmDesc":
+    "将保存 {name} 当前在 {client} 的登录态。保存过程会先关闭客户端（若它正在运行），完成后再重新打开。",
+  "trae.page.accounts.saveLoginConfirmWarning":
+    "未保存的编辑会丢失：请先在客户端里保存文件，再继续。模态弹窗挡住关闭时会在约 3 秒后强制结束进程。",
+  "trae.page.accounts.saveLoginConfirmAction": "保存并重新打开",
   "trae.page.accounts.delete": "删除",
   // 账号名与 userId 都取不到时（记录损坏 / 刚被删除）的兜底显示名。
   "trae.page.accounts.unknownAccount": "未知账号",

@@ -374,6 +374,8 @@ export interface TraeLoginReadiness {
   reason: string;
   hasSnapshot: boolean;
   clientLoggedIn: boolean;
+  /** 客户端此刻的登录态属于该账号、完整，**且能过实际保存守卫**（写侧目录口径）。 */
+  clientStateComplete: boolean;
   canCaptureHere: boolean;
 }
 
@@ -571,6 +573,13 @@ export async function traeSwitchAccount(options: {
    * 缺省 `false`：后端在关闭客户端之前拒绝，避免未经确认恢复较旧凭据。
    */
   allowStaleSnapshot?: boolean;
+  /**
+   * 缺快照时是否**本地重建**登录态（实验性，`CLIENTLESS-AUTH-PLAN.md` §2.1 D 步）。
+   *
+   * 缺省 `false`：缺快照仍按登录引导报错。`true` 时后端先重建槽位再走同一套切换，
+   * 因此调用方必须是**用户明确点过**的实验入口（会轮换 refresh token）。
+   */
+  rebuildMissingSnapshot?: boolean;
 }): Promise<TraeSwitchOutcome> {
   const outcome = await call<TraeSwitchOutcome>("trae_switch_account", {
     options: {
@@ -579,6 +588,7 @@ export async function traeSwitchAccount(options: {
       proxyPort: options.proxyPort ?? null,
       resetDevice: options.resetDevice ?? false,
       allowStaleSnapshot: options.allowStaleSnapshot ?? false,
+      rebuildMissingSnapshot: options.rebuildMissingSnapshot ?? false,
       variant: options.variant ?? null,
     },
   });

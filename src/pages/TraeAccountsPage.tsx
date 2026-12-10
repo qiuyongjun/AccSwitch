@@ -74,6 +74,7 @@ import { useSwitchProgress, waitForClientRunning } from "@/lib/switch-progress";
 import { TraeExportAccountsDialog } from "@/components/trae-export-accounts-dialog";
 import { TraeImportAccountsDialog } from "@/components/trae-import-accounts-dialog";
 import { ClientlessEmptyCard, ClientlessStrip } from "@/components/clientless-notice";
+import { TraeClientLoginGuideDialog } from "@/components/trae-client-login-guide-dialog";
 import { TraeOAuthLoginDialog } from "@/components/trae-oauth-login-dialog";
 import { RecycleBinSheet } from "@/components/recycle-bin-sheet";
 import { RestartConfirmDialog } from "@/components/restart-confirm-dialog";
@@ -530,6 +531,36 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   const switchPreflightSeq = useRef(0);
 
   /**
+   * 缺快照时的客户端登录引导（方案 B）。
+   *
+   * `null` = 关闭。引导框只做「打开客户端 → 轮询登录态」；真正的关闭 / 保存 / 恢复
+   * 仍由 `doSwitchTo` → `trae_switch_account` 完成，前端不写客户端文件。
+   */
+  const [loginGuide, setLoginGuide] = useState<{
+    userId: string;
+    name: string;
+    variant: TraeVariantId;
+    label: string;
+  } | null>(null);
+  /**
+   * 「保存登录态」的关闭前确认（E 步，2026-12-10）。
+   *
+   * 后端保存会关闭客户端并在完成后重开；未保存的编辑不会等我们，因此必须显式确认。
+   * 不做「自动重开」勾选：后端保存后必然重开，可选项不存在就不该假装有。
+   */
+  const [saveConfirm, setSaveConfirm] = useState<
+    { account: TraeAccount; clientLabel: string } | null
+  >(null);
+  /**
+   * 每次打开引导框自增，作为组件 `key` **强制重新挂载**。
+   *
+   * 引导框常挂载（靠 `open` 开关），上一轮可能停在 `phase=ready / countdown=0`；
+   * 若复用同一个实例，复位 effect 与倒计时 effect 同批执行时会读到旧状态，
+   * 导致第二次打开（换一个账号）还没轮询登录态就直接触发切换。
+   */
+  const [loginGuideKey, setLoginGuideKey] = useState(0);
+
+  /**
    * P4：详情抽屉 + 最小批量选择（与 WorkBuddy 账号页 `AccountsPage` 同构）。
    *
    * 抽屉状态由**页面**持有（卡片只发 `onOpenDetail`）：抽屉需要「这个账号的全部明细」，
@@ -959,9 +990,12 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     restart: boolean,
     accountName: string,
     allowStaleSnapshot = false,
-  ) {
+    rebuildMissingSnapshot = false,
+  ): Promise<{ ok: boolean; error?: string }> {
     const key = `switch-${userId}@${programVariant}`;
-    if (busy !== null) return;
+    if (busy !== null) {
+      return { ok: false, error: t("trae.comp.loginGuide.rebuild.blocked") };
+    }
     setBusy(key);
     const label = t("trae.page.accounts.actionSwitch", { line: programLabel });
     /**
@@ -984,6 +1018,13 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     let unlisten: (() => void) | undefined;
     /** 已进入「等待客户端启动」：后端收尾事件不该再把状态条改回「切换中」。 */
     let awaitingLaunch = false;
+    /**
+     * 失败原因（`null` = 成功）。
+     *
+     * ★ 返回值而不是只弹 toast：缺快照重建入口要在**同一个**引导框里就地展示
+     * 「失败原因 + 重试」，而它必须知道这次到底成没成（评审 P2，2026-12-10）。
+     */
+    let failure: string | null = null;
     if (!api.isWebui()) {
       try {
         unlisten = await listen<{ message: string }>("trae-switch-progress", (event) => {
@@ -1007,6 +1048,9 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         launch: restart,
         variant: programVariant,
         allowStaleSnapshot,
+        /* 实验开关：缺快照时先本地重建槽位（后端 `rebuildMissingSnapshot`），
+           只有引导框里那个显式入口会传 true。 */
+        rebuildMissingSnapshot,
       });
       const launchStep = outcome.steps?.find((step) => step.stage === "launch");
       const last = outcome.steps?.[outcome.steps.length - 1];
@@ -1041,7 +1085,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         if (op.signal.aborted) {
           /* 页面已卸载 / 新一轮切换已开始：别把 loading toast 永远挂在屏幕上。 */
           toast.dismiss(toastId);
-          return;
+          return { ok: true };
         }
 
         if (started) {
@@ -1127,19 +1171,31 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
       }
     } catch (e) {
       const description = api.asError(e);
+      failure = description;
+      /* ★ 失败后**必须回读**（评审 P2，2026-12-10）：缺快照重建这条路径上，
+         后端可能在失败点之前已经轮换了凭据、甚至建好了槽位。只报错不回读，
+         页面就停在旧状态（卡片仍显示「无快照 / 凭据未变」），用户按界面做的
+         下一个判断必然是错的。回读失败不掩盖原始原因，但**不能假装页面已是最新**。 */
+      let detail = description;
+      try {
+        await loadAll();
+      } catch {
+        detail = `${description}${t("trae.page.accounts.stateReloadFailedSuffix")}`;
+      }
       op.settle({
         phase: "failed",
         title: t("shared.switchProgress.failed"),
-        detail: description,
+        detail,
       });
       toast.error(t("trae.page.accounts.actionFailed", { label }), {
         id: toastId,
-        description,
+        description: detail,
       });
     } finally {
       unlisten?.();
       setBusy(null);
     }
+    return failure === null ? { ok: true } : { ok: false, error: failure };
   }
 
   /**
@@ -1315,9 +1371,46 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
       /* 预检失败（旧后端 / 读不到快照）不阻断：确认框照常弹，后端仍是最终守卫。 */
     }
     if (seq !== switchPreflightSeq.current) return;
+    const name = displayText(account.name)?.trim() || account.userId;
+
+    /*
+      ★ 目标快照缺失时先问 readiness，不直接弹重启确认：
+        - 写侧现场完整可保存（`clientStateComplete`）⇒ 照常确认，
+          后端会在切换里自动补存；
+        - 否则（没登录 / 半份登录态）⇒ 登录引导，等现场完整后再继续；
+        - 读取失败 ⇒ fail-open，退回原重启确认（后端仍是最终守卫）。
+    */
+    if (preflight?.state === "missing") {
+      try {
+        const readiness = await api.traeLoginReadiness(account.userId, programVariant);
+        if (seq !== switchPreflightSeq.current) return;
+        if (readiness.userId === account.userId) {
+          /*
+            ★ 判据只看写侧现场是否完整可保存（`clientStateComplete`）：
+            `verdict` 的 `live_client` 取「最近活跃目录」，与切换写侧可能不同源。
+            写侧已属于目标账号且完整 ⇒ 后端能直接补存，走原确认框；
+            否则（没登录 / 半份登录态）才进登录引导。
+          */
+          if (!readiness.clientStateComplete) {
+            setLoginGuideKey((key) => key + 1);
+            setLoginGuide({
+              userId: account.userId,
+              name,
+              variant: programVariant,
+              label,
+            });
+            return;
+          }
+        }
+      } catch {
+        /* fail-open：读不到 readiness 就退回原重启确认。 */
+      }
+      if (seq !== switchPreflightSeq.current) return;
+    }
+
     setSwitchConfirm({
       userId: account.userId,
-      name: displayText(account.name)?.trim() || account.userId,
+      name,
       variant: programVariant,
       label,
       preflight,
@@ -1489,6 +1582,14 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   }
 
   /** 「保存登录态」：目标是「该账号此刻登录着的那个程序位」（可能多条线同时登录）。 */
+  /**
+   * 保存登录态：**先确认再执行**。
+   *
+   * 后端 `save_current_login_for` 会关闭正在运行的客户端、复制 9 类文件、再把它拉起来
+   * （模态框挡住 `WM_CLOSE` 时 3 秒后转强杀）。关客户端这件事必须让用户先知道 ——
+   * 未保存的编辑器内容不会等我们。这里**刻意不渲染「自动重开」勾选**：后端保存后
+   * 必然重开，给一个改不动的勾选等于假承诺。
+   */
   function saveLogin(account: TraeAccount) {
     const targets = programsFor(account).filter((program) => program.current);
     if (targets.length === 0) {
@@ -1497,6 +1598,13 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
       });
       return;
     }
+    setSaveConfirm({ account, clientLabel: targets[0].label });
+  }
+
+  /** 确认后真正执行保存（关闭客户端 → 复制 → 重开）。 */
+  function runSaveLogin(account: TraeAccount) {
+    const targets = programsFor(account).filter((program) => program.current);
+    if (targets.length === 0) return;
     void run(`save-${account.userId}`, "trae.page.accounts.actionSaveLogin", async () => {
       let fileCount = 0;
       for (const program of targets) {
@@ -3845,6 +3953,50 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
 
       {/* 统一重启确认（P8 T03 / §3.15.3）：TraeWork / TraeCode 切换先关再开 ⇒ 与 WorkBuddy /
           CodeBuddy IDE 走**同一条**流程。`restart` 映射到 `api.traeSwitchAccount` 的 `launch`。 */}
+      {/* 保存登录态的关闭前确认（E 步）：只说清后果，不提供做不到的选项。 */}
+      <Dialog
+        open={saveConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setSaveConfirm(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {t("trae.page.accounts.saveLoginConfirmTitle", {
+                client: saveConfirm?.clientLabel ?? "",
+              })}
+            </DialogTitle>
+            <DialogDescription>
+              {t("trae.page.accounts.saveLoginConfirmDesc", {
+                name: saveConfirm?.account.name || saveConfirm?.account.userId || "",
+                client: saveConfirm?.clientLabel ?? "",
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          <Alert variant="warning">
+            <AlertTriangle aria-hidden="true" />
+            <AlertDescription>
+              {t("trae.page.accounts.saveLoginConfirmWarning")}
+            </AlertDescription>
+          </Alert>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setSaveConfirm(null)}>
+              {t("trae.page.accounts.cancel")}
+            </Button>
+            <Button
+              onClick={() => {
+                const target = saveConfirm?.account;
+                setSaveConfirm(null);
+                if (target) runSaveLogin(target);
+              }}
+            >
+              {t("trae.page.accounts.saveLoginConfirmAction")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <RestartConfirmDialog
         open={switchConfirm !== null}
         onOpenChange={(open) => {
@@ -3874,6 +4026,65 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
                 target.preflight?.state === "divergent",
             );
           }
+        }}
+      />
+
+      {/* 缺快照登录引导（方案 B）：打开客户端 → 轮询本机登录态 → 倒计时 → 交给既有切换。
+          引导框只做引导与轮询；关闭 / 保存 / 恢复全部在后端 `switch_account` 内完成。 */}
+      <TraeClientLoginGuideDialog
+        key={loginGuideKey}
+        open={loginGuide !== null}
+        onOpenChange={(open) => {
+          if (!open) setLoginGuide(null);
+        }}
+        userId={loginGuide?.userId ?? ""}
+        accountName={loginGuide?.name ?? ""}
+        variant={loginGuide?.variant ?? "cn"}
+        clientLabel={loginGuide?.label ?? ""}
+        onContinue={(restart) => {
+          const target = loginGuide;
+          setLoginGuide(null);
+          if (!target) return;
+          void doSwitchTo(
+            target.userId,
+            target.variant,
+            target.label,
+            restart,
+            target.name,
+          ).then((result) => {
+            /* 正常失败在 `doSwitchTo` 内部已有 toast；这里只补「被忙态拦下」这一种 ——
+               它只返回错误、不弹提示。不补的话用户会以为点了切换，实际什么都没发生。 */
+            if (!result.ok && result.error === t("trae.comp.loginGuide.rebuild.blocked")) {
+              toast.error(result.error);
+            }
+          });
+        }}
+        onRebuild={async (restart) => {
+          const target = loginGuide;
+          if (!target) return;
+          /* ★ 不提前 `setLoginGuide(null)`（评审 P2，2026-12-10）。
+             重建会轮换凭据、且可能已经建好槽位 —— 失败后用户需要**就地**看到原因
+             并重试。提前关框会让 `rebuildNow()` 的 catch 失去渲染目标（组件已卸载），
+             错误只剩一条会消失的 toast，重试入口也一起没了。
+             成功才关：切换结果已由状态条 / toast 交代。 */
+          const result = await doSwitchTo(
+            target.userId,
+            target.variant,
+            target.label,
+            restart,
+            target.name,
+            false,
+            true,
+          );
+          if (!result.ok) {
+            /* 抛回引导框：那里已有 `rebuild.failed` 文案与「重新确认」入口。 */
+            throw new Error(result.error ?? t("trae.comp.loginGuide.rebuild.blocked"));
+          }
+          setLoginGuide(null);
+        }}
+        onUseCarrierImport={() => {
+          setLoginGuide(null);
+          setImportOpen(true);
         }}
       />
 

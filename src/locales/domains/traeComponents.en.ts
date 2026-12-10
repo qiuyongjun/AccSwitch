@@ -238,6 +238,45 @@ export const en = {
   "trae.comp.export.carrierPacked": "Login state packed (device {device} · {files} files)",
 
   // =====================================================================
+  // trae-client-login-guide-dialog.tsx — sign-in guide when no snapshot exists
+  //
+  // Only automates the steps after sign-in: open the client, poll the local
+  // login state, then hand off to switch_account (close / save / restore).
+  // The frontend never writes client files.
+  // =====================================================================
+  "trae.comp.loginGuide.title": "Sign in to this account in {client} first",
+  "trae.comp.loginGuide.desc":
+    "Account {name} is in the account library, but this machine has no client login state for it. Sign in to the account in {client}; once the complete state is detected, it will be saved and the switch will continue automatically.",
+  "trae.comp.loginGuide.launch": "Open {client} and sign in",
+  "trae.comp.loginGuide.launchBusy": "Starting {client}…",
+  "trae.comp.loginGuide.waiting": "Waiting for {client} to sign in as {name}…",
+  "trae.comp.loginGuide.waitHint":
+    "You do not need to close the client manually; once sign-in is detected it will be closed and saved automatically. Save any unsaved work in the client first.",
+  "trae.comp.loginGuide.checkNow": "I have signed in — check now",
+  "trae.comp.loginGuide.ready": "Complete login state for {name} detected",
+  "trae.comp.loginGuide.countdown": "Continuing automatically in {seconds}s",
+  "trae.comp.loginGuide.cancelCountdown": "Cancel auto-continue",
+  "trae.comp.loginGuide.continueNow": "Continue now",
+  "trae.comp.loginGuide.warningBody":
+    "Continuing will gracefully close {client}, save the current login state, then restore the target account's login state. Unsaved files may be lost; save them first.",
+  "trae.comp.loginGuide.useCarrier": "Use a login-state carrier instead",
+  "trae.comp.loginGuide.cancel": "Cancel",
+  "trae.comp.loginGuide.error.unknownAccount":
+    "This account is no longer in the account library (it may have been deleted). Refresh and try again.",
+  "trae.comp.loginGuide.error.launchFailed": "Failed to start {client}: {error}",
+  "trae.comp.loginGuide.error.readFailed": "Failed to read the client login state: {error}",
+  "trae.comp.loginGuide.rebuild.hint":
+    "Experimental: rebuild the login state locally from the credentials in your account library, without signing in through the client. Fully quit {client} first (including the tray icon) — the rebuild rotates the account's refresh token; the following switch closes the client, and whether it reopens is controlled by the \"Reopen\" checkbox below. It only works while the account has no snapshot yet.",
+  "trae.comp.loginGuide.rebuild.action": "Rebuild login state locally (experimental)",
+  "trae.comp.loginGuide.rebuild.confirm": "Rebuild and switch",
+  "trae.comp.loginGuide.rebuild.busy": "Rebuilding login state…",
+  "trae.comp.loginGuide.rebuild.continueAnyway": "Continue switching (without rebuilding)",
+  "trae.comp.loginGuide.rebuild.failed":
+    "Rebuild and switch did not complete: {error}. Retry the rebuild, or continue switching directly if the snapshot was created.",
+  "trae.comp.loginGuide.rebuild.blocked":
+    "Another operation is still running. Try again in a moment.",
+
+  // =====================================================================
   // trae-export-accounts-dialog.tsx —— Export accounts
   // =====================================================================
   "trae.comp.export.title": "Export accounts",

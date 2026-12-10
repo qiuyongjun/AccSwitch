@@ -16,6 +16,8 @@ export const en = {
   // ---- Generic action results ----
   "trae.page.accounts.actionDone": "{label} done",
   "trae.page.accounts.actionFailed": "{label} failed",
+  "trae.page.accounts.stateReloadFailedSuffix":
+    " (Could not reload the page state; refresh manually to confirm the account and snapshot.)",
   "trae.page.accounts.actionSwitch": "Switch {line} account",
   "trae.page.accounts.switchLoading": "Switching the {line} account…",
   "trae.page.accounts.switchLoadingAuto": "{line} will be reopened after the write (closed first if it is running)",
@@ -159,7 +161,7 @@ export const en = {
   // ---- Account add / import / delete feedback ----
   "trae.page.accounts.accountAdded": "Account added",
   "trae.page.accounts.accountAddedNoSnapshot":
-    "No login snapshot for this account on this machine yet — sign in to it in the matching client, quit the client, then return here to switch",
+    "This machine has no client login state for this account yet — clicking Switch will guide you to sign in once; it is then saved and switched automatically",
   "trae.page.accounts.autoRenewSuffix": " · auto-renew supported",
   "trae.page.accounts.exportedCount": "Exported {count} accounts",
   "trae.page.accounts.importDone": "Import finished",
@@ -167,6 +169,12 @@ export const en = {
   "trae.page.accounts.deleteTitle": "Delete account",
   "trae.page.accounts.deleteBody": "Delete the account “{name}”? Its sign-in snapshot is kept and can be cleaned up separately under Settings → Sign-in snapshots. You can restore it from the recycle bin.",
   "trae.page.accounts.cancel": "Cancel",
+  "trae.page.accounts.saveLoginConfirmTitle": "Saving the login state will close {client}",
+  "trae.page.accounts.saveLoginConfirmDesc":
+    "Saves the login state of {name} in {client}. If the client is running, it is closed first and reopened afterwards.",
+  "trae.page.accounts.saveLoginConfirmWarning":
+    "Unsaved edits will be lost: save your files in the client first. If a modal blocks the close, the process is force-stopped after about 3 seconds.",
+  "trae.page.accounts.saveLoginConfirmAction": "Save and reopen",
   "trae.page.accounts.delete": "Delete",
   "trae.page.accounts.unknownAccount": "Unknown account",
 
