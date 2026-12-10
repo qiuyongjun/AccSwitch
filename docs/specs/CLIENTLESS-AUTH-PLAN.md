@@ -1,6 +1,10 @@
 # 无客户端部署：登录授权与网关可用性（issue #62）
 
 > 状态：**已落地**（2026-10-20，前端 + 后端命令）。仅剩前端组件测试基建（§4 第 12 项）。
+> §2.1（2026-12-10）本机凭据重建登录态：**A–E 全部落地**，C 步沙箱与 D/E 步真机均已确认
+> （无需先在客户端登录即可切换、客户端显示目标账号、对话正常）。
+> 仍未验证的只有 V4 的**真实**到期续期（调度已验证，约 12-13 到期）与并发续期 / 重新授权 /
+> A→B→A 等回归场景。在这些补齐前，重建路线是「可用但实验性」的能力，不要写成稳定功能。
 > 原型：[`../prototype/`](../prototype/)；门禁：`docs/prototype/verify-clientless.cjs`。
 > 缘起：用户在服务器上部署（`/root/...`），本机没装任何平台的客户端。账号页只给「重新检测 / 从本机导入」两条路 —— 登录不了，网关也就没有上游账号可用。
 
@@ -18,7 +22,7 @@
 |:--|:--|:--|:--|:--|
 | WorkBuddy | `auth/state` + 服务端轮询 | ✅ 能 | ✅ 能 | 只要 `refresh_token`，无设备证明（`modules/oauth.rs`） |
 | Qoder | 设备授权 PKCE + 轮询 | ✅ 能 | ✅ 能 | 设备指纹本程序自造（`qoder/oauth.rs` / `qoder/device.rs`） |
-| Trae | 授权页回调 + PKCE | 缺设备身份时不能；已提供设备材料时可授权 | 缺匹配的设备私钥时不能保证 | AuthCode 兑换使用 deviceId + 公钥，**不发 DeviceProof**；refresh 使用匹配私钥签名。授权页还要探 `127.0.0.1:17388`（`trae/oauth.rs`、`trae/icube.rs`） |
+| Trae | 授权页回调 + PKCE | 缺设备身份时不能；已提供设备材料时可授权 | 缺匹配的设备私钥时不能保证 | AuthCode 兑换使用 deviceId + 公钥，**不发 DeviceProof**；refresh 使用匹配私钥签名。授权页还要探 `127.0.0.1:17388`（`trae/oauth.rs`、`trae/icube.rs`）。本机凭据可重建客户端登录态（已落地并真机确认，V4 待验证），零客户端仍不可行，见 §2.1 |
 
 **Trae 的现有路径**（授权入库与客户端可切换是两种结果）：
 
@@ -45,6 +49,303 @@
    `write_slot` 写入前二次校验；凭据解析前置于落盘，注册失败会撤销本次新建的槽位。
 
 > 想让 Trae 真正「零客户端」：需要自举设备身份（自建 EC 密钥对 + 走通上游 enroll）。那是独立 spike，不在本次范围，见 §6。
+
+### 2.1 本机凭据重建客户端登录态（2026-12-10 落地 · 真机确认）
+
+> 状态：**A–E 已落地**（2026-12-10），C 步沙箱与 D/E 步真机确认；V4 真实续期与并发回归待验证。
+> 事实依据吸收自
+> `docs/history/trae-import-without-login-2026-11-13.md`（只读历史，结论以其 §1.1–§1.3 为准），
+> 并补上该文未覆盖的实现阻塞点（下节第 1–3 条，其中第 3 条是该文与后续复核都容易漏的失效面）。
+> 适用场景：机器上装过该产品线的客户端，但目标账号从未在本机登录过（本机授权添加 / 导入账号）。
+
+**一句话结论**：在「该产品线的客户端至少启动过一次」的机器上，用本机授权得到的凭据
+（`jwt` + `refresh_token`）可以在本地重建一份客户端接受的登录态；**跨机仍不可行**，
+必须走登录态迁移包（§2 第 3 条）或重新授权。据此，「必须登录一次」可降级为
+「必须**启动**过一次」——这是比「客户端登录一次」更弱的约束，但不是零约束。
+
+#### 前提为什么成立
+
+| 事实 | 证据 | 含义 |
+|:--|:--|:--|
+| 本机授权强制绑定本机设备身份 | `trae/oauth.rs:555-570`：`ClientFacts::load_for` 读 `icube::device_identity_for`，取不到**直接失败、不降级** | AuthCode 兑换声明的 `DeviceID` / `DevicePublicKey` 就是本机信封那一对，凭据天然与本机私钥配套 |
+| AuthCode 本路径不发 DeviceProof | `trae/icube.rs:19-30`（两路径私钥分工红线） | 授权不需要私钥；需要私钥的是 refresh，而私钥就在本机 |
+| 设备身份与「是否登录」无关 | `trae/icube.rs:107`：`icube-dc` 在客户端**首次启动**即写入 | 前提是「启动过」，不是「登录过」；这也解释了为什么该键不能当作登录过的证据 |
+| `account` 富对象可确定性构造 | 11-13 文档 §1.2（`pS` / `bO` 公式，`scope` 恒为 `marscode`） | 不再依赖服务端下发不可知字段，09-29 的「造不出」判定已失效 |
+| `iCubeServerData` 是派生缓存 | 同上 §1.1（客户端自身迁移逻辑不搬它） | 构造时**允许缺失**，客户端启动后自行重建 |
+
+#### 实施前必须处理的三个阻塞点
+
+1. ✅ **已在 A 步处理。** 旧判据 `client_state_looks_complete` 只要求 `cloudide` **且**
+   `iCubeServerData`，重建写盘后必然没有 `serverData`，于是自动补存跳过、预检查不放行、
+   回滚校验把新现场判坏。A 步把它拆成「可切换」/「可读取」两档：`is_switchable` 按
+   `cloudide` 结构判定，旧函数保留为「可读取」档的薄封装，**既有调用点一个未改**。
+2. ✅ **已在 A 步处理。** `carrier.rs` 模块头原写「这三样都拿不到、也造不出」，那是 09-29
+   的结论（已被 11-13 文档 §1.2 推翻），现已按「`account` 可构造、同源缓存可删可建、
+   跨机只搬不动设备私钥」更正；模块边界仍是「只搬运，不构造」，但理由不再是「不可能」。
+3. ⚠️ **未决（本质是能力边界，不是待办）。** 账号库的 `uid → device_id` 绑定
+   （`account.rs:104-113`，`device_bindings`）指向授权当时的设备；本机**重装 / 清空
+   `storage.json`** 会让 `icube-dc` 换一条 ⇒ 旧 `refresh_token` 撞 `20405`，
+   本地重建同样失败。所以「重新授权」不只是跨机兜底，也是**本机重装的兜底**。
+
+#### 落地顺序（不可跳步）
+
+| 步 | 内容 | 判据 |
+|:--|:--|:--|
+| A | 文档与判据：改 `carrier.rs` 模块头、拆 `client_state_looks_complete` | 零行为改动可单测；R1 相关用例仍全绿 |
+| B | 补 `GetUserInfo`（`/cloudide/api/v3/trae/GetUserInfo`）与 `buildStoreRegionByUidCountry` 的本地推导，**只做纯函数 + 单测，不写盘** | 由 `ExchangeToken` 响应 + `GetUserInfo` 响应能拼出与客户端 `gk()` / `$L()` **逐字段一致**的 `cloudide`（11-13 §1.2 的三个字段不够，见 A/B 交付）；缺字段时报明确错误而非降级 |
+| C | 沙箱验证 | 见下节判据表 |
+| D | 仅在 C 全绿后接一个**显式「实验性」入口**到 `switch_account` 的缺快照分支 | 登录引导（§3、`trae-parity-design.md` §12.4）保留为失败兜底，不删除 |
+| E | 登录引导收尾 | 显式保存按钮 + 关闭前确认 + 关客户端后的补存触发；优雅关闭已有两级实现（`platform.rs:1778-1800`），落点在 `save_current_login_for`（`profile.rs:3145-3157`：先关客户端再备份，模态框挡住 `WM_CLOSE` 时会强杀） |
+
+#### 进度（2026-12-10）
+
+| 步 | 状态 | 证据 |
+|:--|:--|:--|
+| A | ✅ 已落地（2026-12-10） | 判据分级 + 旧口径回归护栏，见下 |
+| B | ✅ 已落地（2026-12-10） | `trae/rebuild.rs` 构造层 + 9 条对拍单测，见下 |
+| C | ✅ 通过（2026-12-10，V1/V2/V3；V4 调度已排定） | 沙箱 `probe` 取证 + 客户端日志，见「C 步结果」 |
+| D | ✅ 已落地并**真机确认**（2026-12-10） | 真实账号 QYJ：重建槽位（refresh 轮换并事务写回）→ 切换恢复 → 客户端显示 QYJ、对话正常 |
+| E | ✅ 已落地（2026-12-10） | 引导框内实验性重建入口 + 保存登录态前的关闭确认，见「E 步」 |
+
+**A 步交付**
+
+- **分级判据**：`trae/profile.rs` 新增 `ClientLoginState` / `CloudideBlocker` /
+  `assess_client_login_state`；`client_state_looks_complete` 改为「完整」一档的薄封装，
+  **语义与改动前逐字节等价**，全部既有调用点**未改动**（仍按旧档判定，行为不变）。
+- **可切换的判据**（按客户端校验式 `Que()` 取，2026-12-10 直读源码）：`cloudide` 可解、
+  `userId` 非空、`account.storeCountryCode` / `storeRegion` / `userTag` **非空**、
+  `migrateToSG` 存在（`userTag == "usttp"` 时豁免）；`scope` 非 `marscode` 的账号在校验式里
+  **短路**为「无需更新」，判据同样短路。缺哪个就报哪个（`CloudideBlocker`）。
+  ⚠️ 口径说明：缺这些字段触发的是 `NEED_UPDATE`（客户端启动后重取并回写），**不是**立即登出
+  —— 09-29 的登出来自 `UserInfoManager` 的解析失败路径。本判据采用更严口径
+  （重建要求「启动即可用、不触发重取」），文案上不得说成「必然登出」。
+- **测试**：4 条主用例 + 2 条补正（`migrateToSG` 的 usttp 例外、外来 `scope` 与空国家码），
+  含一条**旧口径回归护栏**（防止有人把结构校验塞进旧判据）。
+
+**B 步交付**
+
+- **构造层**：`trae/rebuild.rs` 提供 `parse_user_info` / `user_info_request` /
+  `fetch_user_info` / `store_region_for` / `account_object` / `build_cloudide_plain`，
+  `ExchangeFacts` 从 `ExchangeToken` 响应取时效（**毫秒**，秒级自动升位）。
+  模块内**没有任何 `std::fs` 调用**，因此本步真机风险为零。
+- **按源码更正了两条文档事实**：① `GetUserInfo` 的头只有 `Content-Type` +
+  `x-cloudide-token`（11-13 §4.2 写的「Authorization + x-cloudide-token」双头不成立）；
+  ② `account` 还必须有**非空** `storeCountryCode`（11-13 §1.2 记的三个字段不完整）。
+  判据侧与构造侧现在共用同一套字段约定。
+- **构造侧主动拒绝两种「必被客户端判坏」的输入**：空 Token、缺 `RefreshExpireAt`
+  （客户端会写出非法 ISO）。空 `StoreCountry` 曾按源码推断为第三种拒绝项，C 步真机更正为
+  「CN 线合法值就是空串」，现已放行（见下方「四条更正」）。
+- **测试**：9 条对拍（区域算法 / `account` 字段集 / `cloudide` 顶层 / 过期重算 / 请求形状 /
+  响应解析 / 时效归一 / 回填往返 / 拒绝构造），`modules::trae::` **585 条全绿**，
+  `cargo check` 零告警。`is_switchable` 与 `fetch_user_info` 当时无生产读者，靠临时
+  `allow(dead_code)` 压住；D 步接线后两者分别成为**写盘前自检**与**归属校验**的生产读者，
+  临时豁免已于同日收尾时全部删除（编译器恢复对整模块的 dead_code 检查）。
+- **遗留风险（C 步必须核对）**：① uid 融合（`GetUIDFusionInfo`）会让 `Result.UserID`
+  可能不是槽位 uid —— 客户端 `eL()` 会用 `oldUid` 覆盖，本模块未建模；
+  ② `USTTP` 国家名单取客户端默认值，未读 boot config 的 `region.usttp` 覆盖。
+
+#### D 步：接进切换流程（2026-12-10，后端已接）
+
+**接法**：`profile::switch_account` 是**同步**的（内部要递归复制 9 类文件、杀/启进程），
+而重建必须发两次网络请求（`ExchangeToken` + `GetUserInfo`）。因此重建放在**命令层的异步段**，
+时序固定为：
+
+```
+请求(rebuildMissingSnapshot=true) → 缺快照? → rebuild::materialize_snapshot_for（异步）
+   → 成功：生成真实槽位 → 既有 switch_account（同步，零改动）
+   → 失败：直接返回原因（登录引导仍是兜底，不静默降级）
+```
+
+| 环节 | 做法 | 理由 |
+|:--|:--|:--|
+| 开关 | 请求体 `rebuildMissingSnapshot: true`；缺省 `false` | 老请求行为**完全不变**；实验能力必须显式开启 |
+| 两条通道 | Tauri `trae_switch_account` 与 HTTP `POST /api/trae/switch` 共用 `handlers::wants_missing_snapshot_rebuild` | 避免两边认不同字段名的漂移 |
+| 续期闸门 | 整个重建包在 `account::with_refresh_gate` 内（与自动续期 / 401 恢复**同一把按键锁**） | 重建同样 exchange 并轮换 refresh token；绕过闸门会与后台续期并发消费同一份材料 |
+| 归属校验 | `GetUserInfo`（`parse_user_info` 已按 `OldUID` 归一）在**写回之前**定论；JWT 声明只作兜底 —— 它暂时失败且声明已匹配本账号时，才允许写回轮换结果 | 先写后查会先污染 A 的凭据再报不一致；融合账号有两个 uid，JWT 声明不能当硬判据（会把正常账号挡成「请重新授权」） |
+| 续期轮换 | `account::apply_refreshed_tokens_for`（**事务内**），`expected_store` = 读取时指纹，父代 = 本次实际使用的材料 | 轮换后不写回 ⇒ 下次续期拿已失效的旧 token；指纹比对 ⇒ 期间被重新授权 / 采纳推进时旧响应作废 |
+| 结构自检 | 写盘前用 `profile::client_login_state_of` 复核**内存里**刚组装好的 `storage.json`；判不可切换即中止，不写盘 | A 步的判据此前只有单测在读，构造侧改字段无人拦得住；09-29 的形态正是「看起来完整、客户端判坏」 |
+| 写槽位 | `rebuild::persist_rebuilt_slot`：进程锁 + 跨进程租约 + **锁内复核**（账号仍在 / 凭据代次未变）→ `.staging` → `rename`（已存在即拒绝）→ **再复核账号仍在**（已删除则撤销刚写的槽位） | 只增不改；网络等待期间账号可能被删除、凭据可能被再次轮换。删除是**软删除**、只改账号库、不持本锁，所以 `复核 → rename` 之间仍有窗口，提交后必须再查一次（评审 P2，2026-12-10） |
+| 失败 | 直接返回 `本地重建登录态失败：<原因>`；前端失败后回读账号与快照，引导框保留重试 | 用户看到的是可操作原因，不是「切换完成」的假成功；页面不停在旧状态 |
+
+**前置条件**（不满足即拒绝，不半途写盘）：客户端已关闭、账号在库且有 `refresh_token`、
+本机有 `icube-dc` 设备身份、目标槽位不存在。
+
+⚠️ 「客户端已关闭」**必须在拿到续期闸门后复核**（评审 P1，2026-12-10）：入口处的检查发生在
+等闸门之前，而闸门可能被自动续期 / 401 恢复占用数秒到数十秒，期间用户完全可能把客户端
+拉起来。进锁后不复核，就会读到正在写入的 `storage.json` 并据此构造槽位。
+
+**并发纪律（2026-12-10 评审补）**：锁顺序固定为「先续期闸门、再进程锁、最后跨进程租约」，
+且**闸门贯穿整个重建**（含落盘）。槽位存在性在**拿到闸门之后**再判一次 —— 两次并发重建
+会排队，后到者若进来就 exchange，会把前一个槽位里的 refresh token 再轮换作废。
+落盘在 `spawn_blocking` 里做 —— 进程锁可能被整目录复制的切换持有数秒，不能在异步 worker 上等。
+
+**前端入口**：D 步当时未接，同日 **E 步已接入**登录引导框（见下节）。除引导框外，仍只能
+由调用方（HTTP / 命令参数）显式传 `rebuildMissingSnapshot` 触发。
+
+**端到端结果（2026-12-10，真实账号 QYJ）**
+
+先把 QYJ 的快照改名移开（可逆，不删除）制造「缺快照」，再跑
+`d_step_materialize_and_switch`（`#[ignore]`，改真实客户端）：
+
+```
+[d] 重建成功: {"refreshRotated":true,"storeRegion":"CN","userTag":"cn","tokenExpiresAt":"2026-12-24T04:01:40Z",...}
+[d] step credential 快照与账号库是同一代凭据
+[d] step restore 已恢复 3810270489353475 的登录态（1 个文件）
+[d] step verify 已确认客户端当前登录为 3810270489353475
+[d] 客户端现场: switchable=true complete=false     ← complete=false 是预期（派生缓存待客户端启动后重建）
+```
+
+要点：轮换后的 `refresh_token` 经 `apply_refreshed_tokens_for` **事务写回**，因此账号库与
+新槽位同代；恢复只写了 `storage.json` 一个文件（槽位里没有 `state.vscdb`，这版客户端的
+该库也没有 `iCubeAuthInfo://` 缓存键，实测确认）。
+
+**真机确认（用户在桌面完成）**：启动真实客户端后显示 QYJ、对话正常；真实 `storage.json`
+21 键、`iCubeServerData` 已由客户端重建；会话日志无 `corrupted local storage` / `forcing logout`。
+至此「导入/本机凭据 → 无需登录 → 直接可切换、可对话」在本机闭环。
+
+⚠️ 移开的那份旧快照（`<uid>.bak-dstep`）里的 refresh 已被本轮轮换作废：**不要**再恢复它，
+确认新现场可用后直接删除（本次清理被宿主沙箱策略拒绝，由用户手动删除）。
+
+#### E 步：登录引导与实验入口收尾（2026-12-10）
+
+| 项 | 做法 | 说明 |
+|:--|:--|:--|
+| 登录后直接结束引导 | 引导框轮询 `trae_login_readiness`，连续两次「完整可保存」→ 3 秒倒计时 → 自动继续切换 | 该轮询与自动继续由并发改动（`trae-client-login-guide-dialog.tsx`）先落地，本轮只在其上接入重建入口 |
+| 实验性重建入口 | 引导框新增**二次确认**按钮，经页面 `doSwitchTo(..., rebuildMissingSnapshot: true)` 调后端；**失败后不回关引导**、就地展示原因并可重试；页面回读账号与快照后再报结果 | 默认不显示：`onRebuild` 不传即无此入口，老调用点行为不变。提前关框会让对话框的 catch 失去渲染目标（组件已卸载）⇒ 错误只剩 toast、重试入口消失（评审 P2，2026-12-10） |
+| 保存登录态前确认 | 保存按钮改为先弹确认：写明「会关闭客户端、完成后重开、未保存编辑会丢、模态挡住约 3 秒转强杀」 | **刻意不渲染「自动重开」勾选**：后端保存后必然重开，给一个改不动的勾选是假承诺 |
+| 重建期间暂停引导 | `rebuilding` 参与轮询与倒计时判据：重建中不轮询、不倒计时，且禁用启动客户端 / 关闭弹窗 / 改用迁移包；入口文案明写「先完全退出客户端」 | 重建会关闭并重开客户端，期间轮询读到的「完整现场」可能属于上一个账号；不暂停会在重建未结束时触发普通切换并**提前关框**，用户只看到框没了（评审 P2，2026-12-10） |
+| 失败后冻结自动流程 | 重建失败置 `autoBlocked`：停止轮询与倒计时、错误保留；失败块提供「直接继续切换（不重建）」 | 失败点可能在**槽位已建好、切换阶段才失败**：此时 `hasSnapshot` 为真，轮询会把 phase 推到 ready 并启动倒计时 ⇒ 用户没点过任何东西，客户端又被切一次（评审 P2，2026-12-10） |
+| 回读失败如实表达 | 切换失败后的状态回读若也失败，错误详情追加「页面状态回读失败，请手动刷新」；原始原因不变 | 回读是尽力而为，但不能让用户以为界面已经是最新状态（评审 P2，2026-12-10） |
+| 退出后自动补存 | 未新增进程监听；沿用「页面挂载 / 窗口聚焦即补存」+ 引导框轮询 | 事件驱动的进程监听会引入新的后台机制，收益不抵风险，登记为不做 |
+
+文案键：`trae.comp.loginGuide.rebuild.*`（中英双语）、`trae.page.accounts.saveLoginConfirm*`。
+
+#### 写盘顺序与验证判据
+
+写盘顺序沿用 11-13 文档 §4.2，要点只有三条，逐条都不能省：
+
+- `storage.json`：`cloudide` 新信封（`tc_encrypt`）→ `icube-dc`（若随包导入）→
+  `usertag` 合并写（只改自己那条）→ `iCubeNativeAppStartSetup = true`；
+- **`state.vscdb` 里 `UserInfoManager` 的 persistedKey 必须删除**（含 `-wal` / `-shm`）。
+  只换 `storage.json` 不删这个键，切换必然被登出（`UserInfoNotMatchError`）——
+  这是 09-29 事故的机制，不是可选项；
+- 清理 `logs/` 与 SQLite 辅助文件，避免旧事务回放。
+
+沙箱配方：`--user-data-dir` 另建实例（多开能力已取证），或用 `APPDATA` 指向临时目录。
+⚠️ `kill_client_for` **隔离不了真实 profile**（11-13 §4.3 教训）：验证前必须人工确认
+真实客户端已退出，否则写盘会打在被占用的真机上。
+
+| # | 验证项 | 通过判据（可观测证据） |
+|:--|:--|:--|
+| V1 | 首次启动 | 沙箱客户端显示目标账号，**未被强制登出**；`storage.json` 出现新的 `iCubeServerData` |
+| V2 | 真实请求 | 该客户端内发起一次模型请求成功（证明 `cloudide` 里的 token / account 被上游接受） |
+| V3 | 再次启动 | 二次启动仍显示同一账号，无「损坏本地存储」日志 |
+| V4 | 到期续期 | 直接打 `ExchangeToken` 的 refresh 变体（带 `DeviceProof`）验证，**不必等自然到期** |
+
+#### C 步运行手册（沙箱，2026-12-10 工具已就绪）
+
+入口：`scripts/rebuild-sandbox.cmd`（Windows；探针本身是 `trae/rebuild.rs` 里
+`#[ignore]` 的 `sandbox_rebuild_probe`）。
+
+```bat
+scripts\rebuild-sandbox.cmd stage  <uid>   :: 构造 + 写隔离 userData（要求客户端已退出）
+scripts\rebuild-sandbox.cmd launch         :: 用 --user-data-dir 启动客户端
+scripts\rebuild-sandbox.cmd verify <uid>   :: 启动后取证 V1/V3/V4
+scripts\rebuild-sandbox.cmd clean          :: 删除沙箱
+```
+
+**启动方式的实测更正（2026-12-10）**：`Trae CN.exe` 的启动器**拒绝** `--user-data-dir`
+与 `--extensions-dir`（报 `bad option`），因此隔离靠**把 `APPDATA` 指向沙箱**：
+
+```bat
+set APPDATA=%TEMP%\accswitch-rebuild-sandbox\appdata
+"%LOCALAPPDATA%\Programs\Trae CN\Trae CN.exe"
+```
+
+脚本的 `launch` 已按此实现；沙箱的用户数据落在
+`%TEMP%\accswitch-rebuild-sandbox\appdata\Trae CN\User\globalStorage\storage.json`。
+⚠️ 启动必须在**桌面会话**里执行：从非交互会话（自动化 shell）拉起时，客户端
+621 ms 后直接退出且不产生进程，连正常启动也一样 —— 这不是沙箱的问题。
+
+**事故记录（2026-12-10）**：当天为排查启动方式，从自动化会话用**真实配置**启动过一次客户端
+（621 ms 被中断）。随后用户那一次真实启动里，客户端对当时登录的另一个账号执行了**显式登出**
+（`switcher.log` 有登出证据），该账号的 refresh 被服务端判 `20101/040012` 失效，只能重新登录。
+教训：**永远不要从自动化会话启动 GUI 客户端**，哪怕只是「试一下能不能起」。
+
+**零副作用纪律**（这决定了探针能验证什么）：
+
+| 不做 | 原因 |
+|:--|:--|
+| 不调 `ExchangeToken` | 它会**轮换** refresh_token，把客户端手里的凭据作废 |
+| 不写真实 userData | 只写 `ACC_SANDBOX_DIR`（默认 `%TEMP%\accswitch-rebuild-sandbox`） |
+| 不写账号库 | 本步只验证「构造的 `account` 结构客户端认不认」 |
+
+因此凭据与时效取自**当前客户端现场**（`stage` 要求真实现场登录的正是 `<uid>`），
+只替换 `account` / `userRegion` / `iCubeNativeAppStartSetup`。这也意味着：
+
+- ✅ 能验证：客户端是否接受重建的 `account` 结构、是否重建派生缓存、是否自己续期；
+- ❌ 不能验证：**导入账号**（账号库里从未在本机登录过的账号）的凭据能否直接用 ——
+  那条要用账号库的 `jwt`/`refresh_token`，其中过期的那半必须走 `ExchangeToken`
+  （会轮换），轮换后的回写属 D 步，且必须走事务。
+
+判据读取方式：`verify` 用「沙箱出现 `iCubeServerData`」证 V1、「`userId` 未变」证 V3、
+「令牌指纹与 `stage` 写入的不同」报 V4（只报告，不强断）。V2 由人在客户端里发一次请求确认。
+
+#### C 步结果（2026-12-10，沙箱实测）
+
+账号 QYJ（`3810270489353475`，CN 线，命中 uid 融合），沙箱
+`%TEMP%\accswitch-rebuild-sandbox\appdata\Trae CN`，写入 3 个 icube 键 + `iCubeNativeAppStartSetup`。
+
+| 验证项 | 结论 | 证据 |
+|:--|:--|:--|
+| V1 首次启动 | ✅ | 客户端在沙箱里重建了 `iCubeServerData`（storage.json 4 → 21 键），日志目录落在沙箱内 |
+| V2 真实请求 | ✅ | 界面显示 QYJ，对话正常返回（令牌与 `account` 被上游接受） |
+| V3 再次启动 | ✅ | 二次启动仍显示 QYJ；`cloudide.userId` 未变；日志无 `corrupted local storage` / `forcing logout` |
+| V4 到期续期 | ◐ 调度已验证 | `[TokenManager] Schedule next JWT token refresh in 302399935 ms, remaining: 604799870` —— 续期已按**我们写入的** `expiredAt` / `tokenReleaseAt` 排定；实际 refresh 要等到约 12-13，未强求 |
+
+客户端日志里 `[updateUserInfo]` 打印的 `cloudide` 与我们写入的逐字段一致（`userId` 取 `oldUid`、
+`uidFusionInfo` 四键、`storeRegion: CN`、`userTag: cn`、`loginScope: trae`、`storeCountryCode: ""`），
+这是「构造结构被接受」的直接证据，也反证了下面四条更正。
+
+⚠️ 日志里 `[MainThirdPartyTokenService] Failed to refresh: Result is not an array` 与本次账号令牌无关
+（第三方 token 服务，未登录的空白 profile 里同样出现），**不要**当成 V1 失败的信号。
+
+#### 真机实测对构造规则的四条更正（2026-12-10，来自 QYJ 账号）
+
+用 `sandbox_diagnostics`（只读）对拍「客户端自己写的 account」与「`GetUserInfo` 返回」
+后，修正了 B 步凭源码推断的四条：
+
+| 项 | 之前（按源码推断） | 实测（客户端自己写的快照） | 影响 |
+|:--|:--|:--|:--|
+| CN 线 `storeRegion` | `SG`（只建模了非 `YINLI` 分支） | **`CN`** | 区域写错 ⇒ 客户端按错区域续期 |
+| CN 线 `userTag` | `row` | **`cn`**（`_o.CN`） | 权益档位算错 |
+| `account.loginScope` | `TRAE` | **`trae`**（小写） | 直接进客户端校验与比较 |
+| `storeCountryCode` | 空串 ⇒ 拒绝构造 / 判不可切换 | **空串是常态**（CN 线不写国家码） | 会把真实可用现场误判成坏状态 |
+| `userId` | 取 `Result.UserID` | **取 `UIDFusionInfo.OldUID`**（账号命中 uid 融合时两者不同），并把 `uidFusionInfo` 写进 `cloudide` | 写错 ⇒ 槽位 uid 与登录账号对不上 |
+
+判据侧同步放宽 `storeCountryCode` 为「只要求键存在」，并保留「缺键 ⇒ 不可切换」
+（缺键才会触发 `NEED_UPDATE`）。上述五条均有对拍用例钉住
+（`rebuild::tests::*` 与 `profile::tests::client_state_*`）。
+
+失败排查顺序：① `stage` 报「真实现场登录的不是目标账号」⇒ 先在客户端登录该账号并退出；
+② `verify` 报 V1 失败 ⇒ 看客户端日志有无 `corrupted local storage`，有则是 `account`
+结构仍不合客户端校验（回到 §2.1 字段清单对拍）；③ `verify` 报缺 `stage-meta.json` ⇒ 沙箱被清过。
+
+#### 不解决什么
+
+- **跨机任意凭证**：只有 `jwt` / `refresh_token` 而没有源机设备私钥时，仍不可用；
+  这部分继续由迁移包承担，其 `E1–E4` 未验证项不变。
+- **本机重装后的旧凭据**：`deviceId` 变更即失效，只能重新授权。
+- **自动续期路径的归属判据仍是 fail-open（2026-12-10 登记）**：`ensure_refreshed_uid_matches`
+  对「JWT 解析不出 `data.id`」放行（拒绝会让正常账号也续不了期），而自动续期 / 401 恢复
+  **没有** `GetUserInfo` 第二道校验。重建路径不受影响：它的写回门槛是
+  `ownership_confirmed || claim_proven`，两者都证明不了就不写库。
+- **一类特定失败不可重试（2026-12-10 登记）**：exchange 已轮换 refresh、但 `GetUserInfo`
+  失败**且** JWT 不含 `data.id` 时，按「不把 B 的凭据写进 A」的原则不写回 ⇒ 账号库握着
+  已作废的 refresh，重试与后续续期都会失败，只能重新授权。这是安全优先于可用性的取舍，
+  不是缺陷；JWT 带 `data.id` 时走 `claim_proven` 分支照常写回，真机未命中该分支。
+- **「客户端显示该账号」之外的能力**：网关用量本来就不依赖客户端（§1），不要把它
+  当成解锁网关的前提来描述。
 
 ## 3. 交互设计（原型已落地）
 
@@ -90,7 +391,7 @@
 
 ## 5. 不做什么
 
-- **不给 Trae 假装「扫码即可」**：设备私钥拿不到就是拿不到，UI 必须提前说清，而不是让用户走到最后一步看 20403。
+- **不给 Trae 假装「扫码即可」**：零客户端环境确实拿不到设备私钥，UI 必须提前说清，而不是让用户走到最后一步看 20403。本机已有设备身份时的重建属另一回事（§2.1，已落地），不要用它改写这条结论。
 - **不改 `no_credential` 的既有语义**：网关侧仍按 cause 区分「认证文件缺失 / 账号库空 / 指定账号不存在 / 池内全不可用」。
 - **不引入「运行形态」开关**：判定只看 `installed`，不新增用户可见的设置项。
 
@@ -100,6 +401,41 @@ Trae 设备身份自举：自建 EC P-256 密钥对并验证上游注册流程�
 
 ## 7. 变更记录
 
+- **2026-12-10** 新增 §2.1「本机凭据重建客户端登录态」：复核 2026-11-13 逆向结论在**本机**
+  场景的可行性，明确把「必须登录一次」降级为「必须启动过一次」，并登记三条实施阻塞
+  （完整性判据 `client_state_looks_complete` 会否决重建结果、`carrier.rs` 模块头结论相反、
+  `deviceId` 变更导致旧 `refresh_token` 失效）。**本节初稿仅文档**；
+  同日落地 **A 步**（判据分级 + 6 条单测 + `carrier.rs` 模块头更正）与 **B 步**
+  （新增 `trae/rebuild.rs` 明文构造层 + 9 条对拍单测，`GetUserInfo` 请求/解析、区域推导、
+  `gk()`/`$L()` 复刻），**两处均不改变既有行为**；C 步工具已就绪
+  （`scripts/rebuild-sandbox.cmd` + `#[ignore]` 探针）。**C 步同日实测通过**：账号 QYJ 在沙箱里
+  首次启动即被接受（派生缓存由客户端重建）、二次启动仍为该账号、续期已按写入的时效排定；
+  顺带用真机数据修正了 B 步的五处推断（CN 线 `storeRegion`/`userTag`/`loginScope` 小写、
+  空 `storeCountryCode` 合法、`userId` 取 `OldUID`）。
+  **D 步后端已接**：`switch` 命令层新增实验开关 `rebuildMissingSnapshot`（缺快照时先本地重建
+  槽位再走既有切换，重建含 exchange 轮换的事务回写）。**E 步同日落地**：登录引导框内新增
+  实验性重建入口（二次确认，失败就地展示原因），「保存登录态」改为先确认（诚实文案、无假勾选）。
+  **同日真机确认**：重建+切换后客户端显示 QYJ、对话正常，真实配置的派生缓存由客户端自行重建。
+  实施中按客户端源码更正两条旧结论：`GetUserInfo` 只发 `x-cloudide-token`、
+  `account` 还需要 `storeCountryCode` **键存在**（值可为空串，C 步真机更正）与
+  `scope == "marscode"`。
+  §2 表格与 §5 同步加了指向，避免与新结论冲突。
+  **同日收尾（评审复核后）**：① 引导框在重建期间**暂停轮询与倒计时**，并禁用启动客户端 /
+  关闭弹窗 / 改用迁移包（否则重建未结束就可能触发普通切换并提前关框），入口文案明写
+  「先完全退出客户端」；② 删除 B 步遗留的临时 `allow(dead_code)`——`is_switchable` 与
+  `fetch_user_info` 在 D 步已有生产读者，模块级豁免反而会掩盖真正的死代码；同时把
+  「客户端认不认这份结构」接入**写盘前自检**（`profile::client_login_state_of`），构造侧
+  改字段时不再只有单测能发现；自检与「归属证明不了就不写库」各加 1 条对拍（后者钉住
+  `claim_proven || ownership_confirmed` 的真值表），`modules::trae::` **591 条全绿**、
+  `cargo check` 零告警；③ 本节状态行、§2.1 状态与
+  `DECISIONS.md` D63 的「必须真实登录」论断按真机结论同步更正（D63 的引导 / 补存机制
+  仍是跨机与重装场景的兜底）。
+  **同日复审修复（P1/P2，2026-12-10 第二轮）**：① 「客户端已关闭」改为**进闸门后复核**
+  （等锁期间用户可能拉起客户端，届时会读到正在写入的现场）；② 槽位 `rename` 后**再复核
+  账号仍在库**，已删除则撤销刚写的槽位（删除是软删除、不持本锁，`复核 → rename` 之间有
+  窗口）；③ 重建失败后**冻结**轮询与倒计时并保留错误，另给「直接继续切换」入口，避免
+  `hasSnapshot` 把失败悄悄变成一次自动切换；④ 回读失败与「保存后是否重开」按实际行为
+  改写文案。`modules::trae::` 591 条仍全绿、`cargo check` 零告警。
 - **2026-10-20** 后端命令落地：`accounts_paste_credential` / `trae_oauth_submit_callback`，
   四处接线齐全（`api.ts` ROUTES + `call()`、`generate_handler!`、server `.route`、命令本体），
   `check:api` 由 221/204/231 → **223/206/233**。新增 core 单测 6 条（粘贴凭据 3 条 + 手工回调护栏 3 条），
