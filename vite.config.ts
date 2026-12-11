@@ -60,7 +60,11 @@ export default defineConfig(async () => ({
   server: {
     port: 1420,
     strictPort: true,
-    host: host || false,
+    // ★ 显式绑 IPv4（2026-12-10）：`host || false` 在 Windows 上会让 Vite 只监听
+    //   `[::1]:1420`，而 Tauri 的 WebView2 访问 `http://localhost:1420` 时走 IPv4
+    //   ⇒ 页面加载失败 ⇒ 窗口保持 `visible:false`（表现为「进程在、界面不出现」）。
+    //   移动调试仍可用 `TAURI_DEV_HOST` 覆盖。
+    host: host || "127.0.0.1",
     hmr: host
       ? {
           protocol: "ws",
