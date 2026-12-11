@@ -75,9 +75,9 @@ export const en = {
   "trae.comp.card.chip.snapshotDivergent": "Different session",
   "trae.comp.card.snapshotDivergentTip":
     "The client login snapshot (saved {time}) and the account library belong to different sign-in sessions, so their order cannot be determined. Switching may require signing in again; check this account's sign-in state in the Trae client and save the login state first.",
-  "trae.comp.card.chip.snapshotMissing": "Sign in on the client",
+  "trae.comp.card.chip.snapshotMissing": "No login snapshot",
   "trae.comp.card.snapshotMissingTip":
-    "No login snapshot for this account yet. Sign in to it in the matching client, quit the client completely, then return to this page — it is saved automatically and can then be switched to.",
+    "No login snapshot for this account yet. Click Switch to try rebuilding it locally from the account credentials (experimental). If rebuilding is unavailable, sign in to this account in the matching client, quit it completely, then return to this page — it is saved automatically and can then be switched to.",
   "trae.comp.card.chip.snapshotUnverifiable": "Sign-in state unknown",
   "trae.comp.card.snapshotUnverifiableTip":
     "The client sign-in state cannot be read (the client may be running or its files are locked). Quit the client and press Refresh to retry; you can still switch, but the client may ask you to sign in again.",

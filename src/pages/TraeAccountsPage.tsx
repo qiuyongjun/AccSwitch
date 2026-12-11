@@ -1178,7 +1178,13 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
          下一个判断必然是错的。回读失败不掩盖原始原因，但**不能假装页面已是最新**。 */
       let detail = description;
       try {
-        await loadAll();
+        /* ★ 回读是否成功必须看 `loadAllWithResult` 的返回值（评审 P2，2026-12-11）：
+           `loadAll` 把 ok/error 丢弃了，而读取失败通常是**返回失败结果**而不是抛异常，
+           原来的 catch 几乎不会触发，用户就会继续按旧页面状态操作。 */
+        const synced = await loadAllWithResult();
+        if (!synced.ok) {
+          detail = `${description}${t("trae.page.accounts.stateReloadFailedSuffix")}`;
+        }
       } catch {
         detail = `${description}${t("trae.page.accounts.stateReloadFailedSuffix")}`;
       }

@@ -110,9 +110,9 @@ export const zh = {
   "trae.comp.card.snapshotDivergentTip":
     "客户端登录快照（{time} 保存）与账号库不属于同一条登录会话，无法判断新旧。切换后可能需要重新登录；请先在 Trae 客户端确认该账号的登录状态并「保存登录态」",
   // 缺快照 / 读不出：卡片上就说清「下一步做什么」，不要等到用户点了切换才讲（§12.4）。
-  "trae.comp.card.chip.snapshotMissing": "待在客户端登录",
+  "trae.comp.card.chip.snapshotMissing": "缺少登录快照",
   "trae.comp.card.snapshotMissingTip":
-    "该账号还没有登录态快照。请在对应客户端登录该账号并完全退出，再回到本页 —— 会自动补存；之后即可切换",
+    "该账号还没有登录态快照。可以直接点「切换」尝试用账号库凭据在本机重建（实验）；重建不可用时，需在对应客户端登录该账号并完全退出，再回到本页自动补存。",
   "trae.comp.card.chip.snapshotUnverifiable": "登录态无法确认",
   "trae.comp.card.snapshotUnverifiableTip":
     "读不出客户端登录态（客户端可能正在运行，或凭据文件被占用）。请关闭客户端后点「刷新」重试；仍读不出时可以继续切换，但可能要在客户端重新登录",
