@@ -68,6 +68,8 @@ deliverables/
 .qa-tmp/
 .debug-tmp/
 .playwright-mcp/
+# 本地前端构建备份（dist 的临时副本，随时可重新生成）
+dist.bak-*/
 # 图标设计中间物与 HTML 分享包（一次性产物，最终资产在 docs/images/brand/ 与 src-tauri/icons/）
 /.tmp/
 /.trae-html-share-packages/
