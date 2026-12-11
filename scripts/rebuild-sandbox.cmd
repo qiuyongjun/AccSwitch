@@ -61,12 +61,24 @@ set "ACC_SANDBOX_UID=%~2"
 set "ACC_SANDBOX_MODE=stage"
 call :validate_root
 if errorlevel 1 exit /b 1
+REM ★ 评审 P1（2026-12-11 复核）：只在**不存在、或已带本脚本标记**的目录里建沙箱。
+REM   已存在且没有标记的目录一律拒绝接管 —— 否则误设成 Documents / 仓库父目录时，
+REM   即使 stage 随后失败，标记也已写入，clean 就会递归删掉整个目录。
+REM   放在「客户端是否退出」之前：路径不对时先说路径，别让用户白关客户端。
+if exist "%ACC_SANDBOX_ROOT%" (
+  if not exist "%ACC_SANDBOX_ROOT%\.accswitch-rebuild-sandbox" (
+    echo [FAIL] %ACC_SANDBOX_ROOT% already exists and was not created by this script.
+    echo        Point ACC_SANDBOX_ROOT at a new path, or remove that directory manually.
+    exit /b 1
+  )
+)
 echo [1/3] Checking the client is fully closed...
 call :require_closed
 if errorlevel 1 exit /b 1
-REM 标记文件：clean 只删除带它的目录（证明这个目录由本脚本 stage 创建过）。
-if not exist "%ACC_SANDBOX_ROOT%" mkdir "%ACC_SANDBOX_ROOT%" >nul 2>nul
-if not exist "%ACC_SANDBOX_ROOT%" (echo [FAIL] cannot create sandbox root: %ACC_SANDBOX_ROOT% & exit /b 1)
+if not exist "%ACC_SANDBOX_ROOT%" (
+  mkdir "%ACC_SANDBOX_ROOT%" >nul 2>nul
+  if not exist "%ACC_SANDBOX_ROOT%" (echo [FAIL] cannot create sandbox root: %ACC_SANDBOX_ROOT% & exit /b 1)
+)
 > "%ACC_SANDBOX_ROOT%\.accswitch-rebuild-sandbox" echo accswitch rebuild sandbox
 if not exist "%ACC_SANDBOX_ROOT%\.accswitch-rebuild-sandbox" (echo [FAIL] cannot write the sandbox marker under: %ACC_SANDBOX_ROOT% & exit /b 1)
 echo [2/3] Staging sandbox: %ACC_SANDBOX_DIR%
