@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import { Loader2, Rocket, TriangleAlert } from "lucide-react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -14,14 +14,16 @@ import {
 } from "@/components/ui/dialog";
 import * as api from "@/lib/api";
 import { useT } from "@/lib/i18n";
+import {
+  createTraeLoginGuideState,
+  isTraeLoginCountdownActive,
+  shouldPollTraeLoginGuide,
+  traeLoginGuideReducer,
+} from "@/lib/trae-login-guide";
 import type { TraeVariantId } from "@/lib/trae-types";
 
 /** 轮询间隔：本机读文件，2 秒足够，且不会给页面带来压力。 */
 const POLL_INTERVAL_MS = 2000;
-/** 连续多少次轮询都「完整可保存」才自动继续：给客户端落盘留一个稳定窗口。 */
-const READY_CONFIRM_POLLS = 2;
-/** 检测到登录后的自动继续倒计时（秒）。 */
-const AUTO_CONTINUE_SECONDS = 3;
 
 interface Props {
   open: boolean;
@@ -74,29 +76,17 @@ export function TraeClientLoginGuideDialog({
   onRebuild,
 }: Props) {
   const t = useT();
-  const [phase, setPhase] = useState<"waiting" | "ready" | "error">("waiting");
+  const [flow, dispatch] = useReducer(traeLoginGuideReducer, undefined, createTraeLoginGuideState);
+  const { phase, countdown, rebuilding, autoBlocked, continued } = flow;
   const [error, setError] = useState("");
   const [launching, setLaunching] = useState(false);
-  const [countdown, setCountdown] = useState<number | null>(null);
   /** 手动「我已登录，开始检测」：递增后让轮询 effect 立即重跑一轮。 */
   const [pollNonce, setPollNonce] = useState(0);
   /** 「切换后自动重开客户端」，默认勾选（与 RestartConfirmDialog 一致）。 */
   const [autoReopen, setAutoReopen] = useState(true);
   /** 实验性重建：二次确认 → 执行中 → 失败原因。 */
   const [rebuildConfirm, setRebuildConfirm] = useState(false);
-  const [rebuilding, setRebuilding] = useState(false);
   const [rebuildError, setRebuildError] = useState("");
-  /**
-   * 重建失败后**冻结**自动流程（评审 P2，2026-12-10）。
-   *
-   * 失败点可能在「槽位已写好、切换阶段才失败」：此时 `hasSnapshot` 为真，轮询会把
-   * phase 推到 ready 并启动 3 秒倒计时 ⇒ 用户什么都没点，客户端又被切了一次。
-   * 冻结后不再轮询、不再自动继续，错误保留到用户显式动作（重试 / 重新检测 / 直接切换）。
-   */
-  const [autoBlocked, setAutoBlocked] = useState(false);
-
-  /** 连续满足「完整可保存」的次数。 */
-  const stableRef = useRef(0);
   /** 自动继续只允许触发一次（React StrictMode 会重复执行 effect）。 */
   const continuedRef = useRef(false);
   /**
@@ -115,16 +105,12 @@ export function TraeClientLoginGuideDialog({
   // 每次打开复位：上一次的 ready / 倒计时 / 错误不能穿到新一次引导。
   useEffect(() => {
     if (!open) return;
-    setPhase("waiting");
+    dispatch({ type: "reset" });
     setError("");
     setLaunching(false);
-    setCountdown(null);
     setAutoReopen(true);
     setRebuildConfirm(false);
-    setRebuilding(false);
     setRebuildError("");
-    setAutoBlocked(false);
-    stableRef.current = 0;
     continuedRef.current = false;
     pollErrorRef.current = false;
   }, [open]);
@@ -137,10 +123,10 @@ export function TraeClientLoginGuideDialog({
   //   倒计时，在重建尚未结束时触发一次普通切换 —— 用户看到的是框自己关了、什么也没发生
   //   （`doSwitchTo` 的 busy 分支只返回错误，`onContinue` 不读返回值）。
   useEffect(() => {
-    if (!open || phase !== "waiting" || rebuilding || autoBlocked) return;
+    if (!open || !shouldPollTraeLoginGuide(flow)) return;
     let cancelled = false;
     let timer: number | undefined;
-    stableRef.current = 0;
+    dispatch({ type: "poll-started" });
 
     const tick = async () => {
       try {
@@ -148,8 +134,8 @@ export function TraeClientLoginGuideDialog({
         if (cancelled) return;
         // 旧响应（切了账号 / 切了产品线）不得落进本次引导。
         if (next.userId !== userId) return;
+        dispatch({ type: "readiness", targetUserId: userId, readiness: next });
         if (next.verdict === "unknown_account") {
-          setPhase("error");
           setError(t("trae.comp.loginGuide.error.unknownAccount"));
           return;
         }
@@ -158,21 +144,10 @@ export function TraeClientLoginGuideDialog({
           pollErrorRef.current = false;
           setError("");
         }
-        /*
-          ★ 只认 `clientStateComplete`（写侧目录口径），不再叠加 `clientLoggedIn`：
-          后者取「最近活跃候选目录」，真机上可能与写侧目录不同源；叠加会让
-          「写侧已属于目标账号且完整」被一个无关目录里的另一个登录态挡成永久等待。
-        */
-        const ready = next.hasSnapshot || next.clientStateComplete;
-        stableRef.current = ready ? stableRef.current + 1 : 0;
-        if (stableRef.current >= READY_CONFIRM_POLLS) {
-          setPhase("ready");
-          setCountdown(AUTO_CONTINUE_SECONDS);
-          return;
-        }
       } catch (e) {
         // 单次读取失败不终止等待：客户端可能正写入 storage.json。
         if (!cancelled) {
+          dispatch({ type: "poll-failed" });
           pollErrorRef.current = true;
           setError(
             t("trae.comp.loginGuide.error.readFailed", { error: api.asError(e) }),
@@ -194,24 +169,27 @@ export function TraeClientLoginGuideDialog({
   // `rebuilding` 参与判据是第二道保险：正常路径下重建入口只在 waiting 可见、倒计时
   // 尚未启动；但轮询与重建是两条异步链，不能靠「入口可见性」来保证互斥。
   useEffect(() => {
-    if (!open || phase !== "ready" || countdown === null || rebuilding || autoBlocked) return;
-    if (countdown <= 0) {
+    if (!open || !isTraeLoginCountdownActive(flow)) return;
+    if (countdown! <= 0) {
       if (!continuedRef.current) {
         continuedRef.current = true;
+        dispatch({ type: "continued" });
         onContinueRef.current(autoReopen);
       }
       return;
     }
     const timer = window.setTimeout(
-      () => setCountdown((value) => (value === null ? null : value - 1)),
+      () => dispatch({ type: "countdown-tick" }),
       1000,
     );
     return () => window.clearTimeout(timer);
-  }, [open, phase, countdown, autoReopen, rebuilding, autoBlocked]);
+  }, [open, phase, countdown, autoReopen, rebuilding, autoBlocked, continued]);
 
+  /** 手动继续与倒计时共用一次性守卫，避免同一轮重复提交。 */
   function continueNow() {
     if (continuedRef.current) return;
     continuedRef.current = true;
+    dispatch({ type: "continued" });
     onContinueRef.current(autoReopen);
   }
 
@@ -225,24 +203,22 @@ export function TraeClientLoginGuideDialog({
     if (!onRebuildRef.current || rebuilding) return;
     /* 先掐掉自动继续：重建一旦开始，普通切换就必须让位（页面侧有 busy 拦，
        但这里不让倒计时把框关掉，用户才看得到重建的进度与失败原因）。 */
-    setCountdown(null);
-    setRebuilding(true);
+    dispatch({ type: "rebuild-started" });
     setRebuildError("");
-    setAutoBlocked(false);
     try {
       await onRebuildRef.current(autoReopen);
     } catch (e) {
       setRebuildError(
         t("trae.comp.loginGuide.rebuild.failed", { error: api.asError(e) }),
       );
-      setRebuilding(false);
       setRebuildConfirm(false);
       /* 冻结自动流程：失败点可能在槽位已建好之后，此时 hasSnapshot 会让轮询
          把 phase 推到 ready 并自动再切一次 —— 用户没有点过任何东西。 */
-      setAutoBlocked(true);
+      dispatch({ type: "rebuild-failed" });
     }
   }
 
+  /** 启动失败保留在引导中，方便用户修正客户端路径后重试。 */
   async function launchClient() {
     setLaunching(true);
     pollErrorRef.current = false;
@@ -272,7 +248,8 @@ export function TraeClientLoginGuideDialog({
         onOpenChange(next);
       }}
     >
-      <DialogContent>
+      {/* 长错误和小窗口都由弹窗内部滚动，避免全局禁止滚动时底部动作出屏。 */}
+      <DialogContent className="max-h-[88vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{t("trae.comp.loginGuide.title", { client: clientLabel })}</DialogTitle>
           <DialogDescription>
@@ -317,7 +294,7 @@ export function TraeClientLoginGuideDialog({
               onClick={() => {
                 pollErrorRef.current = false;
                 /* 用户显式「重新检测」= 解除失败冻结；否则点了没有任何反应。 */
-                setAutoBlocked(false);
+                dispatch({ type: "check-again" });
                 setError("");
                 setPollNonce((value) => value + 1);
               }}
@@ -395,7 +372,7 @@ export function TraeClientLoginGuideDialog({
             {countdown !== null ? (
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>{t("trae.comp.loginGuide.countdown", { seconds: countdown })}</span>
-                <Button variant="link" size="sm" onClick={() => setCountdown(null)}>
+                <Button variant="link" size="sm" onClick={() => dispatch({ type: "cancel-countdown" })}>
                   {t("trae.comp.loginGuide.cancelCountdown")}
                 </Button>
               </div>

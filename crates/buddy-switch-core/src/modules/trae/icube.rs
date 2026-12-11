@@ -920,6 +920,32 @@ pub(crate) fn device_secret_for(variant: TraeVariant) -> Result<DeviceSecret, Ic
     )
 }
 
+/// 一条 `icube-dc` 条目是否**能拿去续期签名**：键绑定 `<deviceId>`、信封能解开、
+/// 明文同时解得出设备身份与私钥（缺 `publicKeyPEM` 或 `privateKeyPEM` 都算不可用）。
+///
+/// 解析刻意复用 [`identity_from_plain`] + [`credential_from_plain`] —— 与
+/// [`device_secret_by_device_id`] 经 `secret_from_plain` 走的是**同一套判据**，
+/// 不另写一份（两份判据迟早漂移）。
+///
+/// 为什么「能解开」不够（评审 P2，2026-12-11 复核）：同一 `deviceId` 可能在多个
+/// 候选目录各有一条，其中一条只剩公钥。exchange 按**活跃度**先取到可用的那条并
+/// 成功签名；重建槽位若按「能解开」挑到缺私钥的那条，槽位「写得进、客户端下次
+/// 续期签不了」。
+pub(crate) fn device_entry_is_signable(variant: TraeVariant, key: &str, value: &Value) -> bool {
+    let Some(device_id) = key.strip_prefix(ICUBE_DC_PREFIX) else {
+        return false;
+    };
+    let Some(envelope) = value.as_str() else {
+        return false;
+    };
+    let Ok(plain) = tc_decrypt(envelope, TcMode::Aes) else {
+        return false;
+    };
+    // machine_id / app_version / source_app 只被搬运、不参与校验，这里给空即可。
+    identity_from_plain(&plain, variant, device_id, "", "", "").is_ok()
+        && credential_from_plain(&plain, variant, device_id, "").is_ok()
+}
+
 /// 从**指定目录**（快照 / 实时目录）取设备身份 + 凭证（续期签名用）。
 ///
 /// ## 为什么需要它（评审 P2，2026-12-07）

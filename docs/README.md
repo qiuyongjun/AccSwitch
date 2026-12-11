@@ -23,7 +23,7 @@
 | 本地跑起来 / 出安装包 / 发版 | [`guides/DEVELOPMENT.md`](guides/DEVELOPMENT.md) |
 | 用 Docker 部署服务端 | [`guides/DOCKER.md`](guides/DOCKER.md) |
 | 服务器上没有客户端，怎么登录 / 能不能开网关 | [`specs/CLIENTLESS-AUTH-PLAN.md`](specs/CLIENTLESS-AUTH-PLAN.md) |
-| 改善 Trae 切换可靠性、自动保存和登录提示 | [`specs/trae-parity-design.md`](specs/trae-parity-design.md) §12（代码已实施，待新版真机验收，2026-12-08） |
+| 改善 Trae 切换可靠性、自动保存和登录提示 | [`specs/trae-parity-design.md`](specs/trae-parity-design.md) §12；主路径已有真机记录，剩余人工验收见 [`CLIENTLESS-AUTH-PLAN.md §2.1`](specs/CLIENTLESS-AUTH-PLAN.md) |
 | 把 Codex / Claude Code / 其它客户端接到网关 | [`guides/GATEWAY-CLIENT-INTEGRATION.md`](guides/GATEWAY-CLIENT-INTEGRATION.md) |
 | 改网关（路由 / 换号 / 错误信封 / 命名空间） | [`specs/UNIFIED-GATEWAY-ARCH.md`](specs/UNIFIED-GATEWAY-ARCH.md) + [`specs/P11-ARCH.md`](specs/P11-ARCH.md) + [`specs/P12-ARCH.md`](specs/P12-ARCH.md) |
 | 改前端某个页面 | [`specs/PLAN.md`](specs/PLAN.md) 对应 §3.x + 该期 `P*-ARCH.md` |
@@ -31,7 +31,7 @@
 | 新增一个平台 / 产品线 | [`specs/P5-ARCH.md`](specs/P5-ARCH.md) + [`specs/UNIFIED-GATEWAY-ARCH.md`](specs/UNIFIED-GATEWAY-ARCH.md) §11 |
 | 改账号库的读写 / 续期回写 / 软删除 | [`specs/ACCOUNTS-TXN.md`](specs/ACCOUNTS-TXN.md)（**写路径必须进事务**） |
 | 用词拿不准（region / scope / 作用域…） | [`specs/VOCABULARY.md`](specs/VOCABULARY.md)（**冻结，不许自创**） |
-| 想知道某功能当初为什么这么做 | [`specs/DECISIONS.md`](specs/DECISIONS.md)（D1–D57） |
+| 想知道某功能当初为什么这么做 | [`specs/DECISIONS.md`](specs/DECISIONS.md)（D1–D63） |
 | 继续做工程收敛（测试、模块拆分、接口、诊断、发布） | [`specs/PLAN.md §9`](specs/PLAN.md#9-工程收敛实施计划2026-12-09)（E01–E10，已交付；人工发布验收待补） |
 | 加新交互（先原型、后代码） | [`prototype/`](prototype/) → `index.html` 可直接打开 |
 | 查这版改了什么 | [`releases/`](releases/) |
@@ -47,7 +47,7 @@
 | 文档 | 内容 | 状态 |
 |:--|:--|:--|
 | [`PLAN.md`](specs/PLAN.md) | 架构与交互重构总方案 v2.8；§9 工程收敛实施计划（E01–E10，文件、依赖、验收、估算） | 现行 · P0–P16 已落地（P9/P15 于 2026-11-24 下线）；§9 实施完成（E01–E10 已交付；人工发布验收待补） |
-| [`DECISIONS.md`](specs/DECISIONS.md) | 决策清单 D1–D57，逐条有结论 | 现行 · 已拍板 |
+| [`DECISIONS.md`](specs/DECISIONS.md) | 决策清单 D1–D63，逐条有结论 | 现行 · 已拍板 |
 | [`VOCABULARY.md`](specs/VOCABULARY.md) | 词汇表（P0 冻结）。**新代码只许用「新词汇」** | 现行 · 冻结 |
 | [`COVERAGE-REPORT.md`](specs/COVERAGE-REPORT.md) | 原型 112 条行为 vs 真实应用的覆盖度实测 | 现行 · 随原型更新 |
 | [`ACCOUNTS-TXN.md`](specs/ACCOUNTS-TXN.md) | 账号库写事务：并发丢更新 / 跨进程覆盖 / 容错读抹库的收敛与使用纪律 | 现行 · 2026-10-28 落地 |
@@ -86,7 +86,7 @@
 | [`KEY-PERMISSION-UI-DESIGN.md`](specs/KEY-PERMISSION-UI-DESIGN.md) | 密钥访问权限管理（issue #76）：每把 Key 的配额与账号白名单，数据契约见 §6–§8 |
 | [`QODER-PLATFORM.md`](specs/QODER-PLATFORM.md) | Qoder 平台事实与建模决策 |
 | [`QODER-INTEGRATION-PLAN.md`](specs/QODER-INTEGRATION-PLAN.md) | Qoder 集成的模块 / 接口 / 依赖梳理 |
-| [`trae-parity-design.md`](specs/trae-parity-design.md) | Trae / Qoder 对齐 WorkBuddy；§11 账号界面修复；§12 Trae 现有切换可靠性与提示改进（代码已实施，待新版真机验收，2026-12-08） |
+| [`trae-parity-design.md`](specs/trae-parity-design.md) | Trae / Qoder 对齐 WorkBuddy；§11 账号界面修复；§12 Trae 切换可靠性与提示改进（已实施；主路径真机记录和剩余人工验收见 `CLIENTLESS-AUTH-PLAN.md` §2.1） |
 | [`trae-parity-matrix.md`](specs/trae-parity-matrix.md) | Trae 差距矩阵与需求池（带 `文件:行号` 证据） |
 
 ### 专题方案（已落地，保留作设计依据）
@@ -95,7 +95,7 @@
 |:--|:--|:--|
 | [`MODEL-LIMIT-PROBE-PLAN.md`](specs/MODEL-LIMIT-PROBE-PLAN.md) | 账号池 × 模型限流探测的完整方案 | **已落地**（`model_probe.rs` + `probe_start/status/cancel`；Trae 只探测不回填） |
 | [`POOL-PICK-EXCLUDE-PLAN.md`](specs/POOL-PICK-EXCLUDE-PLAN.md) | 账号池选号 Bug + 「排除账号」方案 | **已落地**（2026-10-17；三平台排除入口 + 选号修复） |
-| [`CLIENTLESS-AUTH-PLAN.md`](specs/CLIENTLESS-AUTH-PLAN.md) | 无客户端部署（服务器 / 容器）的登录授权与网关可用性（issue #62）；§2.1 本机凭据重建登录态（A–E 已落地并真机确认：无需登录即可切换、可对话；V4 真实续期待验证） | **已落地**（2026-10-20；仅剩前端组件测试基建）；§2.1 A–E 已落地（真机确认） |
+| [`CLIENTLESS-AUTH-PLAN.md`](specs/CLIENTLESS-AUTH-PLAN.md) | 无客户端部署（issue #62）；§2.1 本机凭据重建登录态，分列已有真机记录、隔离自动验证与剩余人工验收 | **已落地**；§2.1 A–E 已实现，QYJ / LF 重建与 A→B→A 真机通过；引导三项边界、V4 真实自然续期及并发回归待人工验收，保持实验性 |
 
 ---
 

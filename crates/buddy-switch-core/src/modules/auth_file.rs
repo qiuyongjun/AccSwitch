@@ -104,6 +104,10 @@ fn modern_logout_marker_path_for(region: Region) -> PathBuf {
 }
 
 /// 旧版客户端（5.12 及更早）认证文件候选，按平台排列。
+///
+/// Windows **只列 Local**：5.12.3 与 5.13 都只读 `%LOCALAPPDATA%`，5.13 迁移也只从
+/// Local 复制。把 Roaming 列为候选会让「本机只有 Roaming 残留」的机器把切号写进
+/// Roaming —— 客户端读不到目标账号，切号静默失败（评审 P2，2026-12-11）。
 fn legacy_auth_candidates_for(region: Region) -> Vec<PathBuf> {
     let home = crate::modules::config::home_dir();
     let filename = region_spec(region).auth_filename;
@@ -116,14 +120,9 @@ fn legacy_auth_candidates_for(region: Region) -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        vec![
-            home.join(format!(
-                "AppData/Local/CodeBuddyExtension/Data/Public/auth/{filename}"
-            )),
-            home.join(format!(
-                "AppData/Roaming/CodeBuddyExtension/Data/Public/auth/{filename}"
-            )),
-        ]
+        vec![home.join(format!(
+            "AppData/Local/CodeBuddyExtension/Data/Public/auth/{filename}"
+        ))]
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -195,12 +194,29 @@ pub fn read_auth_file() -> Option<Value> {
     read_auth_file_for(Region::Cn)
 }
 
-/// 读取**当前客户端实际使用**的认证文件 JSON；不存在或解析失败返回 None。
+/// 读取**当前客户端实际使用**的认证文件 JSON；不存在、解析失败、或客户端**已登出**
+/// 返回 None。
 ///
 /// 选中哪一份由 [`auth_file_path_for`] 决定；这里**不再逐个候选回退** ——
 /// 5.13 升级后旧文件仍在，回退会造成「读旧文件、写新文件」的分叉，并把旧目录里
 /// 上一个账号的残留登录态当成当前账号。
+///
+/// 登出标记**优先于文件**（评审 P2，2026-12-11）：客户端判定会话失效时写
+/// `<auth 文件名>.logged-out` 并删除认证文件；删除失败 / 文件被回填时两份会同时
+/// 存在。此时文件里的账号已不是客户端的登录态 —— 继续读它会让界面显示「已登录」，
+/// 客户端却停在登录页。
 pub fn read_auth_file_for(region: Region) -> Option<Value> {
+    if path_present(&logout_marker_path_for(region)) {
+        return None;
+    }
+    read_auth_file_raw_for(region)
+}
+
+/// 读取活动认证文件的**原始内容**：只看文件本身，**不看**登出标记。
+///
+/// 只给与「当前登录态」无关的用途（写前合并 `allAccounts`）：写成功后标记会被清掉，
+/// 而合并残缺会把客户端账号列表里的其他账号弄丢。
+fn read_auth_file_raw_for(region: Region) -> Option<Value> {
     let path = auth_file_path_for(region);
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
@@ -376,6 +392,46 @@ pub fn logout_marker_path_for(region: Region) -> PathBuf {
     sidecar_path(auth_file_path_for(region), ".logged-out")
 }
 
+/// 读切换前「已登出」标记的原始内容（不存在 ⇒ `None`）。
+///
+/// 回滚要**原样还原**切换前的标记状态：切号写新登录态会清掉标记（见
+/// [`write_account_to_auth_file_for`]），失败回滚若只把旧认证文件抄回去、却让标记
+/// 保持清除状态，「客户端已登出」就变成了「残留文件被当成已登录」（评审 P2，
+/// 2026-12-11）。文件存在但读不出时返回**空内容**（而非 `None`）：存在性本身就是要
+/// 还原的状态。
+pub fn logout_marker_snapshot_for(region: Region) -> Option<Vec<u8>> {
+    let path = logout_marker_path_for(region);
+    if !path_present(&path) {
+        return None;
+    }
+    Some(std::fs::read(&path).unwrap_or_default())
+}
+
+/// 在已确定的认证路径还原登出标记；失败必须返回，避免回滚误报成功。
+pub(crate) fn restore_logout_marker_at(
+    auth_path: &std::path::Path,
+    snapshot: Option<&[u8]>,
+) -> Result<(), String> {
+    // 回滚可能删除本轮新建的认证文件；重新选路会丢失新版布局的唯一信号。
+    let marker = sidecar_path(auth_path.to_path_buf(), ".logged-out");
+    match snapshot {
+        Some(bytes) => {
+            if let Some(parent) = marker.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("恢复登出标记目录失败: {error}"))?;
+            }
+            std::fs::write(&marker, bytes)
+                .map_err(|error| format!("恢复切换前的登出标记失败: {error}"))?;
+        }
+        None => match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("清除回滚后的登出标记失败: {error}")),
+        },
+    }
+    Ok(())
+}
+
 /// 客户端最近一次登出的归因文件：`<auth 文件名>.logout-origin.json`。
 ///
 /// 内含 `reason`（如 `session_expired`）与 `identity.userId`；自动反向恢复只在
@@ -403,7 +459,9 @@ pub fn write_account_to_auth_file_for(region: Region, acc: &Value) -> Result<(),
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    let existing = read_auth_file_for(region).unwrap_or_else(|| json!({}));
+    // 合并源用**原始内容**：登出标记存在时 `read_auth_file_for` 会返回 None，
+    // 照搬会把 `allAccounts` 清空，客户端账号列表里的其他账号随之丢失。
+    let existing = read_auth_file_raw_for(region).unwrap_or_else(|| json!({}));
     let all_accounts = existing
         .get("allAccounts")
         .cloned()
@@ -942,6 +1000,96 @@ mod tests {
         assert_eq!(read_uid(&modern), "uid-switched");
         assert_eq!(read_uid(&legacy), "uid-stale", "旧目录残留必须原样不动");
         assert!(!marker.exists(), "写入新登录态后必须清掉新版登出标记");
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★ 认证文件与 `.logged-out` 标记**同时存在**：客户端已登出，读取必须为 None
+    /// （评审 P2，2026-12-11）。
+    ///
+    /// 可证伪：把 `read_auth_file_for` 里的登出标记判断去掉 ⇒ 前三条断言红 ——
+    /// 界面显示「已登录」，客户端却停在登录页。
+    #[test]
+    fn logout_marker_wins_over_a_residual_auth_file() {
+        let (home, guard) = temp_home("logged-out-residual");
+        let modern = modern_auth_file_path_for(Region::Cn);
+        let marker = modern.with_file_name("workbuddy-desktop.info.logged-out");
+        let original_accounts = json!([
+            {"uid": "uid-stale", "nickname": "原账号", "custom": {"pinned": true}},
+            {"uid": "uid-other-a", "nickname": "其他账号甲", "custom": {"group": "work"}},
+            {"uid": "uid-other-b", "nickname": "其他账号乙", "custom": {"group": "personal"}},
+            {"uid": "uid-switched", "nickname": "目标账号旧名称"},
+        ]);
+        let mut residual = auth_doc("uid-stale");
+        residual["allAccounts"] = original_accounts.clone();
+        write_json(&modern, &residual);
+        write_json(&marker, &json!({"reason": "session_expired"}));
+
+        assert!(
+            read_auth_file_for(Region::Cn).is_none(),
+            "登出标记存在时，残留认证文件不得当作当前登录态"
+        );
+        assert!(
+            crate::modules::session::current_user_uid_for(Region::Cn).is_none(),
+            "界面不得把已登出的残留账号显示成当前账号"
+        );
+        assert!(
+            import_from_auth_file_for(Region::Cn).is_none(),
+            "已登出时没有可导入的当前登录态"
+        );
+
+        // 切号仍要能写入并清掉标记：合并源是原始内容，不因标记把账号列表清空。
+        write_account_to_auth_file_for(Region::Cn, &switchable_account("uid-switched"))
+            .expect("应写入新版路径");
+        assert_eq!(read_uid(&modern), "uid-switched");
+        assert!(!marker.exists(), "写入新登录态后必须清掉登出标记");
+        let written = read_auth_file_for(Region::Cn).expect("清除标记后应能读到新登录态");
+        let all = written["allAccounts"].as_array().expect("账号列表应保留");
+        assert_eq!(all.len(), 4, "其他账号应保留，目标账号不得重复");
+        assert_eq!(
+            &all[..3],
+            &original_accounts.as_array().unwrap()[..3],
+            "原账号和其他两个账号的完整资料必须原样保留"
+        );
+        assert_eq!(all[3]["uid"], "uid-switched");
+        assert_eq!(all[3]["nickname"], "切换目标", "目标账号应更新资料");
+        assert_eq!(
+            written["accounts"], written["allAccounts"],
+            "客户端的两个账号列表字段必须同步"
+        );
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★ Windows：只有 Roaming 残留、Local 不存在时，写侧仍必须是 Local
+    /// （5.12.3 / 5.13 都只读 Local；评审 P2，2026-12-11）。
+    ///
+    /// 可证伪：把 Roaming 放回旧版候选表 ⇒ 路径断言与写入断言同时红 —— 切号写进
+    /// 客户端不读的文件，界面报成功、客户端仍是旧账号。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn roaming_residual_never_becomes_the_auth_write_target() {
+        let (home, guard) = temp_home("roaming-only");
+        let filename = region_spec(Region::Cn).auth_filename;
+        let roaming = home.join(format!(
+            "AppData/Roaming/CodeBuddyExtension/Data/Public/auth/{filename}"
+        ));
+        let local = home.join(format!(
+            "AppData/Local/CodeBuddyExtension/Data/Public/auth/{filename}"
+        ));
+        write_json(&roaming, &auth_doc("uid-roaming"));
+
+        assert_eq!(auth_file_path_for(Region::Cn), local, "写侧必须是 Local");
+        write_account_to_auth_file_for(Region::Cn, &switchable_account("uid-switched"))
+            .expect("应写入 Local");
+        assert_eq!(read_uid(&local), "uid-switched");
+        assert_eq!(
+            read_uid(&roaming),
+            "uid-roaming",
+            "Roaming 残留必须原样不动"
+        );
 
         drop(guard);
         let _ = std::fs::remove_dir_all(&home);

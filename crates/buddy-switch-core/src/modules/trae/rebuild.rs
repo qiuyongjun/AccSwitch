@@ -594,28 +594,46 @@ mod tests {
         }
     }
 
-    /// 设备条目可用性：同 deviceId 下空值 / 解不开的条目必须被跳过（评审 P2，2026-12-11 复核）。
+    /// 设备条目可用性：同 deviceId 下空值 / 解不开 / **缺私钥**的条目必须被跳过
+    /// （评审 P2，2026-12-11 复核）。
     ///
-    /// 可证伪：把 `usable_device_entry` 退回「只看键前缀」⇒ 后两条断言红，坏材料会进槽位。
+    /// 可证伪：把 `usable_device_entry` 退回「能解开就算可用」⇒ 缺私钥断言与
+    /// 「跳过首条」断言红，槽位会拿到「写得进、下次续期签不了」的设备材料。
     #[test]
-    fn device_entry_requires_a_decryptable_envelope() {
+    fn device_entry_requires_a_signable_credential() {
+        let variant = TraeVariant::TraeMerged;
         let key = format!("{}dev-1", crate::modules::trae::icube::ICUBE_DC_PREFIX);
-        assert!(usable_device_entry(
-            &key,
-            &serde_json::json!(
-                crate::modules::trae::icube::test_support::synthetic_device_envelope()
-            )
-        ));
+        let envelope = serde_json::json!(
+            crate::modules::trae::icube::test_support::synthetic_device_envelope()
+        );
+        assert!(usable_device_entry(variant, &key, &envelope));
         assert!(
-            !usable_device_entry(&key, &Value::Null),
+            !usable_device_entry(variant, &key, &Value::Null),
             "空值不得当作可用设备"
         );
         assert!(
-            !usable_device_entry(&key, &serde_json::json!("not-a-valid-envelope")),
+            !usable_device_entry(variant, &key, &serde_json::json!("not-a-valid-envelope")),
             "解不开的信封不得当作可用设备"
         );
+        // 能解开、但明文只剩公钥：exchange 会去别的目录取钥，槽位却无法用它签名。
+        let public_only = serde_json::json!(crate::modules::trae::icube::tc_encrypt(
+            r#"{"publicKeyPEM":"-----BEGIN PUBLIC KEY-----"}"#,
+            crate::modules::trae::icube::TcMode::Aes,
+        )
+        .expect("合成信封加密失败"));
         assert!(
-            !usable_device_entry("iCubeAuthInfo://other", &serde_json::json!("x")),
+            !usable_device_entry(variant, &key, &public_only),
+            "缺私钥的条目不得当作可用设备"
+        );
+        // P2 现场：同一 deviceId 首条可解密但缺私钥、次条完整 —— 挑选必须落到次条。
+        let entries = [(key.clone(), public_only), (key.clone(), envelope)];
+        let picked = entries
+            .iter()
+            .find(|(key, value)| usable_device_entry(variant, key, value))
+            .expect("必须挑到完整可签名的那一条");
+        assert_eq!(picked.0, key, "被挑中的应是同 deviceId 的可用条目");
+        assert!(
+            !usable_device_entry(variant, "iCubeAuthInfo://other", &serde_json::json!("x")),
             "非 icube-dc 键不是设备条目"
         );
     }
@@ -1529,10 +1547,10 @@ async fn materialize_snapshot_gated(variant: TraeVariant, uid: &str) -> Result<V
     let local_devices = local_device_entries(variant, &real_dir, &real_object);
     if !local_devices
         .iter()
-        .any(|(key, value, _)| usable_device_entry(key, value))
+        .any(|(key, value, _)| usable_device_entry(variant, key, value))
     {
         return Err(
-            "本机没有可用的设备身份（icube-dc 为空或解不开）：重建后无法续期，请先启动一次客户端"
+            "本机没有可用的设备身份（icube-dc 为空、解不开或缺少私钥）：重建后无法续期，请先启动一次客户端"
                 .into(),
         );
     }
@@ -1558,15 +1576,17 @@ async fn materialize_snapshot_gated(variant: TraeVariant, uid: &str) -> Result<V
     let carried_device: Vec<(String, Value)> = match exchanged.device_id.as_deref() {
         Some(used) => {
             let wanted = format!("{}{used}", super::icube::ICUBE_DC_PREFIX);
-            // 同一 deviceId 可能有多条（不同候选目录 / 空值残留）：exchange 的
-            // `device_secret_by_device_id` 会跳过不可用的条目继续找，这里必须挑
-            // **能解开的那一条**，否则槽位会拿到坏设备材料（评审 P2，2026-12-11 复核）。
+            // 同一 deviceId 可能有多条（不同候选目录 / 空值残留）：exchange 按
+            // **活跃度**顺序取钥，成功签名的那一条必定完整可解析；而本表把
+            // **写侧目录**排在最前 —— 首条可能只是「能解开」（exchange 根本没用它）。
+            // 因此这里必须按**完整可用性**挑选，否则槽位会搬进写侧目录里缺私钥的
+            // 同 ID 条目：「写得进、客户端下次续期签不了」（评审 P2，2026-12-11 复核）。
             let (key, value, _) = local_devices
                 .iter()
-                .find(|(key, value, _)| key == &wanted && usable_device_entry(key, value))
+                .find(|(key, value, _)| key == &wanted && usable_device_entry(variant, key, value))
                 .ok_or_else(|| {
                     format!(
-                        "本次续期使用的设备（{}）在本机候选目录里没有可用条目（空值或解不开），无法构造可续期的槽位",
+                        "本次续期使用的设备（{}）在本机候选目录里没有完整可签名的条目（空值、解不开或缺私钥），无法构造可续期的槽位",
                         super::store::mask(used)
                     )
                 })?;
@@ -1578,14 +1598,14 @@ async fn materialize_snapshot_gated(variant: TraeVariant, uid: &str) -> Result<V
             let mut fallback: Vec<(String, Value)> = local_devices
                 .iter()
                 .filter(|(key, value, dir)| {
-                    dir.as_path() == real_dir.as_path() && usable_device_entry(key, value)
+                    dir.as_path() == real_dir.as_path() && usable_device_entry(variant, key, value)
                 })
                 .map(|(key, value, _)| (key.clone(), value.clone()))
                 .collect();
             if fallback.is_empty() {
                 if let Some((key, value, _)) = local_devices
                     .iter()
-                    .find(|(key, value, _)| usable_device_entry(key, value))
+                    .find(|(key, value, _)| usable_device_entry(variant, key, value))
                 {
                     fallback.push((key.clone(), value.clone()));
                 }
@@ -1687,14 +1707,14 @@ async fn materialize_snapshot_gated(variant: TraeVariant, uid: &str) -> Result<V
     written.insert("iCubeNativeAppStartSetup".to_string(), Value::Bool(true));
 
     // ⑧' 写盘前复核设备一致性（评审 P2，2026-12-11）：槽位里的设备必须就是本次续期
-    //     实际签名的那一台，且条目本身**可用**（非空、能解开）—— 只看 ID 拦不住
-    //     同 ID 的坏条目。不一致的槽位「能建成功」，却在客户端下一次续期时才暴露
-    //     （20403/20405），所以宁可在这里中止。
+    //     实际签名的那一台，且条目本身**可用**（非空、能解开、含私钥）—— 只看 ID 或
+    //     只看「能解开」都拦不住同 ID 的缺私钥条目。不一致的槽位「能建成功」，却在
+    //     客户端下一次续期时才暴露（20403/20405），所以宁可在这里中止。
     if let Some(used) = exchanged.device_id.as_deref() {
         let wanted = format!("{}{used}", super::icube::ICUBE_DC_PREFIX);
         if !written
             .get(&wanted)
-            .is_some_and(|value| usable_device_entry(&wanted, value))
+            .is_some_and(|value| usable_device_entry(variant, &wanted, value))
         {
             return Err(format!(
                 "写盘前复核失败：槽位缺少本次续期实际使用设备（{}）的可用条目，已中止",
@@ -1776,16 +1796,14 @@ fn local_device_entries(
     out
 }
 
-/// 设备条目能否用于续期签名：`icube-dc` 键 + 能解开的字符串信封。
+/// 设备条目能否用于续期签名：`icube-dc` 键 + 能解开 + 明文含完整设备凭据。
 ///
-/// exchange 的 `device_secret_by_device_id` 遇到空值 / 解不开的条目会**跳过**继续找
-/// 下一条；重建槽位必须按同一可用性挑选，否则同一 deviceId 下先遇到坏条目就会把它
-/// 搬进槽位 —— 写盘检查若只看 ID 也拦不住（评审 P2，2026-12-11 复核）。
-fn usable_device_entry(key: &str, value: &Value) -> bool {
-    key.starts_with(super::icube::ICUBE_DC_PREFIX)
-        && value.as_str().is_some_and(|envelope| {
-            super::icube::tc_decrypt(envelope, super::icube::TcMode::Aes).is_ok()
-        })
+/// 判据直接复用 [`super::icube::device_entry_is_signable`]（与 exchange 取钥同一套
+/// 解析），**不**在这里另写「能解开就算可用」：同一 `deviceId` 下写侧目录的条目可能
+/// 只剩公钥，而 exchange 按活跃度取到的是另一目录里带私钥的那条 —— 只看「能解开」
+/// 会把缺私钥的条目搬进槽位，写盘检查也拦不住（评审 P2，2026-12-11 复核）。
+fn usable_device_entry(variant: TraeVariant, key: &str, value: &Value) -> bool {
+    super::icube::device_entry_is_signable(variant, key, value)
 }
 
 /// 轮换后的凭据是否允许写回账号库。

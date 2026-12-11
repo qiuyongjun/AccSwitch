@@ -167,6 +167,10 @@ fn switch_account_cross_inner(
         .unwrap_or_default()
         .to_string();
     op.stage("backup_auth");
+    // 读不到时按存在处理，避免把备份失败误当成原本未登录而删除旧文件。
+    let pre_switch_auth_present = auth_file::auth_file_path_for(region)
+        .try_exists()
+        .unwrap_or(true);
     let backup = auth_file::backup_auth_file_for(region);
 
     /* ★ 关闭客户端是**写入前置条件**，与「要不要重开」无关（2026-12-07 评审 P1）：
@@ -190,6 +194,10 @@ fn switch_account_cross_inner(
             copy_session_ids,
         );
     }
+    // ★ 记下切换前的「已登出」状态：写新登录态会清掉 `.logged-out`，失败回滚必须
+    //   原样还原。只抄回旧认证文件、却把标记删掉，会把「客户端已登出」变成
+    //   「残留文件被当成已登录」（评审 P2，2026-12-11）。
+    let pre_switch_marker = auth_file::logout_marker_snapshot_for(region);
     progress("正在写入认证文件…");
     op.stage("write_auth");
     auth_file::write_account_to_auth_file_for(region, &acc)?;
@@ -211,7 +219,12 @@ fn switch_account_cross_inner(
             let original_uid = backup_account_uid(backup.as_deref());
             let close = (process.close)(region);
             let rollback = match &close {
-                Ok(()) => rollback_auth_file(region, backup.as_deref()),
+                Ok(()) => rollback_auth_file(
+                    region,
+                    backup.as_deref(),
+                    pre_switch_auth_present,
+                    pre_switch_marker.as_deref(),
+                ),
                 Err(close_error) => Err(format!(
                     "无法关闭客户端（{close_error}），未回写切换前的认证文件"
                 )),
@@ -223,7 +236,7 @@ fn switch_account_cross_inner(
                 None
             };
             let verify_rollback = match (&rollback, &relaunch, original_uid.as_deref()) {
-                (Ok(()), None, Some(uid)) if !uid.is_empty() => {
+                (Ok(()), None, Some(uid)) if !uid.is_empty() && pre_switch_marker.is_none() => {
                     verify_client_session(region, uid, relaunch_at).err()
                 }
                 _ => None,
@@ -231,6 +244,9 @@ fn switch_account_cross_inner(
             let mut message = error;
             match (rollback, relaunch) {
                 (Ok(()), None) => match verify_rollback {
+                    None if pre_switch_marker.is_some() => {
+                        message.push_str("；已关闭客户端、恢复切换前的「已登出」状态并重新启动")
+                    }
                     None => message.push_str("；已关闭客户端、恢复切换前的登录态并重新启动"),
                     Some(verify_error) => message.push_str(&format!(
                         "；已恢复切换前的认证文件并重新启动，但客户端未回到原账号：{verify_error}"
@@ -255,7 +271,12 @@ fn switch_account_cross_inner(
             let original_uid = backup_account_uid(backup.as_deref());
             let close = (process.close)(region);
             let rollback = match &close {
-                Ok(()) => rollback_auth_file(region, backup.as_deref()),
+                Ok(()) => rollback_auth_file(
+                    region,
+                    backup.as_deref(),
+                    pre_switch_auth_present,
+                    pre_switch_marker.as_deref(),
+                ),
                 Err(error) => Err(format!("无法关闭客户端（{error}），未回写切换前的认证文件")),
             };
             let relaunch_at = std::time::SystemTime::now();
@@ -265,8 +286,9 @@ fn switch_account_cross_inner(
                 None
             };
             // 复核「原账号确实回来了」：认证文件 uid 与切换前一致，且没有新的登出标记。
+            // 切换前本来就是「已登出」时没有原账号可复核，跳过（状态已按标记还原）。
             let verify_rollback = match (&rollback, &relaunch, original_uid.as_deref()) {
-                (Ok(()), None, Some(uid)) if !uid.is_empty() => {
+                (Ok(()), None, Some(uid)) if !uid.is_empty() && pre_switch_marker.is_none() => {
                     verify_client_session(region, uid, relaunch_at).err()
                 }
                 _ => None,
@@ -274,6 +296,9 @@ fn switch_account_cross_inner(
             let mut message = format!("切换后客户端未能保持登录（{reason}）");
             match (rollback, relaunch) {
                 (Ok(()), None) => match verify_rollback {
+                    None if pre_switch_marker.is_some() => {
+                        message.push_str("；已关闭客户端、恢复切换前的「已登出」状态并重新启动")
+                    }
                     None => message.push_str("；已关闭客户端、恢复切换前的登录态并重新启动"),
                     Some(verify_error) => message.push_str(&format!(
                         "；已恢复切换前的认证文件并重新启动，但客户端未回到原账号：{verify_error}"
@@ -300,14 +325,32 @@ fn switch_account_cross_inner(
     Ok(result)
 }
 
-/// 认证文件回滚：把切换前备份复制回去，并清掉「已登出」标记。
-fn rollback_auth_file(region: Region, backup: Option<&std::path::Path>) -> Result<(), String> {
-    let Some(backup) = backup else {
-        return Err("没有可用的切换前认证文件备份".to_string());
-    };
+/// 回滚认证文件及登出标记；原文件不存在时撤销新文件，备份失败时保留现状并报错。
+///
+/// 标记不能无条件清掉（评审 P2，2026-12-11）：切换前客户端已登出时，备份里只有
+/// 残留认证文件，清掉标记会让「已登出」变回「残留文件 = 已登录」。`snapshot` 由
+/// [`auth_file::logout_marker_snapshot_for`] 在写入前取得。
+fn rollback_auth_file(
+    region: Region,
+    backup: Option<&std::path::Path>,
+    pre_switch_auth_present: bool,
+    pre_switch_marker: Option<&[u8]>,
+) -> Result<(), String> {
     let path = auth_file::auth_file_path_for(region);
-    std::fs::copy(backup, &path).map_err(|error| format!("恢复认证文件失败: {error}"))?;
-    let _ = std::fs::remove_file(auth_file::logout_marker_path_for(region));
+    match backup {
+        Some(backup) => {
+            std::fs::copy(backup, &path).map_err(|error| format!("恢复认证文件失败: {error}"))?;
+        }
+        None if pre_switch_auth_present => {
+            return Err("没有可用的切换前认证文件备份".to_string());
+        }
+        None => match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("删除本轮新建的认证文件失败: {error}")),
+        },
+    }
+    auth_file::restore_logout_marker_at(&path, pre_switch_marker)?;
     Ok(())
 }
 
@@ -370,6 +413,7 @@ mod tests {
     static CLOSE_CALLS: AtomicUsize = AtomicUsize::new(0);
     static LAUNCH_CALLS: AtomicUsize = AtomicUsize::new(0);
     static CLOSE_FAILS: AtomicBool = AtomicBool::new(false);
+    static LAUNCH_FAILS: AtomicBool = AtomicBool::new(false);
     static AUTH_AT_CLOSE: Mutex<Option<String>> = Mutex::new(None);
 
     const OLD_AUTH: &str = r#"{"account":{"uid":"uid-old"},"auth":{"accessToken":"TOKEN_OLD","domain":"www.codebuddy.cn"},"marker":"OLD"}"#;
@@ -447,6 +491,7 @@ mod tests {
         CLOSE_CALLS.store(0, Ordering::SeqCst);
         LAUNCH_CALLS.store(0, Ordering::SeqCst);
         CLOSE_FAILS.store(false, Ordering::SeqCst);
+        LAUNCH_FAILS.store(false, Ordering::SeqCst);
         *AUTH_AT_CLOSE.lock().unwrap() = None;
     }
 
@@ -461,8 +506,13 @@ mod tests {
         Ok(())
     }
 
+    /// 假启动：「失败一次」语义 —— 回滚会再拉起一次，第二次成功才能走到
+    /// 「恢复切换前的登录态并重新启动」这一档文案。
     fn fake_launch(_region: Region, _progress: Option<&dyn Fn(&str)>) -> Result<(), String> {
         LAUNCH_CALLS.fetch_add(1, Ordering::SeqCst);
+        if LAUNCH_FAILS.swap(false, Ordering::SeqCst) {
+            return Err("模拟启动失败".to_string());
+        }
         Ok(())
     }
 
@@ -551,6 +601,123 @@ mod tests {
             LAUNCH_CALLS.load(Ordering::SeqCst),
             0,
             "失败路径不得拉起客户端"
+        );
+    }
+
+    /// ★ 切换前客户端是「已登出」（残留认证文件 + `.logged-out`）时，失败回滚必须
+    /// 还原**登出状态**，而不是只抄回文件、把标记删掉（那会变成「残留文件 = 已登录」；
+    /// 评审 P2，2026-12-11）。
+    ///
+    /// 可证伪：回滚里恢复成无条件 `remove_file(marker)` ⇒ 标记断言红，且错误文案
+    /// 会谎称「恢复切换前的登录态」。
+    #[test]
+    fn rollback_restores_the_pre_switch_logged_out_marker() {
+        let home = IsolatedHome::new("rollback-logged-out");
+        seed_fixture(home.path());
+        reset_recording();
+        let marker = auth_file::logout_marker_path_for(Region::Cn);
+        let marker_bytes = br#"{"reason":"user_logout"}"#;
+        std::fs::write(&marker, marker_bytes).expect("写入切换前的登出标记");
+        LAUNCH_FAILS.store(true, Ordering::SeqCst);
+
+        let error = switch_account_cross_with_process(
+            &fake_ops(),
+            Region::Cn,
+            Region::Cn,
+            None,
+            "acc-1",
+            true,
+            &[],
+        )
+        .expect_err("启动失败时切换必须失败");
+        assert!(
+            error.contains("模拟启动失败"),
+            "错误应透传启动失败: {error}"
+        );
+        assert!(
+            error.contains("已登出"),
+            "切换前就是已登出状态时，文案必须照实说: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(auth_file::auth_file_path_for(Region::Cn)).unwrap(),
+            OLD_AUTH,
+            "认证文件必须回到切换前内容"
+        );
+        assert_eq!(
+            std::fs::read(&marker).expect("回滚必须恢复登出标记"),
+            marker_bytes,
+            "登出标记必须原样还原（内容含客户端写入的 reason）"
+        );
+    }
+
+    /// 标记恢复失败时，回滚不得把仅恢复认证文件报成已恢复原状态。
+    #[test]
+    fn rollback_reports_a_logout_marker_restore_failure() {
+        let home = IsolatedHome::new("rollback-marker-failure");
+        seed_fixture(home.path());
+        let backup = home.path().join("auth-before-switch.info");
+        std::fs::write(&backup, OLD_AUTH).expect("写入切换前备份");
+        let marker = auth_file::logout_marker_path_for(Region::Cn);
+        std::fs::create_dir(&marker).expect("用目录模拟无法写入的登出标记");
+
+        let error = rollback_auth_file(Region::Cn, Some(&backup), true, Some(b"logged-out"))
+            .expect_err("标记无法恢复时回滚必须失败");
+        assert!(error.contains("恢复切换前的登出标记失败"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(auth_file::auth_file_path_for(Region::Cn)).unwrap(),
+            OLD_AUTH,
+            "认证文件已恢复也不能掩盖标记恢复失败"
+        );
+    }
+
+    /// 原本只有新版登出标记时，失败回滚应删掉本轮认证文件并在原目录还原标记。
+    #[test]
+    fn rollback_restores_logged_out_state_without_an_auth_backup() {
+        let home = IsolatedHome::new("rollback-without-auth");
+        seed_fixture(home.path());
+        reset_recording();
+        let auth = home.path().join(".workbuddy/auth/workbuddy-desktop.info");
+        let marker = auth.with_file_name("workbuddy-desktop.info.logged-out");
+        std::fs::create_dir_all(marker.parent().unwrap()).expect("创建新版认证目录");
+        let marker_bytes = b"original-logout-token";
+        std::fs::write(&marker, marker_bytes).expect("写入切换前的登出标记");
+        assert!(!auth.exists(), "切换前没有新版认证文件");
+        LAUNCH_FAILS.store(true, Ordering::SeqCst);
+
+        let error = switch_account_cross_with_process(
+            &fake_ops(),
+            Region::Cn,
+            Region::Cn,
+            None,
+            "acc-1",
+            true,
+            &[],
+        )
+        .expect_err("启动失败时切换必须失败");
+        assert!(error.contains("恢复切换前的「已登出」状态"), "{error}");
+        assert!(!auth.exists(), "本轮新建的认证文件应被撤销");
+        assert_eq!(
+            std::fs::read(&marker).expect("标记应在新版目录原样恢复"),
+            marker_bytes
+        );
+        assert_eq!(auth_file::auth_file_path_for(Region::Cn), auth);
+        assert!(auth_file::read_auth_file_for(Region::Cn).is_none());
+    }
+
+    /// 原文件存在但备份失败时，回滚不能把它当成原本未登录而删除。
+    #[test]
+    fn rollback_keeps_auth_when_existing_file_has_no_backup() {
+        let home = IsolatedHome::new("rollback-missing-backup");
+        seed_fixture(home.path());
+        let auth = auth_file::auth_file_path_for(Region::Cn);
+
+        let error = rollback_auth_file(Region::Cn, None, true, Some(b"logged-out"))
+            .expect_err("原文件存在但没有备份时回滚必须报错");
+        assert!(error.contains("没有可用的切换前认证文件备份"), "{error}");
+        assert_eq!(std::fs::read_to_string(&auth).unwrap(), OLD_AUTH);
+        assert!(
+            !auth_file::logout_marker_path_for(Region::Cn).exists(),
+            "不能恢复认证文件时，标记也不得冒充已回滚"
         );
     }
 
