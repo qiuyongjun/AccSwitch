@@ -847,12 +847,18 @@ pub(crate) fn cloudide_auth_info_from_dir(
 ///
 /// - 所有候选目录里**一条 `icube-dc` 都没有** ⇒ [`IcubeError::DeviceIdentityMissing`]；
 /// - 有若干条、但**没有一条**绑定请求的 `deviceId` ⇒ [`IcubeError::DeviceIdentityMismatch`]
-///   （载荷列出本机有的那些 id 的**脱敏**值，便于用户判断是不是换过设备）。
+///   （载荷列出本机有的那些 id 的**脱敏**值，便于用户判断是不是换过设备）；
+/// - 绑定请求 `deviceId` 的条目存在、但**都不可用**（空值 / 解不开 / 缺私钥 / 绑定不符）⇒
+///   返回最后一条的真实错误。**同 id 的坏条目不会挡住后面候选里的完整条目**
+///   （评审 P2，2026-12-11：TraeWork 遗留程序位里同 id 的坏条目曾让重建失败）。
 pub(crate) fn device_secret_by_device_id(
     variant: TraeVariant,
     device_id: &str,
 ) -> Result<DeviceSecret, IcubeError> {
     let mut others: Vec<String> = Vec::new();
+    // 同一 deviceId 可能在不同候选目录各有一条；首条损坏不代表本机没有可用材料，
+    // 必须继续扫后面的候选才能下结论。
+    let mut damaged: Option<IcubeError> = None;
     for dir in platform::data_dirs_by_activity_for(variant) {
         let Ok(snapshot) = load_storage_from_dir(&dir, variant) else {
             continue;
@@ -866,29 +872,39 @@ pub(crate) fn device_secret_by_device_id(
                 others.push(found_id.to_string());
                 continue;
             }
-            let Some(b64) = value.as_str() else {
-                continue;
-            };
-            let plain = tc_decrypt(b64, TcMode::Aes)?;
-            let secret = secret_from_plain(
-                &plain,
-                variant,
-                found_id,
-                &snapshot.machine_id,
-                &snapshot.app_version,
-                &snapshot.source_app,
-            )?;
-            // ★ 断言：解出的凭证必须确实绑定请求的 deviceId。不匹配**不得**返回 ——
-            //   否则「绑定错了设备」会静默用错私钥（见函数文档）。
-            if secret.credential.device_id != device_id {
-                return Err(IcubeError::DeviceIdentityMismatch(format!(
-                    "请求 {}，条目绑定 {}",
-                    store::mask(device_id),
-                    store::mask(&secret.credential.device_id)
-                )));
+            let attempt = value
+                .as_str()
+                .ok_or_else(|| IcubeError::DecryptFailed("条目不是字符串信封".into()))
+                .and_then(|b64| tc_decrypt(b64, TcMode::Aes))
+                .and_then(|plain| {
+                    secret_from_plain(
+                        &plain,
+                        variant,
+                        found_id,
+                        &snapshot.machine_id,
+                        &snapshot.app_version,
+                        &snapshot.source_app,
+                    )
+                });
+            match attempt {
+                // ★ 断言：解出的凭证必须确实绑定请求的 deviceId。不匹配**不得**返回 ——
+                //   否则「绑定错了设备」会静默用错私钥（见函数文档）。坏条目继续找下一条。
+                Ok(secret) if secret.credential.device_id == device_id => return Ok(secret),
+                Ok(secret) => {
+                    damaged = Some(IcubeError::DeviceIdentityMismatch(format!(
+                        "请求 {}，条目绑定 {}",
+                        store::mask(device_id),
+                        store::mask(&secret.credential.device_id)
+                    )));
+                }
+                Err(error) => damaged = Some(error),
             }
-            return Ok(secret);
         }
+    }
+    // 有条目但全不可用：抛出最后一条的真实原因（解不开 / 缺私钥），
+    // 报成「缺失」会把用户引向重新登录，而这里更轻的下一步是让客户端刷新一次凭证。
+    if let Some(error) = damaged {
+        return Err(error);
     }
     if others.is_empty() {
         Err(IcubeError::DeviceIdentityMissing)
@@ -905,19 +921,59 @@ pub(crate) fn device_secret_by_device_id(
     }
 }
 
-/// 按**变体**取设备身份 + 凭证（refresh 的回落入参：无绑定时用「当前目录那一条」）。
+/// 按**变体**取设备身份 + 凭证（refresh 的回落入参：无绑定时用「首个可用条目」）。
+///
+/// 旧 TraeWork 可能同时存在多个候选目录：首个（最近活跃）目录的 `storage.json`
+/// 可能损坏，而另一个目录里仍有完整设备材料。这里按活跃度**逐个候选尝试**，
+/// 首个能解出完整身份 + 私钥的条目即返回（评审 P2，2026-12-11）；
+/// 只有全部候选都不可用时才报错，错误语义与单目录版本保持一致：
+/// 有条目但都坏 ⇒ 最后一条的真实原因；能读但没有任何 `icube-dc` ⇒ `KeyMissing`。
 pub(crate) fn device_secret_for(variant: TraeVariant) -> Result<DeviceSecret, IcubeError> {
-    let snapshot = load_storage(variant)?;
-    let (device_id, b64) = find_icube_dc_entry(&snapshot.object)?;
-    let plain = tc_decrypt(&b64, TcMode::Aes)?;
-    secret_from_plain(
-        &plain,
-        variant,
-        &device_id,
-        &snapshot.machine_id,
-        &snapshot.app_version,
-        &snapshot.source_app,
-    )
+    let mut last_load_error: Option<IcubeError> = None;
+    let mut last_damage: Option<IcubeError> = None;
+    let mut any_dir_readable = false;
+    for dir in platform::data_dirs_by_activity_for(variant) {
+        let snapshot = match load_storage_from_dir(&dir, variant) {
+            Ok(snapshot) => {
+                any_dir_readable = true;
+                snapshot
+            }
+            Err(error) => {
+                last_load_error = Some(error);
+                continue;
+            }
+        };
+        for (key, value) in &snapshot.object {
+            let Some(found_id) = key.strip_prefix(ICUBE_DC_PREFIX) else {
+                continue;
+            };
+            let attempt = value
+                .as_str()
+                .ok_or_else(|| IcubeError::DecryptFailed("条目不是字符串信封".into()))
+                .and_then(|b64| tc_decrypt(b64, TcMode::Aes))
+                .and_then(|plain| {
+                    secret_from_plain(
+                        &plain,
+                        variant,
+                        found_id,
+                        &snapshot.machine_id,
+                        &snapshot.app_version,
+                        &snapshot.source_app,
+                    )
+                });
+            match attempt {
+                Ok(secret) => return Ok(secret),
+                Err(error) => last_damage = Some(error),
+            }
+        }
+    }
+    if let Some(error) = last_damage {
+        return Err(error);
+    }
+    if any_dir_readable {
+        return Err(IcubeError::KeyMissing);
+    }
+    Err(last_load_error.unwrap_or(IcubeError::DeviceIdentityMissing))
 }
 
 /// 一条 `icube-dc` 条目是否**能拿去续期签名**：键绑定 `<deviceId>`、信封能解开、
@@ -2217,6 +2273,126 @@ mod tests {
         let error = device_secret_by_device_id(variant, "99998888777766665")
             .expect_err("没有任何 icube-dc 条目时必须报缺失");
         assert_eq!(error.kind(), "deviceIdentityMissing");
+    }
+
+    /// 往候选目录写一条**指定 deviceId** 的 `icube-dc` 条目（同一 id 可跨目录重复）。
+    #[cfg(windows)]
+    fn write_shared_device_entry(
+        appdata: &std::path::Path,
+        name: &str,
+        device_id: &str,
+        envelope: &str,
+        active: bool,
+    ) -> std::path::PathBuf {
+        let storage_dir = appdata.join(name).join("User").join("globalStorage");
+        std::fs::create_dir_all(&storage_dir).expect("fixture 目录应能创建");
+        let mut storage = serde_json::Map::new();
+        storage.insert(
+            format!("{ICUBE_DC_PREFIX}{device_id}"),
+            serde_json::json!(envelope),
+        );
+        let file = storage_dir.join("storage.json");
+        std::fs::write(
+            &file,
+            serde_json::to_vec_pretty(&Value::Object(storage)).unwrap(),
+        )
+        .expect("fixture storage.json 应能写入");
+        pin_activity(&file, if active { 0 } else { 24 });
+        file
+    }
+
+    /// ★【评审 P2，2026-12-11】同一 deviceId 在多个候选目录各有一条：首位（活跃）
+    /// 那条损坏时**必须继续扫**，用后面候选里的完整条目成功返回。
+    ///
+    /// 反例（改坏会红）：在损坏条目处 `?` 提前返回 ⇒ 即便本机有可用材料，重建仍失败。
+    #[cfg(windows)]
+    #[test]
+    fn device_secret_by_device_id_skips_a_damaged_entry_of_the_same_id() {
+        let env = TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let names = crate::modules::trae::platform::data_dir_names_for(variant);
+        assert_eq!(names.len(), 2, "TraeWork 需要两个候选目录");
+        let shared = "22929298067000001";
+        // 首位活跃但信封损坏；次位不活跃但完整。
+        write_shared_device_entry(&env.appdata(), names[0], shared, "corrupted-envelope", true);
+        write_shared_device_entry(
+            &env.appdata(),
+            names[1],
+            shared,
+            &synthetic_device_envelope(),
+            false,
+        );
+
+        let secret = device_secret_by_device_id(variant, shared)
+            .expect("同 id 的损坏条目不得挡住后面候选里的完整条目");
+        assert_eq!(secret.credential.device_id, shared);
+        assert_eq!(
+            secret.credential.source_app, names[1],
+            "必须用完整的那条（次位），而不是提前失败"
+        );
+        assert!(secret.credential.private_key_pem.contains("BEGIN"));
+    }
+
+    /// 绑定请求 deviceId 的条目**全部**不可用 ⇒ 报真实原因（解不开），不报「缺失」。
+    ///
+    /// 两者对用户是不同动作：缺失 ⇒ 重新登录 / 重新授权；解不开 ⇒ 让客户端刷新一次凭证。
+    #[cfg(windows)]
+    #[test]
+    fn device_secret_by_device_id_reports_the_damage_when_no_entry_is_usable() {
+        let env = TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let names = crate::modules::trae::platform::data_dir_names_for(variant);
+        let shared = "22929298067000002";
+        for (index, name) in names.iter().enumerate() {
+            write_shared_device_entry(
+                &env.appdata(),
+                name,
+                shared,
+                "corrupted-envelope",
+                index == 0,
+            );
+        }
+
+        let error = device_secret_by_device_id(variant, shared).expect_err("两条都损坏时必须报错");
+        assert_eq!(error.kind(), "decryptFailed");
+    }
+
+    /// ★【评审 P2，2026-12-11】旧 TraeWork 首个（最近活跃）候选目录的
+    /// `storage.json` 损坏时，无绑定回落必须继续用后面候选里的完整设备材料，
+    /// 而不是整体失败。
+    #[cfg(windows)]
+    #[test]
+    fn device_secret_for_falls_back_when_the_first_candidate_is_corrupt() {
+        let env = TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let names = crate::modules::trae::platform::data_dir_names_for(variant);
+        assert_eq!(names.len(), 2, "TraeWork 需要两个候选目录");
+
+        // 首位活跃，但 storage.json 不是合法 JSON。
+        let first = env
+            .appdata()
+            .join(names[0])
+            .join("User")
+            .join("globalStorage");
+        std::fs::create_dir_all(&first).expect("fixture 目录应能创建");
+        let file = first.join("storage.json");
+        std::fs::write(&file, b"{not-json").expect("损坏的 storage.json 应能写入");
+        pin_activity(&file, 0);
+
+        // 次位不活跃，但设备条目完整。
+        let device_id = "22929298067000003";
+        write_shared_device_entry(
+            &env.appdata(),
+            names[1],
+            device_id,
+            &synthetic_device_envelope(),
+            false,
+        );
+
+        let secret = device_secret_for(variant).expect("首个目录损坏不得挡住次位里的完整设备材料");
+        assert_eq!(secret.credential.device_id, device_id);
+        assert_eq!(secret.credential.source_app, names[1]);
+        assert!(secret.credential.private_key_pem.contains("BEGIN"));
     }
 
     /// ★ 快照私钥可能**只在快照目录**里：按来源目录取钥必须成功，

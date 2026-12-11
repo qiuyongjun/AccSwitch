@@ -2000,6 +2000,20 @@ fn restore_from_slot_in_dir(
 
     let unpurged = purge_restore_relatives(target_root);
 
+    // 槽位没带 `state.vscdb` 时（重建 / 构造槽位只写 `storage.json`），目标机旧库里
+    // 可能还存着**上一账号**的 UserInfoManager 持久缓存（`iCubeAuthInfo://*`）。
+    // 只换 `storage.json` 不删这个键，客户端启动时会用新 token 对旧缓存做同源校验
+    // （`UserInfoNotMatchError`）并强制登出 —— 09-29 事故的机制，不是可选项
+    // （设计要求见 `docs/specs/CLIENTLESS-AUTH-PLAN.md` §写盘顺序与验证判据）。
+    // 槽位自带的那份与 `storage.json` 同源，会被整体覆盖，不在这里清。
+    let slot_global = source_root.join("User").join("globalStorage");
+    purge_stale_user_info_cache(
+        target_root,
+        variant,
+        slot_global.join("state.vscdb").is_file(),
+        slot_global.join("state.vscdb.backup").is_file(),
+    )?;
+
     let mut restored = 0u64;
     for entry in CORE_ENTRIES {
         restored += copy_entry(
@@ -2027,6 +2041,59 @@ fn restore_from_slot_in_dir(
     }
 
     Ok(restored)
+}
+
+/// 清掉目标机旧库里**槽位没带**的那几份 UserInfo 缓存（上一账号的残留）。
+///
+/// 逐文件判断，而不是「主库带了就整体跳过」：完整快照通常只带 `state.vscdb`，
+/// 目标机的 `state.vscdb.backup` 仍是上一账号的副本；主库损坏时客户端会拿它恢复，
+/// 旧缓存因此重新出现。
+///
+/// 只删 `iCubeAuthInfo://*` 缓存键并复核，不清整库（工作区等非登录数据保留）；
+/// 客户端下次启动会用恢复出来的 `storage.json` 重新拉取。`.backup` 解不开时
+/// 直接删掉（它只是主库副本）。主库清理失败则**中止恢复**：带着旧缓存切过去
+/// 必然被登出，失败必须发生在覆盖 `storage.json` 之前。
+fn purge_stale_user_info_cache(
+    target_root: &Path,
+    variant: TraeVariant,
+    slot_has_db: bool,
+    slot_has_backup: bool,
+) -> Result<(), String> {
+    let global = target_root.join("User").join("globalStorage");
+    for (name, slot_ships_it) in [
+        ("state.vscdb", slot_has_db),
+        ("state.vscdb.backup", slot_has_backup),
+    ] {
+        // 槽位整体覆盖了它：内容与即将写回的 `storage.json` 同源。
+        if slot_ships_it {
+            continue;
+        }
+        let db = global.join(name);
+        if !db.is_file() {
+            continue;
+        }
+        match super::snapshot_update::purge_user_info_cache_in(&db) {
+            Ok(_) => {}
+            Err(_) if name.ends_with(".backup") => {
+                // 备份库解不开就不能留：主库损坏时它会被客户端恢复回来。
+                // 删不掉则**中止恢复** —— 带着上一账号的缓存切过去会被登出，
+                // 失败必须发生在覆盖 `storage.json` 之前。
+                if let Err(error) = std::fs::remove_file(&db) {
+                    return Err(format!(
+                        "上一账号的备份库无法清理也无法删除（{name}：{error}）"
+                    ));
+                }
+                store::append_log(
+                    &paths::switcher_log_file_for(variant),
+                    &format!("清理上一账号登录缓存失败（{name}），已删除该备份库"),
+                );
+            }
+            Err(error) => {
+                return Err(format!("清理上一账号的登录缓存失败（{name}）：{error}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 清除 [`RESTORE_PURGE_RELATIVES`] 列出的「清单外的凭据来源」。
@@ -5732,6 +5799,195 @@ mod tests {
         }
         // 正向对照：快照内容确实到位了（别把「清干净」做成「什么都没恢复」）。
         assert!(global.join("storage.json").is_file(), "快照内容必须被恢复");
+    }
+
+    /// ★【评审 P1，2026-12-11】重建槽位只有 `storage.json`：恢复时必须清掉目标机
+    /// 旧库里的**上一账号** UserInfo 缓存（`iCubeAuthInfo://*`，含 `.backup`）。
+    /// 不删这个键，客户端启动时会用新 token 对旧缓存做同源校验并强制登出
+    /// （09-29 事故的 `UserInfoNotMatchError` 机制）。
+    #[cfg(windows)]
+    #[test]
+    fn restore_of_a_rebuilt_slot_purges_the_previous_accounts_user_info_cache() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let target = platform::detect_data_dir_for(variant).expect("临时 APPDATA 下应能定位目录");
+        let global = target.join("User").join("globalStorage");
+        std::fs::create_dir_all(&global).unwrap();
+
+        // 「上一账号」残留：主库与 `.backup` 都带登录缓存。
+        for name in ["state.vscdb", "state.vscdb.backup"] {
+            let conn = rusqlite::Connection::open(global.join(name)).expect("建旧库");
+            conn.execute_batch(
+                "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);
+                 INSERT INTO ItemTable (key, value) VALUES ('iCubeAuthInfo://icube.cloudide', x'00');
+                 INSERT INTO ItemTable (key, value) VALUES ('workbench.example', x'01');",
+            )
+            .expect("造旧缓存");
+        }
+
+        // 重建槽位：只有 storage.json（与 `write_rebuilt_slot_locked` 的产物同形）。
+        let slot = "rebuilt-acct";
+        let slot_global = paths::profiles_dir_for(variant)
+            .join(slot)
+            .join("User")
+            .join("globalStorage");
+        std::fs::create_dir_all(&slot_global).unwrap();
+        std::fs::write(
+            slot_global.join("storage.json"),
+            br#"{"iCubeNativeAppStartSetup":true}"#,
+        )
+        .unwrap();
+
+        restore_from_slot_for(variant, slot).expect("恢复重建槽位应成功");
+
+        for name in ["state.vscdb", "state.vscdb.backup"] {
+            let conn = rusqlite::Connection::open(global.join(name)).expect("旧库应保留");
+            let remaining: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ItemTable WHERE key LIKE 'iCubeAuthInfo://%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let others: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ItemTable WHERE key = 'workbench.example'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining, 0, "{name} 里的上一账号 UserInfo 缓存必须被清");
+            assert_eq!(others, 1, "{name} 的非登录数据不得被清");
+        }
+    }
+
+    /// 完整快照自带与 `storage.json` 同源的 `state.vscdb`：恢复时**不走**旧缓存清理，
+    /// 快照里的库（连同其中同会话的缓存）整库覆盖目标机旧库。
+    ///
+    /// 这条钉住「P1 修复只针对重建槽位」，不改既有完整快照的恢复语义。
+    #[cfg(windows)]
+    #[test]
+    fn restore_of_a_full_snapshot_keeps_the_snapshot_db_cache() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let target = platform::detect_data_dir_for(variant).expect("临时 APPDATA 下应能定位目录");
+        let global = target.join("User").join("globalStorage");
+        std::fs::create_dir_all(&global).unwrap();
+
+        // 目标机上一账号的缓存（主库 + `.backup`）。
+        for name in ["state.vscdb", "state.vscdb.backup"] {
+            let conn = rusqlite::Connection::open(global.join(name)).expect("建旧库");
+            conn.execute_batch(
+                "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);
+                 INSERT INTO ItemTable (key, value) VALUES ('iCubeAuthInfo://old', x'00');",
+            )
+            .expect("造旧缓存");
+        }
+
+        // 完整快照：storage.json + 同会话的 state.vscdb。
+        let slot = "full-acct";
+        let slot_global = paths::profiles_dir_for(variant)
+            .join(slot)
+            .join("User")
+            .join("globalStorage");
+        std::fs::create_dir_all(&slot_global).unwrap();
+        std::fs::write(
+            slot_global.join("storage.json"),
+            br#"{"aha":{"account":"full"}}"#,
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(slot_global.join("state.vscdb")).expect("建快照库");
+        conn.execute_batch(
+            "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);
+             INSERT INTO ItemTable (key, value) VALUES ('iCubeAuthInfo://same-session', x'00');",
+        )
+        .expect("造快照缓存");
+        drop(conn);
+
+        restore_from_slot_for(variant, slot).expect("恢复完整快照应成功");
+
+        let conn = rusqlite::Connection::open(global.join("state.vscdb")).expect("恢复后的库");
+        let same: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ItemTable WHERE key = 'iCubeAuthInfo://same-session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let old: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ItemTable WHERE key = 'iCubeAuthInfo://old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(same, 1, "快照自带的同源缓存应保留");
+        assert_eq!(old, 0, "目标机旧缓存应被快照整库覆盖");
+
+        // 槽位没带 `.backup`：目标机那一份仍是上一账号的副本，必须清掉缓存。
+        let conn =
+            rusqlite::Connection::open(global.join("state.vscdb.backup")).expect("备份库应保留");
+        let stale_backup: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ItemTable WHERE key LIKE 'iCubeAuthInfo://%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stale_backup, 0,
+            "槽位没带的 .backup 必须清掉上一账号缓存（主库损坏时会被恢复回来）"
+        );
+    }
+
+    /// ★【评审 P2，2026-12-11】备份库既解不开也删不掉时**必须中止恢复**，
+    /// 且不得覆盖 `storage.json` —— 带着上一账号的缓存切过去会被客户端登出。
+    /// 释放占用后重试应能完成（解不开的备份库被删除）。
+    #[cfg(windows)]
+    #[test]
+    fn restore_aborts_when_the_stale_backup_cannot_be_removed() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let target = platform::detect_data_dir_for(variant).expect("临时 APPDATA 下应能定位目录");
+        let global = target.join("User").join("globalStorage");
+        std::fs::create_dir_all(&global).unwrap();
+
+        // 目标机哨兵 storage.json + 解不开的 `.backup`（非法 SQLite）。
+        std::fs::write(global.join("storage.json"), br#"{"sentinel":true}"#).unwrap();
+        let backup = global.join("state.vscdb.backup");
+        std::fs::write(&backup, b"not-a-sqlite-db").unwrap();
+        // 以不带 FILE_SHARE_DELETE 的方式占住句柄 ⇒ remove_file 必然失败。
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1) // FILE_SHARE_READ
+            .open(&backup)
+            .expect("占住备份库句柄");
+
+        let slot = "rebuilt-acct";
+        let slot_global = paths::profiles_dir_for(variant)
+            .join(slot)
+            .join("User")
+            .join("globalStorage");
+        std::fs::create_dir_all(&slot_global).unwrap();
+        std::fs::write(
+            slot_global.join("storage.json"),
+            br#"{"iCubeNativeAppStartSetup":true}"#,
+        )
+        .unwrap();
+
+        let error = restore_from_slot_for(variant, slot).expect_err("备份库删不掉时必须中止恢复");
+        assert!(error.contains("备份库"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(global.join("storage.json")).unwrap(),
+            r#"{"sentinel":true}"#,
+            "中止必须发生在覆盖 storage.json 之前"
+        );
+
+        drop(lock);
+        restore_from_slot_for(variant, slot).expect("释放占用后应能完成恢复");
+        assert!(!backup.exists(), "重试时应删除解不开的备份库");
     }
 
     /// ★ 切换的主干：A → B → A 之后，**A 的登录态真的回来了**。

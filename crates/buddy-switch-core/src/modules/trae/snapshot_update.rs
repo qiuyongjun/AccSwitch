@@ -683,6 +683,17 @@ fn purge_user_info_cache(db_path: &Path) -> Result<usize, String> {
     Ok(deleted)
 }
 
+/// 对**已落盘**的 `state.vscdb` 执行「清 UserInfo 缓存 + 复核」。
+///
+/// 与快照更新路径共用同一份 SQL 与复核口径。恢复重建槽位时，目标机旧库里可能还存着
+/// **上一账号**的 `iCubeAuthInfo://*` 缓存（见 `profile::restore_from_slot_in_dir`），
+/// 必须先删掉：客户端启动时会用新 token 对旧缓存做同源校验，命不中即强制登出。
+pub(crate) fn purge_user_info_cache_in(db_path: &Path) -> Result<usize, String> {
+    let deleted = purge_user_info_cache(db_path)?;
+    verify_vscdb_purged(db_path)?;
+    Ok(deleted)
+}
+
 fn verify_vscdb_purged(db_path: &Path) -> Result<(), String> {
     let conn = rusqlite::Connection::open(db_path)
         .map_err(|error| format!("复核打开 state.vscdb 失败: {error}"))?;
