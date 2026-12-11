@@ -60,6 +60,19 @@ mv dist dist.old.$$ && npm run build:fast
 4. `python3 scripts/merge-update-manifests.py <产物目录>` 合并为 `latest.json`，并把 Windows 平台项写入 `latest-macos-x86_64.json`（兼容已安装的 Windows 客户端）
 5. 将安装包、签名更新包、`latest*.json` 一并上传到 GitHub Release
 
+### Windows 本地验收打包
+
+先准备好版本号、对应的 `docs/releases/` 发布说明和内置版本说明，再从仓库根运行：
+
+```powershell
+.\scripts\package-windows.ps1 -SkipStamp -NoRetry
+```
+
+`-SkipStamp` 沿用已准备的版本号；`-NoRetry` 让构建失败后直接返回，不自动重试。
+安装包及可用的 updater 签名收集到 `deliverables/`，构建日志在 `logs/`。
+默认使用 release 模式；release 冷编译明显耗时较长时，由开发者手动执行，不自动启动打包。
+若 NSIS 工具自身无法启动，先修复工具环境；`-NoRetry` 不会修复工具链，也不应反复运行构建。
+
 ### 发布产物自检（E10）
 
 打包完成后、上传之前跑：

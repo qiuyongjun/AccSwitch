@@ -1,6 +1,6 @@
 {
   "name": "@nextagentx/buddy-switch-linux-arm64",
-  "version": "2026.12.91728",
+  "version": "2026.12.111358",
   "description": "AccSwitch platform binary (linux-arm64)",
   "os": [
     "linux"

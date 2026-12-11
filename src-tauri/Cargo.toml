@@ -1,6 +1,6 @@
 [package]
 name = "buddy-switch-rust"
-version = "2026.12.91728"
+version = "2026.12.111358"
 description = "AccSwitch —— WorkBuddy 账号切换工具（Rust/Tauri 版）"
 authors = ["qiuyongjun"]
 edition = "2021"

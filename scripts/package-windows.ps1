@@ -34,11 +34,15 @@
   ⚠️ 改动过 Tauri 命令 / api.ts 路由时不要用 —— 契约门禁正是靠 check:api 兜底的，
   跳过后「前端调用与后端命令对不上」这类问题会一路带进安装包里。
 
+.PARAMETER NoRetry
+  构建失败即返回，不对已知的工具链偶发错误自动重试（本地验收建议启用）。
+
 .EXAMPLE
   .\scripts\package-windows.ps1
   .\scripts\package-windows.ps1 -Mode debug
   .\scripts\package-windows.ps1 -SkipStamp
   .\scripts\package-windows.ps1 -Fast
+  .\scripts\package-windows.ps1 -SkipStamp -NoRetry
 
 .NOTES
   也可以直接双击仓库根目录的 build-exe.cmd。
@@ -50,7 +54,8 @@ param(
   [string]$SignPassword = "accswitch-dev",
   [string]$OutDir = "deliverables",
   [switch]$SkipStamp,
-  [switch]$Fast
+  [switch]$Fast,
+  [switch]$NoRetry
 )
 
 $ErrorActionPreference = "Stop"
@@ -295,7 +300,7 @@ $buildExit = $LASTEXITCODE
 # 因此**只在这个特征串出现时自动重试一次**；其他编译错误照常立即失败，不掩盖真问题。
 if ($buildExit -ne 0) {
   $knownFlake = Select-String -LiteralPath $logPath -Pattern 'only metadata stub found for' -SimpleMatch -Quiet -ErrorAction SilentlyContinue
-  if ($knownFlake) {
+  if ($knownFlake -and -not $NoRetry) {
     Write-Host "[warn] 命中已知偶发的「元数据存根」错误（工具链 sysroot 形态导致，非代码问题），自动重试一次 ..." -ForegroundColor Yellow
     New-BuildBat -Path $batPath -Redirect '>>'
     & cmd.exe /c $batPath
