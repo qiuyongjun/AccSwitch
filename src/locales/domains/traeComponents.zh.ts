@@ -112,7 +112,7 @@ export const zh = {
   // 缺快照 / 读不出：卡片上就说清「下一步做什么」，不要等到用户点了切换才讲（§12.4）。
   "trae.comp.card.chip.snapshotMissing": "缺少登录快照",
   "trae.comp.card.snapshotMissingTip":
-    "该账号还没有登录态快照。点「切换」会先尝试自动补存（需客户端已登录该账号并完全退出）；补存不可用时，登录引导里可用账号库凭据在本机重建（实验）。",
+    "该账号尚无登录态。点「切换」可尝试用本机已有授权重建（实验）；授权失效或设备材料缺失时，请重新授权，或在客户端登录该账号并退出后再试。",
   "trae.comp.card.chip.snapshotUnverifiable": "登录态无法确认",
   "trae.comp.card.snapshotUnverifiableTip":
     "读不出客户端登录态（客户端可能正在运行，或凭据文件被占用）。请关闭客户端后点「刷新」重试；仍读不出时可以继续切换，但可能要在客户端重新登录",
@@ -289,43 +289,6 @@ export const zh = {
   "trae.comp.export.packLogin": "同时打包登录态（跨机效果尚未完成验证）",
   "trae.comp.export.packLoginHint": "需先关闭 Trae 客户端，且只能打包「当前正登录着的那个账号」；仅可勾选一个账号。",
   "trae.comp.export.carrierPacked": "已打包登录态（设备 {device} · {files} 个文件）",
-
-  // =====================================================================
-  // trae-client-login-guide-dialog.tsx —— 缺快照时的客户端登录引导
-  //
-  // 只做「登录之后的自动化」：打开客户端 → 轮询本机登录态 → 检测到完整现场后
-  // 交给 switch_account 关闭 / 保存 / 恢复。前端不写任何客户端文件。
-  // =====================================================================
-  "trae.comp.loginGuide.title": "先在 {client} 登录该账号",
-  "trae.comp.loginGuide.desc":
-    "账号 {name} 已加入账号库，但本机还没有它的客户端登录态。请在 {client} 里登录该账号；检测到登录完成后会先保存登录态，再自动完成切换。",
-  "trae.comp.loginGuide.launch": "打开 {client} 并登录",
-  "trae.comp.loginGuide.launchBusy": "正在启动 {client}…",
-  "trae.comp.loginGuide.waiting": "正在等待 {client} 登录 {name}…",
-  "trae.comp.loginGuide.waitHint":
-    "登录后无需手动关闭客户端；检测到登录完成会自动关闭并保存。请先保存客户端里未保存的内容。",
-  "trae.comp.loginGuide.checkNow": "我已登录，开始检测",
-  "trae.comp.loginGuide.ready": "已检测到 {name} 的完整登录态",
-  "trae.comp.loginGuide.countdown": "{seconds} 秒后自动继续切换",
-  "trae.comp.loginGuide.cancelCountdown": "取消自动继续",
-  "trae.comp.loginGuide.continueNow": "立即继续",
-  "trae.comp.loginGuide.warningBody":
-    "继续后会先优雅关闭 {client}、保存当前登录态，再恢复目标账号的登录态。未保存的文件可能丢失，请先保存。",
-  "trae.comp.loginGuide.useCarrier": "改用登录态迁移包",
-  "trae.comp.loginGuide.cancel": "取消",
-  "trae.comp.loginGuide.error.unknownAccount":
-    "账号库里已经没有该账号（可能已被删除），请刷新后重试。",
-  "trae.comp.loginGuide.error.launchFailed": "启动 {client} 失败：{error}",
-  "trae.comp.loginGuide.error.readFailed": "读取客户端登录状态失败：{error}",
-  "trae.comp.loginGuide.rebuild.hint":
-    "实验功能：用账号库里的凭据在本机直接重建登录态，不必先在客户端登录。开始前请先完全退出 {client}（含托盘图标）——重建会轮换该账号的 refresh token；随后的切换会关闭客户端，完成后是否重开由下方「自动重开」勾选决定。只在该账号还没有快照时可用。",
-  "trae.comp.loginGuide.rebuild.action": "本机重建登录态并切换（实验）",
-  "trae.comp.loginGuide.rebuild.confirm": "确认重建并切换",
-  "trae.comp.loginGuide.rebuild.busy": "正在重建登录态…",
-  "trae.comp.loginGuide.rebuild.continueAnyway": "直接继续切换（不重建）",
-  "trae.comp.loginGuide.rebuild.failed":
-    "重建并切换未完成：{error}。可重试重建，或在槽位已生成时直接继续切换。",
-  "trae.comp.loginGuide.rebuild.blocked": "另一个操作正在进行，请稍后再试。",
 
   // =====================================================================
   // trae-export-accounts-dialog.tsx —— 导出账号

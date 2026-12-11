@@ -394,21 +394,23 @@ check("★ P8 T03 所有客户端切换走**同一条**确认流程（WorkBuddy 
   /* ★ 2026-10-10：Trae 的切换点从**内联箭头**抽成具名函数 `requestSwitchTo`
      —— 因为「切换到此账号」现在**卡片与抽屉两处**都要用，两处各写一遍内联箭头
      正是「同一动作两种实现」的分叉来源（本仓在确认流程 / 保存登录态上都栽过）。
-     ★ 2026-12-10（方案 B）：缺快照时新增「客户端登录引导」闸门 —— 它有自己的
-     关闭客户端警告、未保存提示、自动重开勾选与倒计时，承担确认职责。
-     断言因此要求**两条路径都在**（只留一条即变红）：
-       ① 接线在（`onSwitchTo={requestSwitchTo}`）；
-       ② 普通切换 ⇒ `setSwitchConfirm`（重启确认框）；
-       ③ 缺快照 ⇒ `setLoginGuide`（登录引导框）。
-     不允许该函数直接调切换 API。 */
+     2026-12-11：移除登录引导，缺快照与普通切换共用一次确认；
+     重建开关只能从用户确认处传给后端，准备阶段不得调用写接口。 */
   if (!/onSwitchTo=\{requestSwitchTo\}/.test(tp)) {
     throw new Error("Trae 的 `onSwitchTo` 未接 `requestSwitchTo`（切换入口失联）");
   }
   if (!/function requestSwitchTo\([\s\S]{0,2000}?setSwitchConfirm\(/.test(tp)) {
     throw new Error("Trae 的 `requestSwitchTo` 未打开重启确认框（普通切换直接执行 = 行为不一致）");
   }
-  if (!/function requestSwitchTo\([\s\S]{0,2000}?setLoginGuide\(/.test(tp)) {
-    throw new Error("Trae 的 `requestSwitchTo` 缺「客户端登录引导」闸门（缺快照会直接失败）");
+  if (!/prepareTraeSwitch\(/.test(tp) || !/target\.rebuildMissingSnapshot/.test(tp)) {
+    throw new Error("Trae 缺快照切换未接只读准备与确认后的重建开关");
+  }
+  const preparation = readCode("src/lib/trae-switch.ts");
+  if (/traeSwitchAccount\s*\(/.test(preparation)) {
+    throw new Error("Trae 切换准备阶段调用写接口，绕过用户确认");
+  }
+  if (/TraeClientLoginGuideDialog|setLoginGuide/.test(tp)) {
+    throw new Error("Trae 切换仍接入已移除的登录引导");
   }
   return "SD(WorkBuddy) + AccountsPage(IDE/CLI) + TraeAccountsPage(Trae) 同一条流程";
 });

@@ -29,13 +29,19 @@ export const zh = {
   "trae.page.accounts.switchLoading": "正在切换{line}账号…",
   "trae.page.accounts.switchLoadingAuto": "写完后会重新打开 {line}（运行中的会先关闭）",
   "trae.page.accounts.switchLoadingManual": "{line} 不会被重启",
+  "trae.page.accounts.rebuildTitle": "重建登录态并切换",
+  "trae.page.accounts.rebuildDescription": "该账号尚无登录态，将尝试用本机已有授权重建（实验）。",
+  "trae.page.accounts.rebuildWarning":
+    "请先保存编辑内容并完全退出 {client}。授权失效或设备材料缺失时，请重新授权，或在 {client} 登录该账号并退出后再试。",
+  "trae.page.accounts.rebuildConfirm": "重建并切换",
+  "trae.page.accounts.switchBlocked": "另一个操作正在进行，请稍后再试。",
   "trae.page.accounts.snapshotStaleNotice":
     "该账号的客户端登录快照较旧（快照保存于 {snapshot}，账号库更新于 {account}），不代表当前客户端登录已失效。切换会恢复较旧的凭据，可能需要重新登录。建议先在 Trae 客户端确认该账号的登录状态并「保存登录态」；确实要切换请继续。",
   "trae.page.accounts.snapshotDivergentNotice":
     "该账号的客户端登录快照（保存于 {snapshot}）与账号库属于不同的登录会话，无法判断新旧。切换可能恢复一条已作废的会话，可能需要重新登录。建议先在 Trae 客户端确认该账号的登录状态并「保存登录态」；确实要切换请继续。",
   // 缺快照 / 读不出：在**关闭客户端之前**就把「会发生什么、下一步做什么」讲清楚（§12.4）。
   "trae.page.accounts.snapshotMissingNotice":
-    "该账号还没有登录态快照。切换前会先尝试自动补存（需客户端已登录该账号并完全退出）；补存不可用时会在关闭客户端之前中止。若中止，可在登录引导里改用「本机重建登录态（实验）」，或按提示登录该账号后重试。",
+    "该账号尚无登录态快照。继续后会先自动保存当前完整登录态，再完成切换。",
   "trae.page.accounts.snapshotUnverifiableNotice":
     "无法确认该账号的登录态快照（读不出客户端凭据，客户端可能正在运行或文件被占用）。可以继续切换，但客户端可能要求重新登录；关闭客户端后回到本页重试可提高成功率。",
   "trae.page.accounts.actionSaveLogin": "保存登录态",
@@ -183,9 +189,9 @@ export const zh = {
 
   // ---- 账号增删改提示 ----
   "trae.page.accounts.accountAdded": "已添加账号",
-  // 「账号已添加」≠「客户端已经可用」：确实缺快照时补一句客户端首登（§12.4）。
+  // 账号授权与客户端登录态分开说明，缺失时优先尝试本机重建。
   "trae.page.accounts.accountAddedNoSnapshot":
-    "本机还没有该账号的客户端登录态 —— 点「切换」会引导你在客户端登录一次，之后自动保存并完成切换",
+    "本机还没有该账号的客户端登录态。点「切换」可尝试用本机已有授权重建（实验）；失败时请按提示重新授权或在客户端登录。",
   "trae.page.accounts.autoRenewSuffix": " · 支持自动续期",
   "trae.page.accounts.exportedCount": "已导出 {count} 个账号",
   "trae.page.accounts.importDone": "导入完成",

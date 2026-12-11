@@ -574,10 +574,10 @@ export async function traeSwitchAccount(options: {
    */
   allowStaleSnapshot?: boolean;
   /**
-   * 缺快照时是否**本地重建**登录态（实验性，`CLIENTLESS-AUTH-PLAN.md` §2.1 D 步）。
+   * 缺快照时是否本地重建登录态（实验，`docs/specs/CLIENTLESS-AUTH-PLAN.md` §2.1）。
    *
-   * 缺省 `false`：缺快照仍按登录引导报错。`true` 时后端先重建槽位再走同一套切换，
-   * 因此调用方必须是**用户明确点过**的实验入口（会轮换 refresh token）。
+   * 缺省 `false`：保留自动补存，失败只报告原因。`true` 时后端先重建槽位再切换，
+   * 调用方必须已取得用户的重建确认（会轮换 refresh token）。
    */
   rebuildMissingSnapshot?: boolean;
 }): Promise<TraeSwitchOutcome> {

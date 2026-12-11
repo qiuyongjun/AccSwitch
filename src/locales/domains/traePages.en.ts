@@ -22,12 +22,18 @@ export const en = {
   "trae.page.accounts.switchLoading": "Switching the {line} account…",
   "trae.page.accounts.switchLoadingAuto": "{line} will be reopened after the write (closed first if it is running)",
   "trae.page.accounts.switchLoadingManual": "{line} will not be restarted",
+  "trae.page.accounts.rebuildTitle": "Rebuild login state and switch",
+  "trae.page.accounts.rebuildDescription": "This account has no login state yet. The app will try rebuilding it from existing local authorization (experimental).",
+  "trae.page.accounts.rebuildWarning":
+    "Save your edits and fully quit {client} first. If authorization has expired or device material is missing, authorize again, or sign in to this account in {client} and quit it before retrying.",
+  "trae.page.accounts.rebuildConfirm": "Rebuild and switch",
+  "trae.page.accounts.switchBlocked": "Another operation is still running. Try again in a moment.",
   "trae.page.accounts.snapshotStaleNotice":
     "This account has an older client login snapshot (snapshot saved {snapshot}, account library updated {account}). This does not mean the current client sign-in is invalid. Switching will restore older credentials and may require signing in again. Check this account's sign-in state in the Trae client and save the login state first; continue only if you want to switch.",
   "trae.page.accounts.snapshotDivergentNotice":
     "This account's client login snapshot (saved {snapshot}) and the account library belong to different sign-in sessions, so their order cannot be determined. Switching may restore an invalidated session and may require signing in again. Check this account's sign-in state in the Trae client and save the login state first; continue only if you want to switch.",
   "trae.page.accounts.snapshotMissingNotice":
-    "This account has no login snapshot yet. Before switching, the app first tries an automatic save (the client must be signed in to this account and fully quit). If that is unavailable, the switch stops before the client is closed. If it stops, use the local rebuild (experimental) in the sign-in guide, or sign in to this account as prompted and retry.",
+    "This account has no login snapshot yet. Continuing will save the current complete login state first, then switch accounts.",
   "trae.page.accounts.snapshotUnverifiableNotice":
     "The login snapshot for this account cannot be verified (client credentials unreadable; the client may be running or files are locked). You can still switch, but the client may ask you to sign in again. Quit the client and retry on this page to improve the odds.",
   "trae.page.accounts.actionSaveLogin": "Save sign-in state",
@@ -161,7 +167,7 @@ export const en = {
   // ---- Account add / import / delete feedback ----
   "trae.page.accounts.accountAdded": "Account added",
   "trae.page.accounts.accountAddedNoSnapshot":
-    "This machine has no client login state for this account yet — clicking Switch will guide you to sign in once; it is then saved and switched automatically",
+    "This machine has no client login state for this account yet. Click Switch to try rebuilding it from existing local authorization (experimental). If it fails, follow the message to authorize again or sign in through the client.",
   "trae.page.accounts.autoRenewSuffix": " · auto-renew supported",
   "trae.page.accounts.exportedCount": "Exported {count} accounts",
   "trae.page.accounts.importDone": "Import finished",

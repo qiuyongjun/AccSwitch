@@ -23,7 +23,7 @@
 | 本地跑起来 / 出安装包 / 发版 | [`guides/DEVELOPMENT.md`](guides/DEVELOPMENT.md) |
 | 用 Docker 部署服务端 | [`guides/DOCKER.md`](guides/DOCKER.md) |
 | 服务器上没有客户端，怎么登录 / 能不能开网关 | [`specs/CLIENTLESS-AUTH-PLAN.md`](specs/CLIENTLESS-AUTH-PLAN.md) |
-| 改善 Trae 切换可靠性、自动保存和登录提示 | [`specs/trae-parity-design.md`](specs/trae-parity-design.md) §12；主路径已有真机记录，剩余人工验收见 [`CLIENTLESS-AUTH-PLAN.md §2.1`](specs/CLIENTLESS-AUTH-PLAN.md) |
+| 改善 Trae 切换可靠性、自动保存和重建确认 | [`specs/trae-parity-design.md`](specs/trae-parity-design.md) §12；一次检查后的确认流程与剩余人工验收见 [`CLIENTLESS-AUTH-PLAN.md §2.1`](specs/CLIENTLESS-AUTH-PLAN.md) |
 | 把 Codex / Claude Code / 其它客户端接到网关 | [`guides/GATEWAY-CLIENT-INTEGRATION.md`](guides/GATEWAY-CLIENT-INTEGRATION.md) |
 | 改网关（路由 / 换号 / 错误信封 / 命名空间） | [`specs/UNIFIED-GATEWAY-ARCH.md`](specs/UNIFIED-GATEWAY-ARCH.md) + [`specs/P11-ARCH.md`](specs/P11-ARCH.md) + [`specs/P12-ARCH.md`](specs/P12-ARCH.md) |
 | 改前端某个页面 | [`specs/PLAN.md`](specs/PLAN.md) 对应 §3.x + 该期 `P*-ARCH.md` |
@@ -86,7 +86,7 @@
 | [`KEY-PERMISSION-UI-DESIGN.md`](specs/KEY-PERMISSION-UI-DESIGN.md) | 密钥访问权限管理（issue #76）：每把 Key 的配额与账号白名单，数据契约见 §6–§8 |
 | [`QODER-PLATFORM.md`](specs/QODER-PLATFORM.md) | Qoder 平台事实与建模决策 |
 | [`QODER-INTEGRATION-PLAN.md`](specs/QODER-INTEGRATION-PLAN.md) | Qoder 集成的模块 / 接口 / 依赖梳理 |
-| [`trae-parity-design.md`](specs/trae-parity-design.md) | Trae / Qoder 对齐 WorkBuddy；§11 账号界面修复；§12 Trae 切换可靠性与提示改进（已实施；主路径真机记录和剩余人工验收见 `CLIENTLESS-AUTH-PLAN.md` §2.1） |
+| [`trae-parity-design.md`](specs/trae-parity-design.md) | Trae / Qoder 对齐 WorkBuddy；§11 账号界面修复；§12 切换可靠性、一次检查与显式重建确认（已实现，9 项专项验证通过，确认 UI 待新版真机验收） |
 | [`trae-parity-matrix.md`](specs/trae-parity-matrix.md) | Trae 差距矩阵与需求池（带 `文件:行号` 证据） |
 
 ### 专题方案（已落地，保留作设计依据）
@@ -95,7 +95,7 @@
 |:--|:--|:--|
 | [`MODEL-LIMIT-PROBE-PLAN.md`](specs/MODEL-LIMIT-PROBE-PLAN.md) | 账号池 × 模型限流探测的完整方案 | **已落地**（`model_probe.rs` + `probe_start/status/cancel`；Trae 只探测不回填） |
 | [`POOL-PICK-EXCLUDE-PLAN.md`](specs/POOL-PICK-EXCLUDE-PLAN.md) | 账号池选号 Bug + 「排除账号」方案 | **已落地**（2026-10-17；三平台排除入口 + 选号修复） |
-| [`CLIENTLESS-AUTH-PLAN.md`](specs/CLIENTLESS-AUTH-PLAN.md) | 无客户端部署（issue #62）；§2.1 本机凭据重建登录态，分列已有真机记录、隔离自动验证与剩余人工验收 | **已落地**；§2.1 A–E 已实现，QYJ / LF 重建与 A→B→A 真机通过；引导三项边界、V4 真实自然续期及并发回归待人工验收，保持实验性 |
+| [`CLIENTLESS-AUTH-PLAN.md`](specs/CLIENTLESS-AUTH-PLAN.md) | 无客户端部署（issue #62）；§2.1 本机重建、确认流程及分列的真机 / 隔离验证记录 | 后端与简化确认已实现，9 项切换专项验证通过；QYJ / LF 重建与 A→B→A 已有真机记录，新确认 UI、旧库清理、V4 自然续期及并发 / 重新授权回归待新版验收，保持实验性 |
 
 ---
 
@@ -142,7 +142,7 @@
 
 | 文档 | 内容 | 状态 |
 |:--|:--|:--|
-| [`v2026.12.111358.md`](releases/v2026.12.111358.md) | 自 `v2026.12.91728` 后的 Trae 实验重建、登录引导保护与 WorkBuddy 5.13 兼容、回滚改进 | 待验收，未发布 |
+| [`v2026.12.111358.md`](releases/v2026.12.111358.md) | 自 `v2026.12.91728` 后的 Trae 实验重建与确认流程简化、WorkBuddy 5.13 兼容及回滚改进 | 待验收，未发布 |
 
 ---
 

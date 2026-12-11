@@ -315,7 +315,9 @@ export function TraeStatusChips({
                 tab: "checkin",
               })
             : null}
-      {account.cooldownType
+      {/* SessionDead 已由上面的破坏性「需重新登录」徽章表达：再叠一枚「冷却中」
+          会误示「等一会儿会自己好」，与真实出口（重新授权）矛盾。 */}
+      {account.cooldownType && account.cooldownType !== "SessionDead"
         ? chip({
             variant: "warning",
             content: t("trae.comp.card.chip.cooling"),

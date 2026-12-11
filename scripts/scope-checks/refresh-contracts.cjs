@@ -475,7 +475,8 @@ check("★ Trae 切换前凭据代次检查：旧快照不得写回客户端（2
   }
 
   const page = readCode("src/pages/TraeAccountsPage.tsx");
-  if (!/api\.traeSwitchPreflight\(/.test(page)) {
+  const preparation = readCode("src/lib/trae-switch.ts");
+  if (!/prepareTraeSwitch\(/.test(page) || !/queries\.traeSwitchPreflight\(/.test(preparation)) {
     throw new Error("切换前没有调用预检命令（前端拿不到「快照较旧」结论）");
   }
   if (!/allowStaleSnapshot/.test(page)) {
@@ -488,7 +489,7 @@ check("★ Trae 切换前凭据代次检查：旧快照不得写回客户端（2
   const card = readCode("src/components/trae-account-card.tsx");
   /* 2026-12-08（§12.4）：快照徽章由「两个 if」改成按状态取值，判据随实现改为
      `switch (account.snapshotState)` 下的四个 case —— 意图不变：卡片必须自己
-     说出「快照较旧 / 待在客户端登录 / 登录态无法确认」，不能等切换后才暴露。 */
+     说出「快照较旧 / 缺少登录快照 / 登录态无法确认」，不能等切换后才暴露。 */
   for (const state of ["stale", "missing", "unverifiable"]) {
     if (!new RegExp(`case "${state}":`).test(card)) {
       throw new Error(

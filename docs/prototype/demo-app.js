@@ -715,7 +715,7 @@ function accountCard(a) {
       ${st ? `<span class="badge ${st.tone}">${st.text}</span>` : `<span class="badge ok">${ICON.check}已签到</span>`}
       ${a.expiring ? `<span class="badge warn">${fmt(a.expiring)} 积分 ${a.expireInDays} 天后过期</span>` : ""}
       ${a.priority ? `<span class="badge info">优先</span>` : ""}
-      ${a.snapshotState === "missing" ? `<span class="badge warn" title="该账号还没有登录态快照：在对应客户端登录并完全退出，回到本页会自动补存，之后即可切换">待在客户端登录</span>` : ""}
+      ${a.snapshotState === "missing" ? `<span class="badge warn" title="该账号尚无登录态：点切换可尝试用本机已有授权重建（实验）；授权失效或设备材料缺失时，请重新授权，或在客户端登录该账号并退出后再试">缺少登录快照</span>` : ""}
       ${a.snapshotState === "unverifiable" ? `<span class="badge" title="读不出客户端登录态（客户端可能正在运行或文件被占用）：关闭客户端后点刷新重试；仍读不出可继续切换，但可能要重新登录">登录态无法确认</span>` : ""}
       ${a.snapshotState === "stale" ? `<span class="badge warn" title="客户端登录快照的凭据比账号库旧，不代表当前登录已失效；切换后可能需要重新登录">快照较旧</span>` : ""}
     </div>

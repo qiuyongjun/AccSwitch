@@ -94,6 +94,8 @@ export interface RestartConfirmDialogProps {
    * 只负责渲染位置与顺序：文案与样式由调用方决定，本组件不猜业务。
    */
   notice?: ReactNode;
+  /** 非 CLI 动作可替换确认文案，继续复用关闭风险提示与自动重开选择。 */
+  copy?: Pick<RestartConfirmCopy, "titleKey" | "descriptionKey" | "warningKey" | "confirmKey">;
   /**
    * 用户确认。`restart` 为最终选择（**CLI 恒 `false`**）。
    *
@@ -118,10 +120,11 @@ export function RestartConfirmDialog({
   clientLabel,
   isCli,
   notice,
+  copy: customCopy,
   onConfirm,
 }: RestartConfirmDialogProps) {
   const t = useT();
-  const copy = restartConfirmCopy(isCli);
+  const copy = { ...restartConfirmCopy(isCli), ...(!isCli ? customCopy : undefined) };
   /** 「自动重开」勾选；非 CLI 场景默认勾选（每次打开复位）。 */
   const [autoReopen, setAutoReopen] = useState(true);
 
