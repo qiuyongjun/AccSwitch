@@ -1487,21 +1487,21 @@ async fn materialize_snapshot_gated(variant: TraeVariant, uid: &str) -> Result<V
             .map_err(|error| format!("读真实现场 {} 失败: {error}", real_storage.display()))?,
     )
     .map_err(|error| format!("真实现场 storage.json 不是 JSON: {error}"))?;
-    // 设备身份 / usertag 原样搬运（不解密、不重组）。
-    let carried: Vec<(String, Value)> = real_object
+    // usertag 原样搬运（不解密、不重组）；设备条目**暂不搬** —— 等 ② 的 exchange
+    // 告诉我们「实际用了哪一台」，再按 deviceId 精确挑选（评审 P2，2026-12-11）。
+    //
+    // 同一变体可能有多个候选目录（TraeWork 遗留程序位），各自装着**不同设备**：
+    // 从首个目录搬设备 A、续期却用账号绑定的设备 B，流程能成功，客户端后续续期
+    // 却会被上游判 20403/20405 —— 是「建成功、事后掉线」里最难排查的一类。
+    let usertag_carried: Vec<(String, Value)> = real_object
         .as_object()
         .ok_or_else(|| "真实现场 storage.json 不是对象".to_string())?
-        .iter()
-        .filter(|(key, _)| {
-            key.starts_with(super::icube::ICUBE_DC_PREFIX)
-                || key.as_str() == super::carrier::USERTAG_KEY
-        })
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    if !carried
-        .iter()
-        .any(|(key, _)| key.starts_with(super::icube::ICUBE_DC_PREFIX))
-    {
+        .get(super::carrier::USERTAG_KEY)
+        .map(|value| vec![(super::carrier::USERTAG_KEY.to_string(), value.clone())])
+        .unwrap_or_default();
+    // 本机全部候选目录里的设备条目（首个候选目录在前，其余按活跃度降序）。
+    let local_devices = local_device_entries(variant, &real_dir, &real_object);
+    if local_devices.is_empty() {
         return Err("本机没有设备身份（icube-dc）：重建后无法续期，请先启动一次客户端".into());
     }
 
@@ -1517,6 +1517,49 @@ async fn materialize_snapshot_gated(variant: TraeVariant, uid: &str) -> Result<V
     let token = super::jwt::normalize(&exchanged.jwt).to_string();
     let rotated = exchanged.refresh_token.clone();
     let device_id = exchanged.device_id.clone().or(bound_device);
+
+    // ②' 槽位里的设备材料必须与**本次续期实际使用**的那台设备成套（评审 P2，2026-12-11）。
+    //
+    // `exchanged.device_id` 是 exchange 真正拿去签名的那一台（按账号绑定精确取钥）；
+    // 只从「首个候选目录」搬设备，恰好赶上两个候选目录装着不同设备时，槽位里就会是
+    // 另一台设备的私钥 —— 流程成功，客户端下次续期 20403/20405。
+    let carried_device: Vec<(String, Value)> = match exchanged.device_id.as_deref() {
+        Some(used) => {
+            let wanted = format!("{}{used}", super::icube::ICUBE_DC_PREFIX);
+            let (key, value, _) = local_devices
+                .iter()
+                .find(|(key, _, _)| key == &wanted)
+                .ok_or_else(|| {
+                    format!(
+                        "本次续期使用的设备（{}）不在本机候选目录中，无法构造可续期的槽位",
+                        super::store::mask(used)
+                    )
+                })?;
+            vec![(key.clone(), value.clone())]
+        }
+        None => {
+            // exchange 没带设备凭证（本机有 icube-dc，但取钥失败 / 绑定设备不在本机）：
+            // 沿用「写侧目录那一条」的既有回落，并留痕 —— 这条路径拿到的是猜的。
+            let mut fallback: Vec<(String, Value)> = local_devices
+                .iter()
+                .filter(|(_, _, dir)| dir.as_path() == real_dir.as_path())
+                .map(|(key, value, _)| (key.clone(), value.clone()))
+                .collect();
+            if fallback.is_empty() {
+                if let Some((key, value, _)) = local_devices.first() {
+                    fallback.push((key.clone(), value.clone()));
+                }
+            }
+            super::store::append_log(
+                &super::paths::checkin_log_file_for(variant),
+                &format!(
+                    "重建槽位：本次续期未使用设备凭证，设备材料回落本机候选条目（{} 条）",
+                    fallback.len()
+                ),
+            );
+            fallback
+        }
+    };
 
     // ③ 归属预判（本地，**不做裁决**）：只记下「JWT 声明就是本账号」这个事实。
     //
@@ -1598,10 +1641,28 @@ async fn materialize_snapshot_gated(variant: TraeVariant, uid: &str) -> Result<V
         super::icube::CLOUDIDE_KEY.to_string(),
         Value::String(envelope),
     );
-    for (key, value) in carried {
-        written.insert(key, value);
+    for (key, value) in usertag_carried.iter().chain(carried_device.iter()) {
+        written.insert(key.clone(), value.clone());
     }
     written.insert("iCubeNativeAppStartSetup".to_string(), Value::Bool(true));
+
+    // ⑧' 写盘前复核设备一致性（评审 P2，2026-12-11）：槽位里的设备必须就是本次续期
+    //     实际签名的那一台。不一致的槽位「能建成功」，却在客户端下一次续期时才暴露
+    //     （20403/20405），所以宁可在这里中止。
+    if let Some(used) = exchanged.device_id.as_deref() {
+        let slot_device = written
+            .keys()
+            .find_map(|key| key.strip_prefix(super::icube::ICUBE_DC_PREFIX));
+        if slot_device != Some(used) {
+            return Err(format!(
+                "写盘前复核失败：槽位设备（{}）与本次续期实际使用的设备（{}）不一致，已中止",
+                slot_device
+                    .map(super::store::mask)
+                    .unwrap_or_else(|| "无".into()),
+                super::store::mask(used)
+            ));
+        }
+    }
 
     // ⑧ 写盘前自检：用**生产判据**复核自己刚构造的结果。
     //
@@ -1633,6 +1694,47 @@ async fn materialize_snapshot_gated(variant: TraeVariant, uid: &str) -> Result<V
         "refreshRotated": rotated.is_some(),
         "tokenExpiresAt": plain["expiredAt"],
     }))
+}
+
+/// 本机**全部候选目录**里的 `icube-dc` 设备条目：`(key, value, 所在目录)`。
+///
+/// `primary_dir` / `primary_object` 是写侧目录（[`super::platform::detect_data_dir_for`]）
+/// 已读出的那份，排在首位；其余候选目录按活跃度降序补在后面。
+///
+/// 存在的理由（评审 P2，2026-12-11）：同一变体可能有多个候选目录（TraeWork 遗留
+/// 程序位），各自装着**不同设备**。重建槽位必须挑选 exchange **实际使用**的那一台，
+/// 不能想当然拿首个目录的 —— 否则槽位与续期材料不是同一台设备，客户端下次续期
+/// 会被上游判 20403/20405。
+fn local_device_entries(
+    variant: TraeVariant,
+    primary_dir: &std::path::Path,
+    primary_object: &Value,
+) -> Vec<(String, Value, std::path::PathBuf)> {
+    let mut out: Vec<(String, Value, std::path::PathBuf)> = Vec::new();
+    let mut push_from = |dir: &std::path::Path, object: &Value| {
+        if let Some(map) = object.as_object() {
+            for (key, value) in map {
+                if key.starts_with(super::icube::ICUBE_DC_PREFIX) {
+                    out.push((key.clone(), value.clone(), dir.to_path_buf()));
+                }
+            }
+        }
+    };
+    push_from(primary_dir, primary_object);
+    for dir in super::platform::data_dirs_by_activity_for(variant) {
+        if dir.as_path() == primary_dir {
+            continue;
+        }
+        let path = super::icube::storage_path_in_dir(&dir);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(object) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        push_from(&dir, &object);
+    }
+    out
 }
 
 /// 轮换后的凭据是否允许写回账号库。
@@ -1943,6 +2045,43 @@ fn missing_snapshot_flag_and_probe_agree() {
     ));
 }
 
+/// 只读：打印引导框此刻看到的 readiness（与前端 `trae_login_readiness` 同一个函数）。
+///
+/// 运行：`ACC_READY_UID=<uid> cargo test -p buddy-switch-core --lib readiness_probe -- --ignored --nocapture`
+///
+/// D63 三条边界验收用：`hasSnapshot=false` 且 `clientStateComplete=false` 时，引导框必须
+/// 继续等待；两者任一为 true 才会 ready 并在 3 秒后自动继续。
+#[ignore = "只读：需 ACC_READY_UID"]
+#[test]
+fn readiness_probe() {
+    let variant = match std::env::var("ACC_READY_VARIANT").as_deref() {
+        Ok("trae") => TraeVariant::Trae,
+        Ok("work") => TraeVariant::TraeWork,
+        Ok("global") => TraeVariant::Global,
+        Ok("merged") => TraeVariant::TraeMerged,
+        Ok("") | Err(_) => TraeVariant::default(),
+        Ok(other) => panic!("未知 ACC_READY_VARIANT={other}（trae|work|global|merged）"),
+    };
+    let uid = std::env::var("ACC_READY_UID").expect("必须设置 ACC_READY_UID");
+    let value = crate::modules::trae::handlers::login_readiness_for(variant, &uid)
+        .expect("读取 readiness 失败");
+    println!(
+        "[ready] {}",
+        serde_json::to_string_pretty(&value).unwrap_or_default()
+    );
+    let flag = |key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let verdict = value.get("verdict").and_then(Value::as_str).unwrap_or("?");
+    let (snapshot, complete) = (flag("hasSnapshot"), flag("clientStateComplete"));
+    println!(
+        "[ready] verdict={verdict} hasSnapshot={snapshot} clientStateComplete={complete} → {}",
+        if snapshot || complete {
+            "引导框会 ready（3 秒后自动继续）"
+        } else {
+            "引导框会继续等待（不会自动切换）"
+        }
+    );
+}
+
 /// V4 **只读预检**：不联网、不轮换、不写盘，只回答「`v4_refresh_probe` 会不会因前置条件失败」。
 ///
 /// 运行：
@@ -2029,9 +2168,8 @@ fn v4_precheck() {
             (Some(slot_token), Some(account_token)) if slot_token == account_token => {
                 println!("[v4-precheck] 槽位与账号库同代: PASS");
             }
-            (Some(_), Some(_)) => failures.push(
-                "槽位与账号库不是同一代 refresh：先切到该账号一次，让代次闸门对齐".into(),
-            ),
+            (Some(_), Some(_)) => failures
+                .push("槽位与账号库不是同一代 refresh：先切到该账号一次，让代次闸门对齐".into()),
             (_, None) => failures.push("账号库没有 refresh_token：只能重新授权".into()),
             (None, _) => {}
         },
@@ -2132,6 +2270,7 @@ fn v4_precheck() {
 #[tokio::test]
 async fn v4_refresh_probe() {
     use crate::modules::trae::account;
+    use crate::modules::trae::credential_sync;
     use crate::modules::trae::icube;
     use crate::modules::trae::paths;
     use crate::modules::trae::platform;
@@ -2175,13 +2314,29 @@ async fn v4_refresh_probe() {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    assert!(!before_jwt.is_empty(), "槽位 cloudide 缺 token：不是一份可用现场");
+    assert!(
+        !before_jwt.is_empty(),
+        "槽位 cloudide 缺 token：不是一份可用现场"
+    );
 
     let account_before = account::find_for(variant, &uid).expect("账号不在账号库");
     assert_eq!(
         account_before.refresh_token.as_deref(),
         Some(slot_refresh.as_str()),
         "槽位与账号库不是同一代凭据：先切到该账号一次，让代次闸门对齐"
+    );
+
+    // ★ 只读探针必须在**续期调用之前**用只读方式确认现场归属（评审 P2，2026-12-11）。
+    //
+    // `refresh_jwt_forced_for` 只在实时目录登录着**同一个 uid** 时才让位；现场登录的是
+    // 另一个账号时，它会先 exchange（轮换 refresh 并写回账号库），直到下面那条断言才
+    // 失败 —— 那时槽位里的旧凭据已经被换掉，「只读探针」反而毁掉了现场。
+    let live = credential_sync::live_credential_for(variant);
+    assert_eq!(
+        live.as_ref().map(|live| live.user_id.as_str()),
+        Some(uid.as_str()),
+        "客户端现场登录的不是该账号：本探针只读，拒绝在错账号现场续期；\
+         请先在客户端登录该账号并完全退出"
     );
 
     let refreshed = account::refresh_jwt_forced_for(variant, &uid)
