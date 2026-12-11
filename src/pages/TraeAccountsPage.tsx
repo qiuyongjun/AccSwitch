@@ -533,6 +533,13 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
      */
     preflight: TraeSwitchPreflight | null;
     rebuildMissingSnapshot: boolean;
+    /**
+     * 失效会话的**严格恢复**：执行期必须确认补存出的登录态推进了账号库。
+     *
+     * 只在 `SessionDead` 账号走补存恢复时置 `true`；普通缺快照切换保持原语义，
+     * 否则「账号库与客户端本来就是同一代」的正常补存会被严格口径误伤。
+     */
+    requireLiveSave: boolean;
   } | null>(null);
   /** 预检请求序号：连点两个账号时只让最后一次结果落到确认框。 */
   const switchPreflightSeq = useRef(0);
@@ -978,6 +985,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     accountName: string,
     allowStaleSnapshot = false,
     rebuildMissingSnapshot = false,
+    requireLiveSave = false,
   ): Promise<{ ok: boolean; error?: string }> {
     const key = `switch-${userId}@${programVariant}`;
     if (busy !== null || switchRunningRef.current) {
@@ -1036,6 +1044,8 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         allowStaleSnapshot,
         /* 只有用户确认「重建并切换」时才开启，普通切换仍复用既有自动补存。 */
         rebuildMissingSnapshot,
+        /* 失效账号恢复：执行期必须确认真的保存了当前登录态，采纳也必须成功。 */
+        requireLiveSave,
       });
       const launchStep = outcome.steps?.find((step) => step.stage === "launch");
       const last = outcome.steps?.[outcome.steps.length - 1];
@@ -1361,7 +1371,8 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     if (seq !== switchPreflightSeq.current) return;
     const name = displayText(account.name)?.trim() || account.userId;
     // 已作废的会话不能恢复；目标账号刚完成登录且缺快照时，保留关闭后补存的新现场。
-    if (traeSwitchBlockedBySessionDead(account) && !prepared.canSaveLiveState) {
+    const sessionDead = traeSwitchBlockedBySessionDead(account);
+    if (sessionDead && !prepared.canSaveLiveState) {
       toast.error(`${name} · ${t("trae.page.accounts.toolbar.statusBucket.needsRelogin")}`, {
         description: account.cooldownReason?.trim() || undefined,
       });
@@ -1372,7 +1383,10 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
       name,
       variant: programVariant,
       label,
-      ...prepared,
+      preflight: prepared.preflight,
+      rebuildMissingSnapshot: prepared.rebuildMissingSnapshot,
+      /* 严格恢复只用于失效会话：普通缺快照切换沿用原补存语义，不能被严格口径误伤。 */
+      requireLiveSave: sessionDead && prepared.canSaveLiveState,
     });
   }
 
@@ -3996,6 +4010,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
               target.preflight?.state === "stale" ||
                 target.preflight?.state === "divergent",
               target.rebuildMissingSnapshot,
+              target.requireLiveSave,
             );
           }
         }}

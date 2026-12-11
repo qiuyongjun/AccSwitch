@@ -837,13 +837,16 @@ pub fn autosave_logins() -> Value {
     let mut errors: Vec<String> = Vec::new();
     for variant in TraeVariant::all() {
         match profile::autosave_login_for(variant) {
-            Ok(Some((user_id, file_count))) => saved.push(json!({
-                "variant": variant.as_str(),
-                "variantLabel": variant.display_name(),
-                "userId": user_id,
-                "name": account::display_name_for(variant, &user_id),
-                "fileCount": file_count,
-            })),
+            Ok(Some(outcome)) => {
+                let name = account::display_name_for(variant, &outcome.user_id);
+                saved.push(json!({
+                    "variant": variant.as_str(),
+                    "variantLabel": variant.display_name(),
+                    "userId": outcome.user_id,
+                    "name": name,
+                    "fileCount": outcome.file_count,
+                }));
+            }
             Ok(None) => {}
             Err(error) => errors.push(format!("{}: {error}", variant.display_name())),
         }
@@ -943,6 +946,11 @@ pub fn parse_switch_options(params: &Value) -> Result<SwitchOptions, String> {
         // 用户在「快照较旧」警示里明确确认后才带这个键；缺省 = 拒绝旧快照。
         allow_stale_snapshot: params
             .get("allowStaleSnapshot")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        // 失效账号恢复：执行期必须确认走补存且新凭据采纳成功（见 SwitchOptions 文档）。
+        require_live_save: params
+            .get("requireLiveSave")
             .and_then(Value::as_bool)
             .unwrap_or(false),
         // 变体与其他 handler 走同一个解析器：老请求没有这个键时回落默认变体，

@@ -918,6 +918,16 @@ pub struct SwitchOptions {
     /// 快照更旧就**在关闭客户端之前**拒绝，避免未经确认恢复较旧凭据
     /// （2026-12-05 真机事故的防线见 [`crate::modules::trae::credential_sync`]）。
     pub allow_stale_snapshot: bool,
+    /// 本次切换**必须走「保存当前客户端登录态」的路径**，而不是恢复既有快照。
+    ///
+    /// 前端只在「失效账号（`SessionDead`）+ 预检时缺快照 + 现场完整可保存」的
+    /// 恢复场景传入（普通缺快照切换保持原语义）。置 `true` 时执行期必须同时满足：
+    /// - 目标快照在确认后仍未出现：出现即中止（不恢复既有快照，避免把当前有效登录
+    ///   覆盖成失效会话）；
+    /// - 补存出的登录态必须被判定为**更新的一代且采纳成功**：账号库不能留着失效凭据，
+    ///   也不能把账号库里的旧凭据写回新登录态（`Stale` 分支一律中止，见
+    ///   [`credential_gate_for_switch`] 的 `strict_recovery`）。
+    pub require_live_save: bool,
 }
 
 /// 切换结果。
@@ -2200,12 +2210,38 @@ fn missing_snapshot_reason(variant: TraeVariant, target: &str, can_save: bool) -
 
 /// 切换前的凭据代次闸门（第 1b 步 / live 补存后的第 4b-1 步共用）。
 ///
-/// 与原先的内联块逐条一致：
+/// 普通切换与**失效账号的严格恢复**共用本闸门，差别只在 `strict_recovery`。
+///
+/// ## 普通切换（`strict_recovery = false`）
+///
 /// - `Stale`：先用账号库当前一代就地更新快照（只写槽位，不碰客户端）；
 ///   更新不了且用户未确认 ⇒ 返回 `Err`，调用方必须中止；
 /// - `Newer`：把快照里更新的一代采纳进账号库；
 /// - `Divergent`：两条不同登录会话，未确认 ⇒ `Err`；
 /// - `Current` / `Missing` / `Unverifiable`：只记录步骤。
+///
+/// ## 严格恢复（`strict_recovery = true`，即 [`SwitchOptions::require_live_save`]）
+///
+/// 补存出的登录态是本次恢复**唯一的新现场**：只有它被判定为更新的新一代、且采纳
+/// 真的推进了账号库，才允许报成功。
+///
+/// - `Newer`：采纳必须成功（`Ok(true)`），否则 `Err`；
+/// - `Stale`：**绝不**执行「用账号库更新快照」—— 账号库此刻可能正是被吊销的旧凭据，
+///   而新登录令牌的到期时间可能更早，回写会把失效凭据灌进新登录态（评审 P1，
+///   2026-12-11）。严格恢复直接 `Err`，不碰快照；
+/// - `Current`：若 `adoption_evidence` 证明账号库当前这一代**就是本次补存刚采纳的**
+///   指纹，则它是新会话，放行；否则无法证明重新登录发生过，`Err`（评审 P2，2026-12-11）；
+/// - `Unverifiable` / `Missing` / `Divergent`：无法证明补存出的登录态是重新登录后的
+///   新会话（本地完整的旧登录态也可能属于已吊销的会话），一律 `Err`，
+///   不「记录跳过、继续切换」而假报成功（评审 P2，2026-12-11）。
+///
+/// `adoption_evidence` 是第 1 步自动补存返回的**本次采纳指纹**：自动补存可能已经把
+/// 客户端新凭据写进账号库，若 1b 再看到 `Current` 就判失败，会把「已经修好」的账号
+/// 误报成「需要重新授权」（2026-12-11 真机评审）。证据必须与账号库**当前**指纹一致，
+/// 否则仍按无法证实的同代处理。
+///
+/// `allow_stale_snapshot` 只对普通切换生效：严格恢复忽略它 —— 用户确认不能替代
+/// 「补存凭据必须推进账号库」这条证据。
 ///
 /// ## ★ 为什么 live 补存后还要再跑一次
 ///
@@ -2217,6 +2253,8 @@ fn credential_gate_for_switch(
     variant: TraeVariant,
     target: &str,
     allow_stale_snapshot: bool,
+    strict_recovery: bool,
+    adoption_evidence: Option<&str>,
     emit: &mut dyn FnMut(SwitchStep),
 ) -> Result<(), String> {
     match credential_sync::inspect_for(variant, target).state {
@@ -2224,6 +2262,22 @@ fn credential_gate_for_switch(
             snapshot_exp,
             account_exp,
         } => {
+            // ★ 严格恢复（评审 P1，2026-12-11）：补存出的新登录态是本次恢复唯一的
+            //   新现场。账号库此时可能正是被吊销的旧凭据 —— 若它的到期时间更晚
+            //   （新登录令牌到期更早），下面「用账号库当前一代更新快照」会把失效凭据
+            //   写回新登录态，并且照样报切换成功。严格恢复在此直接中止，绝不回写。
+            if strict_recovery {
+                let message = format!(
+                    "补存出的登录态被判为比账号库更旧（快照凭据到期 {}，账号库凭据到期 {}）。\
+                     新登录令牌的到期时间可能早于账号库里的旧凭据，无法确认它是重新登录后的\
+                     新一代；严格恢复不会用账号库里的凭据覆盖这份新登录态，已中止且未报告成功。\
+                     请重新授权该账号后再切换。",
+                    credential_sync::format_ts(snapshot_exp),
+                    credential_sync::format_ts(account_exp),
+                );
+                emit(SwitchStep::new("credential", "fail", message.clone()));
+                return Err(message);
+            }
             // 先尝试用账号库**当前一代**就地更新快照（只写槽位，不碰客户端）。
             // 成功则快照已与账号库同代，直接切换；失败/不适用再走原的人工确认路径。
             match crate::modules::trae::snapshot_update::update_snapshot_credentials_locked(
@@ -2279,20 +2333,48 @@ fn credential_gate_for_switch(
                     "ok",
                     "已把快照里更新的凭据采纳进账号库",
                 )),
-                Ok(false) => emit(SwitchStep::new(
-                    "credential",
-                    "skip",
-                    "快照凭据不落后于账号库",
-                )),
-                Err(error) => emit(SwitchStep::new(
-                    "credential",
-                    "skip",
-                    format!("采纳快照凭据失败（不阻断切换）: {error}"),
-                )),
+                Ok(false) => {
+                    if strict_recovery {
+                        let message = "快照凭据没有推进账号库（账号库可能仍是失效凭据）；\
+                                       本次切换要求新凭据采纳成功，已中止"
+                            .to_string();
+                        emit(SwitchStep::new("credential", "fail", message.clone()));
+                        return Err(message);
+                    }
+                    emit(SwitchStep::new(
+                        "credential",
+                        "skip",
+                        "快照凭据不落后于账号库",
+                    ));
+                }
+                Err(error) => {
+                    if strict_recovery {
+                        let message = format!(
+                            "采纳快照凭据失败（{error}）；本次切换要求账号库同步到新凭据，已中止"
+                        );
+                        emit(SwitchStep::new("credential", "fail", message.clone()));
+                        return Err(message);
+                    }
+                    emit(SwitchStep::new(
+                        "credential",
+                        "skip",
+                        format!("采纳快照凭据失败（不阻断切换）: {error}"),
+                    ));
+                }
             }
         }
         SnapshotCredentialState::Divergent => {
             // 两侧各属不同的登录会话：按 exp 无法判断新旧，**不得自动放行**。
+            // 严格恢复里「用户确认」也不能替代证据：无法证明补存出的登录态是
+            // 重新登录后的新会话 ⇒ 直接中止（评审 P2，2026-12-11）。
+            if strict_recovery {
+                let message = "补存出的登录态与账号库不是同一条登录会话，\
+                               无法确认它属于重新登录后的新会话。\
+                               严格恢复已中止且未报告成功；请重新授权该账号后再切换。"
+                    .to_string();
+                emit(SwitchStep::new("credential", "fail", message.clone()));
+                return Err(message);
+            }
             if !allow_stale_snapshot {
                 let message = credential_sync::divergent_switch_message(target);
                 emit(SwitchStep::new("credential", "fail", message.clone()));
@@ -2304,14 +2386,77 @@ fn credential_gate_for_switch(
                 "快照与账号库不是同一条登录会话（已按用户确认强制切换）",
             ));
         }
-        SnapshotCredentialState::Current => emit(SwitchStep::new(
-            "credential",
-            "ok",
-            "快照与账号库是同一代凭据",
-        )),
-        SnapshotCredentialState::Missing | SnapshotCredentialState::Unverifiable => emit(
-            SwitchStep::new("credential", "skip", "无法比对快照与账号库的凭据代次，跳过"),
-        ),
+        SnapshotCredentialState::Current => {
+            // ★ 严格恢复（评审 P2，2026-12-11）：同代意味着补存出的登录态与账号库
+            //   是同一份凭据 —— 对失效账号来说，这份「本地完整的旧登录态」很可能
+            //   正是已被吊销的会话。唯一例外是 `adoption_evidence`：第 1 步自动补存
+            //   已经成功把**客户端新凭据**采纳进账号库，1b 看到的同代是刚采纳的新一代，
+            //   不是旧会话；此时必须放行（否则账号已更新，用户却被要求重新授权）。
+            if strict_recovery {
+                let adopted_now = adoption_evidence.is_some_and(|evidence| {
+                    account::find_for(variant, target)
+                        .map(|record| {
+                            credential_lineage::fingerprint(
+                                &record.jwt,
+                                record.refresh_token.as_deref(),
+                            ) == evidence
+                        })
+                        .unwrap_or(false)
+                });
+                if !adopted_now {
+                    let message = "补存出的登录态与账号库仍是同一代凭据（可能就是已经被吊销的\
+                                   旧会话），没有可采纳的新一代。严格恢复要求补存凭据必须推进\
+                                   账号库，已中止且未报告成功；请重新授权该账号后再切换。"
+                        .to_string();
+                    emit(SwitchStep::new("credential", "fail", message.clone()));
+                    return Err(message);
+                }
+                emit(SwitchStep::new(
+                    "credential",
+                    "ok",
+                    "本次补存已把客户端更新的凭据采纳进账号库（两侧同代）",
+                ));
+            } else {
+                emit(SwitchStep::new(
+                    "credential",
+                    "ok",
+                    "快照与账号库是同一代凭据",
+                ));
+            }
+        }
+        SnapshotCredentialState::Missing => {
+            // 严格恢复走到 Missing 只有一种可能：补存应当已写出登录态，却读不到它。
+            // 无法确认「确实保存了当前登录态」⇒ 不得报成功（评审 P2，2026-12-11）。
+            if strict_recovery {
+                let message = "补存出的登录态缺失，无法确认已保存当前登录态。\
+                               严格恢复已中止且未报告成功，请重试。"
+                    .to_string();
+                emit(SwitchStep::new("credential", "fail", message.clone()));
+                return Err(message);
+            }
+            emit(SwitchStep::new(
+                "credential",
+                "skip",
+                "无法比对快照与账号库的凭据代次，跳过",
+            ))
+        }
+        SnapshotCredentialState::Unverifiable => {
+            // ★ 严格恢复（评审 P2，2026-12-11）：比不出代次就无法证明这份本地完整的
+            //   登录态属于重新登录后的新会话，不能当成成功。
+            if strict_recovery {
+                let message = "无法比对补存出的登录态与账号库的代次，\
+                               无法确认它属于重新登录后的新会话。\
+                               严格恢复已中止且未报告成功；请重新授权该账号后再切换。"
+                    .to_string();
+                emit(SwitchStep::new("credential", "fail", message.clone()));
+                return Err(message);
+            }
+            emit(SwitchStep::new(
+                "credential",
+                "skip",
+                "无法比对快照与账号库的凭据代次，跳过",
+            ))
+        }
     }
     Ok(())
 }
@@ -2560,25 +2705,50 @@ where
     //   预检查放行。真正的补存必须等第 3 步关闭客户端之后（第 4b 步）—— 运行中的
     //   客户端锁着 `state.vscdb` / Cookies，在这里复制只会产出坏快照。
     let mut live_target_backup = false;
+    // 第 1 步自动补存可能已经把客户端新凭据采纳进账号库；把**本次采纳指纹**交给
+    // 1b 严格闸门。否则闸门随后看到「两侧同代」，会把刚修好的账号误判成旧会话
+    // （评审 P2，2026-12-11）。
+    let mut autosave_adoption: Option<String> = None;
     let target_slot_ready = paths::profile_dir_for(variant, &target)
         .map(|dir| dir.is_dir())
         .unwrap_or(false);
+    // ★ 失效账号的恢复路径：确认时现场缺快照、要求「保存当前登录态」。执行阶段若
+    //   目标快照已出现（预检后被导入 / 并发保存），恢复它就会覆盖当前有效登录，
+    //   必须中止而不是照常恢复（评审 P2，2026-12-11）。
+    if options.require_live_save && target_slot_ready {
+        let message = "本次切换要求保存当前客户端登录态，但确认后目标账号已有登录态快照\
+                       （可能被导入或并发保存）。为避免恢复既有快照覆盖当前登录，已中止，请重试。"
+            .to_string();
+        emit(
+            &mut outcome,
+            SwitchStep::new("fatal", "fail", message.clone()),
+        );
+        outcome.error = Some(message);
+        return outcome;
+    }
     if !target_slot_ready {
         // ★ 缺快照时先做一次自动补存：用户可能刚在客户端登录了目标账号、随后关掉了
         //   客户端（这正是「按提示登录后回来重试」的路径）。补存**不会关闭客户端**
         //   （运行中直接跳过），所以这里可以安全调用；补完再判一次，成功就继续切换。
         let autosaved = autosave_login_locked(variant).ok().flatten();
+        autosave_adoption = autosaved
+            .as_ref()
+            .filter(|saved| saved.user_id == target)
+            .and_then(|saved| saved.adopted_fingerprint.clone());
         if paths::profile_dir_for(variant, &target)
             .map(|dir| dir.is_dir())
             .unwrap_or(false)
         {
-            if let Some((user_id, count)) = autosaved {
+            if let Some(saved) = &autosaved {
                 emit(
                     &mut outcome,
                     SwitchStep::new(
                         "precheck",
                         "ok",
-                        format!("已自动保存账号 {user_id} 的登录态（{count} 个文件）"),
+                        format!(
+                            "已自动保存账号 {} 的登录态（{} 个文件）",
+                            saved.user_id, saved.file_count
+                        ),
                     ),
                 );
             }
@@ -2618,12 +2788,22 @@ where
     // 「保存登录态」只更新快照。恢复旧快照可能导致客户端要求重新登录，
     // 但代次落后不等于令牌已过期；2026-12-05 的真机事故由此保护。
     // 这里默认拒绝；前端在用户确认后带 `allowStaleSnapshot: true` 再调一次。
+    //
+    // ★ 严格恢复的复核只针对**此刻已经存在**的快照：目标槽位缺失时正是 live 补存
+    //   （第 4b-0 步）要补的那一份，补完由第 4b-1 步再复核。若这里按严格口径把
+    //   `Missing` 当失败，恢复路径会在补存之前就被自己挡住（评审 P2，2026-12-11）。
+    let strict_gate_now = options.require_live_save
+        && paths::profile_dir_for(variant, &target)
+            .map(|dir| dir.is_dir())
+            .unwrap_or(false);
     let credential_gate = {
         let mut gate_emit = |step: SwitchStep| emit(&mut outcome, step);
         credential_gate_for_switch(
             variant,
             &target,
             options.allow_stale_snapshot,
+            strict_gate_now,
+            autosave_adoption.as_deref(),
             &mut gate_emit,
         )
     };
@@ -2841,6 +3021,10 @@ where
                 variant,
                 &target,
                 options.allow_stale_snapshot,
+                options.require_live_save,
+                // 4b-0 的 live 补存只写槽位、不做采纳；这里的 Newer 分支会自己采纳，
+                // 没有「刚采纳」的证据可传。
+                None,
                 &mut gate_emit,
             )
         };
@@ -3489,6 +3673,19 @@ pub fn save_current_login_for(variant: TraeVariant, user_id: &str) -> Result<u64
     Ok(count)
 }
 
+/// 一次自动补存的结果。
+///
+/// `adopted_fingerprint` 是**本次补存后真的采纳进账号库**的那一代凭据组指纹：
+/// 切换的严格恢复（[`SwitchOptions::require_live_save`]）用它证明「两侧同代」是
+/// **刚采纳的新一代**，而不是本地残留的旧会话（评审 P2，2026-12-11）。
+/// `None` = 本次没有可采纳的新一代（账号库本来就同代或更新）。
+#[derive(Debug, Clone)]
+pub struct AutosaveOutcome {
+    pub user_id: String,
+    pub file_count: u64,
+    pub adopted_fingerprint: Option<String>,
+}
+
 /// 自动保存 / 更新「客户端当前登录账号」的登录态快照（幂等、**不关客户端**）。
 ///
 /// ## 为什么需要它
@@ -3508,9 +3705,9 @@ pub fn save_current_login_for(variant: TraeVariant, user_id: &str) -> Result<u64
 /// 覆盖方向永远是「新 → 旧」：实时凭据解不出 / 比快照旧时一律不动，
 /// 旧快照不会被更旧的实时状态回灌。
 ///
-/// 返回 `Some((uid, 文件数))` = 本次真的保存了；`None` = 条件不满足（静默跳过）。
+/// 返回 `Some(结果)` = 本次真的保存了；`None` = 条件不满足（静默跳过）。
 /// 客户端还在跑时不要调用 [`save_current_login_for`] 兜底：那会关掉并重启客户端。
-pub fn autosave_login_for(variant: TraeVariant) -> Result<Option<(String, u64)>, String> {
+pub fn autosave_login_for(variant: TraeVariant) -> Result<Option<AutosaveOutcome>, String> {
     let _profile_guard = profile_op_lock();
     // 跨进程租约拿不到（后台 server 正在写）⇒ 本轮跳过，下一轮再试。
     let _lease = match profile_lease::try_acquire(variant, "autosave") {
@@ -3521,7 +3718,19 @@ pub fn autosave_login_for(variant: TraeVariant) -> Result<Option<(String, u64)>,
 }
 
 /// [`autosave_login_for`] 的**无锁实现**：调用方必须已持有 [`profile_op_lock`]。
-fn autosave_login_locked(variant: TraeVariant) -> Result<Option<(String, u64)>, String> {
+fn autosave_login_locked(variant: TraeVariant) -> Result<Option<AutosaveOutcome>, String> {
+    autosave_login_impl(variant, platform::is_running_for(variant))
+}
+
+/// [`autosave_login_locked`] 的可注入实现：`client_running` 由调用方取证。
+///
+/// 单独拆出来是为了让「客户端已退出 → 补存 → 采纳 → 严格闸门」这条成功路径
+/// **不依赖真实进程表**：测试传 `false` 即可在隔离目录里跑完整条链路，而生产仍由
+/// [`autosave_login_locked`] 用 [`platform::is_running_for`] 取证。
+fn autosave_login_impl(
+    variant: TraeVariant,
+    client_running: bool,
+) -> Result<Option<AutosaveOutcome>, String> {
     let Some(dir) = snapshot_data_dir_for(variant).filter(|dir| dir.is_dir()) else {
         return Ok(None);
     };
@@ -3532,7 +3741,7 @@ fn autosave_login_locked(variant: TraeVariant) -> Result<Option<(String, u64)>, 
         .accounts
         .iter()
         .any(|record| account::resolve_user_id(record) == user_id);
-    if !known || platform::is_running_for(variant) || !client_state_looks_complete(&dir) {
+    if !known || client_running || !client_state_looks_complete(&dir) {
         return Ok(None);
     }
     // 守卫的取证目录与 `backup_to_slot_for` 的源目录同源；不合就静默跳过，交给用户手动保存。
@@ -3548,15 +3757,23 @@ fn autosave_login_locked(variant: TraeVariant) -> Result<Option<(String, u64)>, 
     let _ = set_current_account_for(variant, &user_id);
     // 自动补存读的就是客户端此刻的登录 uid：观察记录同步更新。
     record_last_client_account_for(variant, &user_id);
-    /* 与「保存登录态」同一条同步规则：客户端可能比账号库新。 */
+    /* 与「保存登录态」同一条同步规则：客户端可能比账号库新。
+    采纳成功后保留**账号库当前一代的指纹**：切换的 1b 严格闸门看到「两侧同代」时，
+    用它区分「刚采纳的新一代」与「本地残留的旧会话」（评审 P2，2026-12-11）。 */
+    let mut adopted_fingerprint = None;
     match credential_sync::adopt_newest_available_for(variant, &user_id) {
-        Ok(Some(source)) => store::append_log(
-            &paths::switcher_log_file_for(variant),
-            &format!(
-                "自动保存后已同步较新凭据到账号库: user={user_id} source={}",
-                source.as_str()
-            ),
-        ),
+        Ok(Some(source)) => {
+            adopted_fingerprint = account::find_for(variant, &user_id).map(|record| {
+                credential_lineage::fingerprint(&record.jwt, record.refresh_token.as_deref())
+            });
+            store::append_log(
+                &paths::switcher_log_file_for(variant),
+                &format!(
+                    "自动保存后已同步较新凭据到账号库: user={user_id} source={}",
+                    source.as_str()
+                ),
+            );
+        }
         Ok(None) => {}
         Err(error) => credential_sync::log_adoption_error(variant, &user_id, &error),
     }
@@ -3571,7 +3788,11 @@ fn autosave_login_locked(variant: TraeVariant) -> Result<Option<(String, u64)>, 
             }
         ),
     );
-    Ok(Some((user_id, count)))
+    Ok(Some(AutosaveOutcome {
+        user_id,
+        file_count: count,
+        adopted_fingerprint,
+    }))
 }
 
 /// 是否应（重新）保存登录态快照（纯函数，便于单测）。
@@ -4616,6 +4837,7 @@ mod tests {
             reset_device: false,
             variant: TraeVariant::default(),
             allow_stale_snapshot: false,
+            require_live_save: false,
         };
         let outcome = switch_account(&options, |_| {});
         assert!(!outcome.success);
@@ -4632,6 +4854,343 @@ mod tests {
         // 预检查失败 → 直接 fatal，不进入停止/恢复流程
         assert_eq!(stages.first().copied(), Some("fatal"));
         assert!(!stages.contains(&"stop"));
+    }
+
+    /// ★【评审 P2，2026-12-11】失效账号恢复在**执行期**必须确认真的走补存。
+    ///
+    /// 预检后若出现目标快照（导入 / 并发保存），继续恢复它会把当前有效登录覆盖成
+    /// 失效会话；`require_live_save` 必须在关闭客户端之前中止。
+    #[test]
+    fn switch_require_live_save_refuses_an_existing_snapshot_before_touching_client() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "u-require-live-save";
+        let dir = paths::profile_dir_for(variant, uid).expect("安全 uid");
+        std::fs::create_dir_all(dir.join("User").join("globalStorage")).unwrap();
+        std::fs::write(icube::storage_path_in_dir(&dir), br#"{}"#).unwrap();
+
+        let options = SwitchOptions {
+            user_id: uid.into(),
+            launch: false,
+            variant,
+            require_live_save: true,
+            ..Default::default()
+        };
+        let outcome = switch_account(&options, |_| {});
+        assert!(!outcome.success);
+        let error = outcome.error.unwrap_or_default();
+        assert!(error.contains("保存当前客户端登录态"), "{error}");
+        let stages: Vec<&str> = outcome.steps.iter().map(|s| s.stage).collect();
+        assert!(stages.contains(&"fatal"), "{stages:?}");
+        assert!(!stages.contains(&"stop"), "不得关闭客户端: {stages:?}");
+        assert!(!stages.contains(&"restore"));
+    }
+
+    /// ★【评审 P2，2026-12-11】失效账号恢复要求新凭据**采纳成功**。
+    ///
+    /// 构造：快照比账号库新（Newer），但快照的设备身份与账号库绑定不一致 ⇒
+    /// 采纳被守卫拒绝。恢复路径（strict_recovery=true）必须中止；
+    /// 普通切换（false）保持「记录跳过、不阻断」。
+    #[test]
+    fn switch_requires_adoption_on_the_session_dead_recovery_path() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "u-adopt-guard";
+
+        let mut bindings = std::collections::HashMap::new();
+        bindings.insert(uid.to_string(), "dev-other".to_string());
+        crate::modules::trae::account::save_accounts_for(
+            variant,
+            &crate::modules::trae::account::AccountsFile {
+                accounts: vec![crate::modules::trae::account::RawAccount {
+                    name: "adopt".into(),
+                    user_id: Some(uid.into()),
+                    jwt: icube::test_support::bare_jwt(uid, 1000),
+                    refresh_token: Some("rt-old".into()),
+                    added_at: None,
+                    updated_at: None,
+                    remark: None,
+                }],
+                device_bindings: bindings,
+            },
+        )
+        .expect("账号库应能写入");
+
+        let dir = paths::profile_dir_for(variant, uid).expect("安全 uid");
+        std::fs::create_dir_all(dir.join("User").join("globalStorage")).unwrap();
+        let mut storage = serde_json::Map::new();
+        storage.insert(
+            icube::CLOUDIDE_KEY.to_string(),
+            serde_json::json!(icube::test_support::synthetic_cloudide_envelope(uid, 2000)),
+        );
+        storage.insert(
+            format!("{}dev-slot", icube::ICUBE_DC_PREFIX),
+            serde_json::json!(icube::test_support::synthetic_device_envelope()),
+        );
+        std::fs::write(
+            icube::storage_path_in_dir(&dir),
+            serde_json::to_vec(&serde_json::Value::Object(storage)).unwrap(),
+        )
+        .unwrap();
+
+        let mut steps = Vec::new();
+        let error = credential_gate_for_switch(variant, uid, false, true, None, &mut |step| {
+            steps.push(step)
+        })
+        .expect_err("设备绑定不一致的采纳失败不得被吞掉");
+        assert!(error.contains("采纳"), "{error}");
+        assert!(steps.iter().any(|step| step.status == "fail"));
+
+        credential_gate_for_switch(variant, uid, false, false, None, &mut |_| {})
+            .expect("普通切换沿用「记录跳过、不阻断」语义");
+    }
+
+    /// ★【评审 P1，2026-12-11】严格恢复不得把账号库旧凭据写回补存出的新登录态。
+    ///
+    /// 构造：账号库到期 2000（失效但 `exp` 更晚），快照到期 1000（新登录令牌到期更早）
+    /// ⇒ 判 `Stale`；快照现场完整、设备与账号库绑定一致，普通切换会把它就地更新成
+    /// 账号库那一代（回写）。严格恢复必须**不执行回写**并中止 —— 回写会把失效凭据
+    /// 灌进新登录态，还照样报成功。
+    #[test]
+    fn strict_recovery_refuses_to_overwrite_a_stale_live_snapshot() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "u-strict-stale";
+
+        let mut bindings = std::collections::HashMap::new();
+        bindings.insert(uid.to_string(), "dev-slot".to_string());
+        crate::modules::trae::account::save_accounts_for(
+            variant,
+            &crate::modules::trae::account::AccountsFile {
+                accounts: vec![crate::modules::trae::account::RawAccount {
+                    name: "stale".into(),
+                    user_id: Some(uid.into()),
+                    jwt: icube::test_support::bare_jwt(uid, 2000),
+                    refresh_token: Some("rt-old".into()),
+                    added_at: None,
+                    updated_at: None,
+                    remark: None,
+                }],
+                device_bindings: bindings,
+            },
+        )
+        .expect("账号库应能写入");
+
+        let dir = paths::profile_dir_for(variant, uid).expect("安全 uid");
+        std::fs::create_dir_all(dir.join("User").join("globalStorage")).unwrap();
+        let mut storage = serde_json::Map::new();
+        storage.insert(
+            icube::CLOUDIDE_KEY.to_string(),
+            serde_json::json!(icube::test_support::synthetic_cloudide_envelope(uid, 1000)),
+        );
+        // 现场完整 + 设备与绑定一致 ⇒ 若走普通切换，下面的回写会真的成功。
+        storage.insert(icube::SERVER_DATA_KEY.to_string(), serde_json::json!("{}"));
+        storage.insert(
+            format!("{}dev-slot", icube::ICUBE_DC_PREFIX),
+            serde_json::json!(icube::test_support::synthetic_device_envelope()),
+        );
+        std::fs::write(
+            icube::storage_path_in_dir(&dir),
+            serde_json::to_vec(&serde_json::Value::Object(storage)).unwrap(),
+        )
+        .unwrap();
+
+        let mut steps = Vec::new();
+        let error = credential_gate_for_switch(variant, uid, false, true, None, &mut |step| {
+            steps.push(step)
+        })
+        .expect_err("严格恢复不得回写账号库的旧凭据");
+        assert!(error.contains("更旧"), "{error}");
+        assert!(error.contains("未报告成功"), "{error}");
+        assert!(steps.iter().any(|step| step.status == "fail"));
+
+        // 快照必须保持补存出来的那一代：若执行了更新分支，这里会变成账号库的 2000。
+        assert_eq!(
+            credential_sync::inspect_for(variant, uid).state,
+            SnapshotCredentialState::Stale {
+                snapshot_exp: 1000,
+                account_exp: 2000,
+            },
+            "严格恢复不得触碰新登录态"
+        );
+
+        // 对照：普通切换仍会就地更新快照，证明上面的夹具确实可被回写
+        // （否则「没变」也可能只是回写失败）。
+        credential_gate_for_switch(variant, uid, false, false, None, &mut |_| {})
+            .expect("普通切换允许就地更新旧快照");
+        assert_eq!(
+            credential_sync::inspect_for(variant, uid).state,
+            SnapshotCredentialState::Current,
+            "普通切换应把快照更新到账号库这一代"
+        );
+    }
+
+    /// ★【评审 P2，2026-12-11】严格恢复不得把「同代」当成成功。
+    ///
+    /// 构造：快照与账号库是同一份凭据（`Current`）。对失效账号来说，这份本地完整的
+    /// 旧登录态很可能就是已被吊销的会话；没有可采纳的新一代 ⇒ 必须中止。
+    #[test]
+    fn strict_recovery_refuses_a_current_generation_without_a_new_session() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "u-strict-current";
+
+        crate::modules::trae::account::save_accounts_for(
+            variant,
+            &crate::modules::trae::account::AccountsFile {
+                accounts: vec![crate::modules::trae::account::RawAccount {
+                    name: "current".into(),
+                    user_id: Some(uid.into()),
+                    jwt: icube::test_support::bare_jwt(uid, 1000),
+                    // 与合成信封里的 refresh token 相同 ⇒ 指纹相同 ⇒ Current。
+                    refresh_token: Some(format!("rt-{uid}")),
+                    added_at: None,
+                    updated_at: None,
+                    remark: None,
+                }],
+                device_bindings: Default::default(),
+            },
+        )
+        .expect("账号库应能写入");
+
+        let dir = paths::profile_dir_for(variant, uid).expect("安全 uid");
+        std::fs::create_dir_all(dir.join("User").join("globalStorage")).unwrap();
+        let storage = serde_json::json!({
+            icube::CLOUDIDE_KEY: icube::test_support::synthetic_cloudide_envelope(uid, 1000),
+            icube::SERVER_DATA_KEY: "{}",
+        });
+        std::fs::write(
+            icube::storage_path_in_dir(&dir),
+            serde_json::to_vec(&storage).unwrap(),
+        )
+        .unwrap();
+
+        let mut steps = Vec::new();
+        let error = credential_gate_for_switch(variant, uid, false, true, None, &mut |step| {
+            steps.push(step)
+        })
+        .expect_err("同代登录态不得被当成恢复成功");
+        assert!(error.contains("同一代"), "{error}");
+        assert!(error.contains("未报告成功"), "{error}");
+        assert!(steps.iter().any(|step| step.status == "fail"));
+
+        // 普通切换保持原语义：同代只记录，不阻断。
+        credential_gate_for_switch(variant, uid, false, false, None, &mut |_| {})
+            .expect("普通切换不因同代而中止");
+    }
+
+    /// ★【评审 P2，2026-12-11】严格恢复不得把「无法比对」当成成功。
+    ///
+    /// 快照目录存在但 `cloudide` 解不开 ⇒ `Unverifiable`。比不出代次就无法证明
+    /// 这份本地登录态属于重新登录后的新会话 ⇒ 必须中止。
+    #[test]
+    fn strict_recovery_refuses_unverifiable_login_state() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "u-strict-unverifiable";
+
+        crate::modules::trae::account::save_accounts_for(
+            variant,
+            &crate::modules::trae::account::AccountsFile {
+                accounts: vec![crate::modules::trae::account::RawAccount {
+                    name: "unverifiable".into(),
+                    user_id: Some(uid.into()),
+                    jwt: icube::test_support::bare_jwt(uid, 1000),
+                    refresh_token: Some("rt-old".into()),
+                    added_at: None,
+                    updated_at: None,
+                    remark: None,
+                }],
+                device_bindings: Default::default(),
+            },
+        )
+        .expect("账号库应能写入");
+
+        let dir = paths::profile_dir_for(variant, uid).expect("安全 uid");
+        std::fs::create_dir_all(dir.join("User").join("globalStorage")).unwrap();
+        std::fs::write(icube::storage_path_in_dir(&dir), br#"{}"#).unwrap();
+
+        let mut steps = Vec::new();
+        let error = credential_gate_for_switch(variant, uid, false, true, None, &mut |step| {
+            steps.push(step)
+        })
+        .expect_err("无法比对代次时不得当成恢复成功");
+        assert!(error.contains("无法比对"), "{error}");
+        assert!(error.contains("未报告成功"), "{error}");
+        assert!(steps.iter().any(|step| step.status == "fail"));
+    }
+
+    /// ★【评审 P2，2026-12-11】客户端已退出时的**成功路径**：
+    /// 自动补存 → 采纳新凭据 → 严格闸门必须放行。
+    ///
+    /// 复现的误判：第 1 步自动补存已把客户端新凭据采纳进账号库，1b 再看到
+    /// 「两侧同代」就判失败 —— 账号已经修好，用户却收到「需要重新授权」。
+    ///
+    /// 这里按切换的真实顺序调用同一组函数（`autosave_login_impl` → 代次闸门），
+    /// 但不调用 `switch_account` 本身：那会执行真实的 `kill_client_for`，在有客户端
+    /// 运行的开发机上会关掉用户的 IDE。失败对照（不带采纳证据）同时钉住防回归。
+    #[test]
+    fn exited_client_autosave_adoption_then_strict_gate_succeeds() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "u-exited-adopt";
+
+        // 账号库是旧一代；客户端现场是刚重新登录的新一代，且客户端已退出。
+        crate::modules::trae::account::save_accounts_for(
+            variant,
+            &crate::modules::trae::account::AccountsFile {
+                accounts: vec![crate::modules::trae::account::RawAccount {
+                    name: "exited".into(),
+                    user_id: Some(uid.into()),
+                    jwt: icube::test_support::bare_jwt(uid, 1000),
+                    refresh_token: Some("rt-old".into()),
+                    added_at: None,
+                    updated_at: None,
+                    remark: None,
+                }],
+                device_bindings: Default::default(),
+            },
+        )
+        .expect("账号库应能写入");
+        seed_live_client_state(variant, uid, true);
+
+        let saved = autosave_login_impl(variant, false)
+            .expect("自动补存不应报错")
+            .expect("缺快照 + 现场完整 + 客户端已退出 ⇒ 必须补存");
+        assert_eq!(saved.user_id, uid);
+        assert!(saved.file_count > 0, "必须真的写出快照文件");
+        let evidence = saved
+            .adopted_fingerprint
+            .as_deref()
+            .expect("客户端新凭据必须被采纳进账号库");
+
+        // 采纳后账号库与补存槽位同代（这正是 1b 看到的 Current）。
+        assert_eq!(
+            jwt::parse(&account::find_for(variant, uid).expect("账号仍在").jwt).exp_timestamp,
+            Some(9_999_999_999),
+            "账号库必须已推进到客户端这一代"
+        );
+        assert_eq!(
+            credential_sync::inspect_for(variant, uid).state,
+            SnapshotCredentialState::Current
+        );
+
+        // ① 带本次采纳证据 ⇒ 严格闸门必须放行（成功路径）。
+        let mut steps = Vec::new();
+        credential_gate_for_switch(variant, uid, false, true, Some(evidence), &mut |step| {
+            steps.push(step)
+        })
+        .expect("刚采纳的新一代不得被误判成旧会话");
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.status == "ok" && step.message.contains("本次补存")),
+            "成功路径必须说明这是本次采纳的结果: {steps:?}"
+        );
+
+        // ② 对照：没有采纳证据时，同代仍按「无法证实」中止（防假成功回归）。
+        credential_gate_for_switch(variant, uid, false, true, None, &mut |_| {})
+            .expect_err("没有采纳证据的同代仍须中止");
     }
 
     /// 铺一份「客户端实时目录」：写侧目录 + 完整的 `storage.json`（可去掉服务端数据）

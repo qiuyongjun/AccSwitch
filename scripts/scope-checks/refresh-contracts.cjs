@@ -479,6 +479,21 @@ check("★ Trae 切换前凭据代次检查：旧快照不得写回客户端（2
   if (!/prepareTraeSwitch\(/.test(page) || !/queries\.traeSwitchPreflight\(/.test(preparation)) {
     throw new Error("切换前没有调用预检命令（前端拿不到「快照较旧」结论）");
   }
+  /* 2026-12-11 评审 P2：失效账号恢复必须要求执行期走「保存当前登录态」，且采纳失败
+     要中止；只在前端放行、不把标志传到后端会留下「恢复旧快照」的绕过窗口。 */
+  if (
+    !/requireLiveSave/.test(page) ||
+    !/requireLiveSave/.test(readCode("src/lib/api/trae.ts"))
+  ) {
+    throw new Error("失效账号恢复未把 requireLiveSave 接到后端（执行期补存守卫会丢失）");
+  }
+  if (
+    !/require_live_save/.test(
+      readCode("crates/buddy-switch-core/src/modules/trae/profile.rs"),
+    )
+  ) {
+    throw new Error("后端缺少 require_live_save 执行期守卫");
+  }
   if (!/allowStaleSnapshot/.test(page)) {
     throw new Error("用户确认后没有把 `allowStaleSnapshot` 传给后端（会永远被拒）");
   }

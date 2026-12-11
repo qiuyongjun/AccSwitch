@@ -356,7 +356,8 @@ function publishedAtFromVersion(version) {
   const m = String(version ?? "")
     .trim()
     .replace(/^v/, "")
-    .match(/^(\d{4})\.(\d{1,2})\.(\d{2})(\d{2})(\d{2})$/);
+    /* 同上：日为 1–9 时第三段只有 5 位，`\d{1,2}` 会回退到一位日再取 HHMM。 */
+    .match(/^(\d{4})\.(\d{1,2})\.(\d{1,2})(\d{2})(\d{2})$/);
   if (!m) return undefined;
   const [, y, mo, d, hh, mm] = m;
   const pad = (v) => String(v).padStart(2, "0");
@@ -503,7 +504,9 @@ function historyFromDocs(currentTag) {
     if (!match) continue;
     const version = match[1];
     if (!version || version === current) continue;
-    if (!/^\d{4}\.\d{1,2}\.\d{2}\d{4}$/.test(version)) continue;
+    /* 版本号第三段是 `D+HHMM`：1–9 日只有 5 位（如 `2026.12.51040`），
+       不能按固定的「两日位」匹配，否则这些版本会被静默漏掉（2026-12-11 评审）。 */
+    if (!/^\d{4}\.\d{1,2}\.\d{1,2}\d{4}$/.test(version)) continue;
     if (match[2] === "json") continue;
     if (compareVersionStrings(version, current) >= 0) continue;
     const parsed = parseHumanNotes(readFileSync(resolve(dir, file), "utf8"));

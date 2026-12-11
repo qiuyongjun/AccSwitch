@@ -580,6 +580,13 @@ export async function traeSwitchAccount(options: {
    * 调用方必须已取得用户的重建确认（会轮换 refresh token）。
    */
   rebuildMissingSnapshot?: boolean;
+  /**
+   * 本次切换必须走「保存当前客户端登录态」的路径，而不是恢复既有快照。
+   *
+   * 失效账号的恢复场景传入：执行期若目标快照已出现（导入 / 并发保存）后端会中止，
+   * 补存出的新凭据也必须成功采纳进账号库，否则切换不报成功。
+   */
+  requireLiveSave?: boolean;
 }): Promise<TraeSwitchOutcome> {
   const outcome = await call<TraeSwitchOutcome>("trae_switch_account", {
     options: {
@@ -589,6 +596,7 @@ export async function traeSwitchAccount(options: {
       resetDevice: options.resetDevice ?? false,
       allowStaleSnapshot: options.allowStaleSnapshot ?? false,
       rebuildMissingSnapshot: options.rebuildMissingSnapshot ?? false,
+      requireLiveSave: options.requireLiveSave ?? false,
       variant: options.variant ?? null,
     },
   });

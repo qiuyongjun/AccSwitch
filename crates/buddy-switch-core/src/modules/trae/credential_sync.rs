@@ -612,7 +612,8 @@ pub fn stale_switch_message(user_id: &str, snapshot_exp: i64, account_exp: i64) 
     )
 }
 
-fn format_ts(epoch_seconds: i64) -> String {
+/// 切换守卫的提示文案共用同一种时间格式（本地时区、到分钟）。
+pub(crate) fn format_ts(epoch_seconds: i64) -> String {
     chrono::TimeZone::timestamp_opt(&chrono::Local, epoch_seconds, 0)
         .single()
         .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
