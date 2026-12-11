@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-switch-core"
-version = "2026.12.111358"
+version = "2026.12.111611"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-switch-gateway"
-version = "2026.12.111358"
+version = "2026.12.111611"
 dependencies = [
  "anyhow",
  "axum",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-switch-rust"
-version = "2026.12.111358"
+version = "2026.12.111611"
 dependencies = [
  "buddy-switch-core",
  "buddy-switch-gateway",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-switch-server"
-version = "2026.12.111358"
+version = "2026.12.111611"
 dependencies = [
  "axum",
  "buddy-switch-core",
