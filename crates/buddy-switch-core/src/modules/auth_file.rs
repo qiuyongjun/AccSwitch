@@ -38,16 +38,20 @@ pub fn auth_file_path() -> PathBuf {
 /// 选择顺序（读写共用，避免「读新写旧」）：
 ///
 /// 1. 新版认证文件存在 → 新版；
-/// 2. 迁移标记 `<文件名>.migrated` 存在 → 新版（客户端登出会删认证文件但不删标记，
-///    此时**不能**回落到旧目录的残留账号）；
-/// 3. 新版 `auth/` 目录存在 → 新版（5.13+ 已建立新布局）；
+/// 2. 新版「已登出」标记 `<文件名>.logged-out` 存在 → 新版；
+/// 3. 迁移标记 `<文件名>.migrated` 存在 → 新版
+///    （客户端登出会删认证文件但保留这两个标记，此时**不能**回落到旧目录的残留账号）；
 /// 4. 旧版候选存在 → 旧版（兼容 5.12 及更早客户端）；
 /// 5. 都没有 → 旧版主路径（保持历史默认，旧客户端首次登录仍写在旧位置）。
+///
+/// ⚠️ 裸 `auth/` 目录**不是**信号：客户端 5.13 的 `resolveAuthFileForSyncRead`
+/// 只认认证文件、`.logged-out` 与 `.migrated`；把空目录当信号会在迁移中断 /
+/// 回退旧版时造成「AccSwitch 读写新版、客户端仍读旧版」的分叉。
 pub fn auth_file_path_for(region: Region) -> PathBuf {
     let modern = modern_auth_file_path_for(region);
     if path_present(&modern)
+        || path_present(&modern_logout_marker_path_for(region))
         || path_present(&migration_marker_path_for(region))
-        || modern.parent().is_some_and(path_present)
     {
         return modern;
     }
@@ -79,12 +83,24 @@ fn modern_auth_file_path_for(region: Region) -> PathBuf {
         .join(region_spec(region).auth_filename)
 }
 
-/// 迁移完成标记：与认证文件同目录的 `<auth_filename>.migrated`（5.13 迁移时写入）。
-fn migration_marker_path_for(region: Region) -> PathBuf {
-    let path = modern_auth_file_path_for(region);
+/// 认证文件的同名旁路文件：`<auth 文件名><suffix>`（与认证文件同目录）。
+fn sidecar_path(path: PathBuf, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".migrated");
+    name.push(suffix);
     path.with_file_name(name)
+}
+
+/// 迁移完成标记：`<auth_filename>.migrated`（5.13 迁移时写入）。
+fn migration_marker_path_for(region: Region) -> PathBuf {
+    sidecar_path(modern_auth_file_path_for(region), ".migrated")
+}
+
+/// 新版客户端的「已登出」标记：`<auth_filename>.logged-out`。
+///
+/// 单独构造而不是调用 [`logout_marker_path_for`]：后者依赖 [`auth_file_path_for`]，
+/// 在活动路径解析里调用会递归。
+fn modern_logout_marker_path_for(region: Region) -> PathBuf {
+    sidecar_path(modern_auth_file_path_for(region), ".logged-out")
 }
 
 /// 旧版客户端（5.12 及更早）认证文件候选，按平台排列。
@@ -357,10 +373,7 @@ pub fn build_auth_obj(acc: &Value) -> Value {
 /// 客户端判定会话失效后会写这个标记并删除认证文件。写入/恢复一份新登录态时
 /// 必须清掉它，否则客户端可能继续按「已登出」处理。
 pub fn logout_marker_path_for(region: Region) -> PathBuf {
-    let path = auth_file_path_for(region);
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".logged-out");
-    path.with_file_name(name)
+    sidecar_path(auth_file_path_for(region), ".logged-out")
 }
 
 /// 客户端最近一次登出的归因文件：`<auth 文件名>.logout-origin.json`。
@@ -368,10 +381,7 @@ pub fn logout_marker_path_for(region: Region) -> PathBuf {
 /// 内含 `reason`（如 `session_expired`）与 `identity.userId`；自动反向恢复只在
 /// 「会话过期」这一类非用户主动登出时触发。
 pub fn logout_origin_path_for(region: Region) -> PathBuf {
-    let path = auth_file_path_for(region);
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".logout-origin.json");
-    path.with_file_name(name)
+    sidecar_path(auth_file_path_for(region), ".logout-origin.json")
 }
 
 /// 把账号写入官方认证文件（原子写 + 写后校验）。对照 server.py `write_account_to_auth_file`。
@@ -871,6 +881,67 @@ mod tests {
         assert!(modern.is_file(), "切号应落到新版路径");
         assert_eq!(read_uid(&modern), "uid-switched");
         assert_eq!(read_uid(&legacy), "uid-stale", "旧目录残留必须原样不动");
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★ 仅有新版 `auth/` 目录、没有任何状态文件时**不能**算新版布局：
+    /// 客户端 5.13 的解析器只认认证文件 / `.logged-out` / `.migrated`，空目录必须回退旧版。
+    ///
+    /// 可证伪：把 `auth_file_path_for` 的条件改回「`modern.parent()` 存在即新版」，
+    /// 本用例第一条路径断言即红。
+    #[test]
+    fn bare_modern_auth_dir_does_not_make_it_active() {
+        let (home, guard) = temp_home("bare-dir");
+        let modern = modern_auth_file_path_for(Region::Cn);
+        std::fs::create_dir_all(modern.parent().expect("auth parent")).expect("create auth dir");
+        let legacy = legacy_auth_candidates_for(Region::Cn)[0].clone();
+        write_json(&legacy, &auth_doc("uid-legacy"));
+
+        assert!(!modern.exists(), "夹具前提：新版认证文件不存在，只有目录");
+        assert_eq!(
+            auth_file_path_for(Region::Cn),
+            legacy,
+            "裸 auth/ 目录不是信号，必须回退旧版"
+        );
+        assert_eq!(
+            read_auth_file_for(Region::Cn).expect("应读到旧版")["account"]["uid"],
+            "uid-legacy"
+        );
+
+        write_account_to_auth_file_for(Region::Cn, &switchable_account("uid-switched"))
+            .expect("应写旧版认证文件");
+        assert_eq!(read_uid(&legacy), "uid-switched");
+        assert!(!modern.exists(), "不得凭空创建新版认证文件");
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★ 新版客户端登出后可能只保留 `.logged-out` 而不保留认证文件：这同样是新版信号，
+    /// 不能回退到旧目录残留（与客户端 `hasAuthFileState` 对齐）。
+    #[test]
+    fn modern_logout_marker_keeps_modern_path_when_auth_file_is_gone() {
+        let (home, guard) = temp_home("logged-out");
+        let modern = modern_auth_file_path_for(Region::Cn);
+        let marker = modern.with_file_name("workbuddy-desktop.info.logged-out");
+        write_json(&marker, &json!({"reason": "user_logout"}));
+        let legacy = legacy_auth_candidates_for(Region::Cn)[0].clone();
+        write_json(&legacy, &auth_doc("uid-stale"));
+
+        assert_eq!(auth_file_path_for(Region::Cn), modern);
+        assert!(
+            read_auth_file_for(Region::Cn).is_none(),
+            "新版已登出时，不得回落到旧目录残留"
+        );
+        assert_eq!(logout_marker_path_for(Region::Cn), marker);
+
+        write_account_to_auth_file_for(Region::Cn, &switchable_account("uid-switched"))
+            .expect("应写入新版路径");
+        assert_eq!(read_uid(&modern), "uid-switched");
+        assert_eq!(read_uid(&legacy), "uid-stale", "旧目录残留必须原样不动");
+        assert!(!marker.exists(), "写入新登录态后必须清掉新版登出标记");
 
         drop(guard);
         let _ = std::fs::remove_dir_all(&home);

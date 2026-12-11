@@ -569,7 +569,7 @@ graph TD
 - **构建/测试一律用 Bash**；`cargo` 串行 `-j 1` + `CARGO_INCREMENTAL=0`。
 - **选号内核两线共用**（`pool/entry_like.rs::PoolEntryLike`）：`PickPolicy.expiry_urgency_weight`（默认 `0`）/ `deterministic`（默认 `false`）是 **WorkBuddy 行为基线**，改默认值会**静默**改它的选号；Trae 靠 `trae_pick_policy()` 覆写。
 - **路径派生唯一规则**：字符串 → 枚举 → 查表，中间**不用原始字符串**。
-- **WorkBuddy 认证文件路径（2026-12-11 起）**：新版客户端 5.13+ 写在 `<客户端数据目录>/auth/<auth_filename>`（CN `.workbuddy` / Global `.workbuddy-ai`，经 `session_data_dir` 派生）；旧版 5.12 及更早仍在 `CodeBuddyExtension/Data/Public/auth/`。读取、切号、导入、续期写回、备份**一律**走 `auth_file::auth_file_path_for`，其优先级为「新版文件 → `.migrated` 迁移标记 → 新版 `auth/` 目录 → 旧版文件 → 旧版默认路径」。⚠️ 迁移标记必须在旧文件之前：客户端登出会删认证文件但保留标记，此时回落到旧目录会把上一个账号的残留登录态当成当前账号；**禁止**各调用点自行拼路径或逐个候选回退，否则会出现「读新写旧」。
+- **WorkBuddy 认证文件路径（2026-12-11 起）**：新版客户端 5.13+ 写在 `<客户端数据目录>/auth/<auth_filename>`（CN `.workbuddy` / Global `.workbuddy-ai`，经 `session_data_dir` 派生）；旧版 5.12 及更早仍在 `CodeBuddyExtension/Data/Public/auth/`。读取、切号、导入、续期写回、备份**一律**走 `auth_file::auth_file_path_for`，其优先级为「新版认证文件 → 新版 `.logged-out` 标记 → `.migrated` 迁移标记 → 旧版文件 → 旧版默认路径」。⚠️ 新版状态标记必须在旧文件之前：客户端登出会删认证文件但保留 `.logged-out` / `.migrated`，此时回落到旧目录会把上一个账号的残留登录态当成当前账号；**裸 `auth/` 目录不是信号**（与客户端 `resolveAuthFileForSyncRead` 一致，空目录可能是迁移中断或回退后的残留）；**禁止**各调用点自行拼路径或逐个候选回退，否则会出现「读新写旧」。
 - **破坏性操作 = 软删除 + 回收站**：删除移入 `accounts.trash.<region>.json`（可恢复）；**永久删除（purge）是唯一不可逆步 ⇒ 二次确认**；软删除 / 恢复 / 永久删除**共用 `id|uid` 谓词**（否则按 uid 批删静默空转）；trash 路径经 enum→table 派生；留存 = 30 天 + 上限 200 条（启动维护 `sweep_trash_for`）；**软删除只搬账号记录、仅 purge 删凭据**（§2.7）。
 - **词汇**：`variant` 双义拆成 `region` / `program`；表里没有的词，代码里不许出现（VOCABULARY §7）。
 - **诚实边界**：参数化收益 = **实测 10/48（≈ 五分之一）** —— 旧口径「约 30 / 约三分之一 / 减半」**已证伪**；**不可参数化的 38 条**（18 概念独有 + 20 死参数 / 非同构，§2.3）保留命名空间；存量注册点一个都减不掉。
