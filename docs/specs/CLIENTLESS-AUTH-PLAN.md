@@ -174,7 +174,9 @@
 **设备材料必须与续期同源（评审 P2，2026-12-11）**：槽位里的 `icube-dc` 不再从「首个候选
 目录」整批搬运，而是等 exchange 返回**实际签名用的 `deviceId`** 后，从全部候选目录里精确
 挑那一条，并在写盘前复核一致性。同一变体可能有多个候选目录（TraeWork 遗留程序位）装着
-不同设备：搬错一台时流程照样成功，客户端下次续期才报 `20403/20405`。
+不同设备：搬错一台时流程照样成功，客户端下次续期才报 `20403/20405`。同一 `deviceId` 下
+可能还有空值 / 解不开的坏条目（exchange 会跳过它们），挑选与写盘复核都必须要求条目
+**可用**，不能只看 ID。
 
 ⚠️ 「客户端已关闭」**必须在拿到续期闸门后复核**（评审 P1，2026-12-10）：入口处的检查发生在
 等闸门之前，而闸门可能被自动续期 / 401 恢复占用数秒到数十秒，期间用户完全可能把客户端
@@ -278,6 +280,10 @@ scripts\rebuild-sandbox.cmd clean          :: 删除沙箱
 仓库根，并且**只删除 `stage` 写过标记（`.accswitch-rebuild-sandbox`）的目录** ——
 环境变量误设时宁可不删（评审 P1，2026-12-11）。
 
+`stage` 同样只接管**不存在、或已带该标记**的目录：已存在且无标记的路径直接拒绝
+（评审 P1，2026-12-11 复核）。否则误设成 Documents / 仓库父目录时，标记会被写进去，
+即使 stage 随后失败，`clean` 也会把整个目录删掉。
+
 **启动方式的实测更正（2026-12-10）**：`Trae CN.exe` 的启动器**拒绝** `--user-data-dir`
 与 `--extensions-dir`（报 `bad option`），因此隔离靠**把 `APPDATA` 指向沙箱**：
 
@@ -343,9 +349,10 @@ set APPDATA=%TEMP%\accswitch-rebuild-sandbox\appdata
 `2027-06-08`、access token 到期 `2026-12-24T04:01:40Z`（与 D 步记录的 `tokenExpiresAt` 逐字
 一致，说明槽位没有被旧值污染）。
 
-`v4_refresh_probe` 自身也在调用 `refresh_jwt_forced_for` **之前**用只读方式核对实时目录
-登录的就是该 uid（评审 P2，2026-12-11）：错账号现场会让强制续期先轮换 refresh、写回账号库，
-直到断言才失败 —— 那时槽位里的旧凭据已经作废，「只读探针」反而毁掉了现场。
+`v4_refresh_probe` 本身**不调用** `refresh_jwt_forced_for`（评审 P2，2026-12-11 复核）：
+那条路径会先采纳客户端较新的凭据（写账号库）再返回 `ClientOwned`，既不是只读，也会让
+「账号库未变」的断言误报失败。探针改用生产路径同一判据 `account::live_session_owns`
+（只读）验证让位，不联网、不采纳、不写盘。
 
 客户端日志里 `[updateUserInfo]` 打印的 `cloudide` 与我们写入的逐字段一致（`userId` 取 `oldUid`、
 `uidFusionInfo` 四键、`storeRegion: CN`、`userTag: cn`、`loginScope: trae`、`storeCountryCode: ""`），

@@ -594,6 +594,32 @@ mod tests {
         }
     }
 
+    /// 设备条目可用性：同 deviceId 下空值 / 解不开的条目必须被跳过（评审 P2，2026-12-11 复核）。
+    ///
+    /// 可证伪：把 `usable_device_entry` 退回「只看键前缀」⇒ 后两条断言红，坏材料会进槽位。
+    #[test]
+    fn device_entry_requires_a_decryptable_envelope() {
+        let key = format!("{}dev-1", crate::modules::trae::icube::ICUBE_DC_PREFIX);
+        assert!(usable_device_entry(
+            &key,
+            &serde_json::json!(
+                crate::modules::trae::icube::test_support::synthetic_device_envelope()
+            )
+        ));
+        assert!(
+            !usable_device_entry(&key, &Value::Null),
+            "空值不得当作可用设备"
+        );
+        assert!(
+            !usable_device_entry(&key, &serde_json::json!("not-a-valid-envelope")),
+            "解不开的信封不得当作可用设备"
+        );
+        assert!(
+            !usable_device_entry("iCubeAuthInfo://other", &serde_json::json!("x")),
+            "非 icube-dc 键不是设备条目"
+        );
+    }
+
     /// 区域算法：`USTTP` 名单命中（大小写不敏感）⇒ `USTTP`，其余一律 `SG`。
     ///
     /// 反例（改坏会红）：把 `CN` 也当 `USTTP`、或漏掉 `to_uppercase()`
@@ -1501,8 +1527,14 @@ async fn materialize_snapshot_gated(variant: TraeVariant, uid: &str) -> Result<V
         .unwrap_or_default();
     // 本机全部候选目录里的设备条目（首个候选目录在前，其余按活跃度降序）。
     let local_devices = local_device_entries(variant, &real_dir, &real_object);
-    if local_devices.is_empty() {
-        return Err("本机没有设备身份（icube-dc）：重建后无法续期，请先启动一次客户端".into());
+    if !local_devices
+        .iter()
+        .any(|(key, value, _)| usable_device_entry(key, value))
+    {
+        return Err(
+            "本机没有可用的设备身份（icube-dc 为空或解不开）：重建后无法续期，请先启动一次客户端"
+                .into(),
+        );
     }
 
     // ② 续期：拿新鲜 access token（并轮换 refresh）。
@@ -1526,12 +1558,15 @@ async fn materialize_snapshot_gated(variant: TraeVariant, uid: &str) -> Result<V
     let carried_device: Vec<(String, Value)> = match exchanged.device_id.as_deref() {
         Some(used) => {
             let wanted = format!("{}{used}", super::icube::ICUBE_DC_PREFIX);
+            // 同一 deviceId 可能有多条（不同候选目录 / 空值残留）：exchange 的
+            // `device_secret_by_device_id` 会跳过不可用的条目继续找，这里必须挑
+            // **能解开的那一条**，否则槽位会拿到坏设备材料（评审 P2，2026-12-11 复核）。
             let (key, value, _) = local_devices
                 .iter()
-                .find(|(key, _, _)| key == &wanted)
+                .find(|(key, value, _)| key == &wanted && usable_device_entry(key, value))
                 .ok_or_else(|| {
                     format!(
-                        "本次续期使用的设备（{}）不在本机候选目录中，无法构造可续期的槽位",
+                        "本次续期使用的设备（{}）在本机候选目录里没有可用条目（空值或解不开），无法构造可续期的槽位",
                         super::store::mask(used)
                     )
                 })?;
@@ -1542,11 +1577,16 @@ async fn materialize_snapshot_gated(variant: TraeVariant, uid: &str) -> Result<V
             // 沿用「写侧目录那一条」的既有回落，并留痕 —— 这条路径拿到的是猜的。
             let mut fallback: Vec<(String, Value)> = local_devices
                 .iter()
-                .filter(|(_, _, dir)| dir.as_path() == real_dir.as_path())
+                .filter(|(key, value, dir)| {
+                    dir.as_path() == real_dir.as_path() && usable_device_entry(key, value)
+                })
                 .map(|(key, value, _)| (key.clone(), value.clone()))
                 .collect();
             if fallback.is_empty() {
-                if let Some((key, value, _)) = local_devices.first() {
+                if let Some((key, value, _)) = local_devices
+                    .iter()
+                    .find(|(key, value, _)| usable_device_entry(key, value))
+                {
                     fallback.push((key.clone(), value.clone()));
                 }
             }
@@ -1647,18 +1687,17 @@ async fn materialize_snapshot_gated(variant: TraeVariant, uid: &str) -> Result<V
     written.insert("iCubeNativeAppStartSetup".to_string(), Value::Bool(true));
 
     // ⑧' 写盘前复核设备一致性（评审 P2，2026-12-11）：槽位里的设备必须就是本次续期
-    //     实际签名的那一台。不一致的槽位「能建成功」，却在客户端下一次续期时才暴露
+    //     实际签名的那一台，且条目本身**可用**（非空、能解开）—— 只看 ID 拦不住
+    //     同 ID 的坏条目。不一致的槽位「能建成功」，却在客户端下一次续期时才暴露
     //     （20403/20405），所以宁可在这里中止。
     if let Some(used) = exchanged.device_id.as_deref() {
-        let slot_device = written
-            .keys()
-            .find_map(|key| key.strip_prefix(super::icube::ICUBE_DC_PREFIX));
-        if slot_device != Some(used) {
+        let wanted = format!("{}{used}", super::icube::ICUBE_DC_PREFIX);
+        if !written
+            .get(&wanted)
+            .is_some_and(|value| usable_device_entry(&wanted, value))
+        {
             return Err(format!(
-                "写盘前复核失败：槽位设备（{}）与本次续期实际使用的设备（{}）不一致，已中止",
-                slot_device
-                    .map(super::store::mask)
-                    .unwrap_or_else(|| "无".into()),
+                "写盘前复核失败：槽位缺少本次续期实际使用设备（{}）的可用条目，已中止",
                 super::store::mask(used)
             ));
         }
@@ -1735,6 +1774,18 @@ fn local_device_entries(
         push_from(&dir, &object);
     }
     out
+}
+
+/// 设备条目能否用于续期签名：`icube-dc` 键 + 能解开的字符串信封。
+///
+/// exchange 的 `device_secret_by_device_id` 遇到空值 / 解不开的条目会**跳过**继续找
+/// 下一条；重建槽位必须按同一可用性挑选，否则同一 deviceId 下先遇到坏条目就会把它
+/// 搬进槽位 —— 写盘检查若只看 ID 也拦不住（评审 P2，2026-12-11 复核）。
+fn usable_device_entry(key: &str, value: &Value) -> bool {
+    key.starts_with(super::icube::ICUBE_DC_PREFIX)
+        && value.as_str().is_some_and(|envelope| {
+            super::icube::tc_decrypt(envelope, super::icube::TcMode::Aes).is_ok()
+        })
 }
 
 /// 轮换后的凭据是否允许写回账号库。
@@ -2262,10 +2313,18 @@ fn v4_precheck() {
 /// （当前槽位 access token 到期 `2026-12-24T04:01:40Z`），看它自己续期后是否仍可用。
 /// 本探针留下的是**前置纪律**的回归：让位必须发生，且不得改写凭据。
 ///
+/// ## 只读（2026-12-11 复核）
+///
+/// 本探针**不调用** `refresh_jwt_forced_for`：那条路径会先
+/// `adopt_newest_available_for`（客户端凭据更新时**写账号库**），再返回
+/// `ClientOwned`；既不是只读，也会让「账号库未变」的断言误报失败。这里改用生产
+/// 路径同一判据 [`account::live_session_owns`] 验证让位，不联网、不采纳、不写盘。
+///
 /// 运行：`ACC_V4_UID=<uid> cargo test -p buddy-switch-core --lib v4_refresh_probe -- --ignored --nocapture`
 ///
-/// 失败含义：若返回 `Exchanged`，说明客户端现场已不属于该账号（例如槽位来自导入、
-/// 客户端未登录），此时本断言不再适用，需要重新判断 V4 的验证方式，而不是修探针。
+/// 失败含义：`live_session_owns` 为 false 说明客户端现场已不属于该账号（例如槽位
+/// 来自导入、客户端未登录），此时本断言不再适用，需要重新判断 V4 的验证方式，
+/// 而不是修探针。
 #[ignore = "只读：验证 ClientOwned 让位；需 ACC_V4_UID"]
 #[tokio::test]
 async fn v4_refresh_probe() {
@@ -2326,11 +2385,11 @@ async fn v4_refresh_probe() {
         "槽位与账号库不是同一代凭据：先切到该账号一次，让代次闸门对齐"
     );
 
-    // ★ 只读探针必须在**续期调用之前**用只读方式确认现场归属（评审 P2，2026-12-11）。
+    // ★ 只读探针的现场归属检查（评审 P2，2026-12-11 复核）。
     //
-    // `refresh_jwt_forced_for` 只在实时目录登录着**同一个 uid** 时才让位；现场登录的是
-    // 另一个账号时，它会先 exchange（轮换 refresh 并写回账号库），直到下面那条断言才
-    // 失败 —— 那时槽位里的旧凭据已经被换掉，「只读探针」反而毁掉了现场。
+    // 这里**不调用** `refresh_jwt_forced_for`：它会先采纳客户端较新的凭据（写账号库），
+    // 再返回 ClientOwned；既不是只读，也会让下面「账号库未变」的断言误报失败。
+    // 改用生产路径同一判据 `account::live_session_owns`（只读）验证让位纪律。
     let live = credential_sync::live_credential_for(variant);
     assert_eq!(
         live.as_ref().map(|live| live.user_id.as_str()),
@@ -2338,28 +2397,22 @@ async fn v4_refresh_probe() {
         "客户端现场登录的不是该账号：本探针只读，拒绝在错账号现场续期；\
          请先在客户端登录该账号并完全退出"
     );
-
-    let refreshed = account::refresh_jwt_forced_for(variant, &uid)
-        .await
-        .expect("续期判定失败：材料无效或设备私钥不匹配");
-    println!("[v4] source={:?}", refreshed.source);
-    assert_eq!(
-        refreshed.source,
-        account::JwtRefreshSource::ClientOwned,
-        "客户端现场登录着该账号时必须让位；若变成 Exchanged，说明现场已不属于该账号，\
+    assert!(
+        account::live_session_owns(variant, &uid),
+        "客户端现场登录着该账号时必须让位；若为 false，说明现场已不属于该账号，\
          请重新判断 V4 的验证方式（见 §2.1「V4 主动探针」）"
     );
-    // 不断言 JWT 字面相等：账号库存的是 `exchanged.jwt` 原样，槽位里是 `jwt::normalize`
-    // 之后的值（去 `Bearer ` 前缀），两者可能只差这一层。让位的判据是「后手没有被改写」
-    // ——即 refresh 未轮换、账号库值未变。
-    assert!(!refreshed.jwt.is_empty(), "让位时应返回账号库现有 JWT");
-    let account_after = account::find_for(variant, &uid).expect("续期后账号消失");
+    // 只读探针不得改写账号库：判据与生产同源，但不采纳、不轮换、不写盘。
+    let account_after = account::find_for(variant, &uid).expect("只读检查后账号消失");
     assert_eq!(
-        account_after.refresh_token.as_deref(),
-        Some(slot_refresh.as_str()),
-        "让位时不得轮换 refresh token"
+        account_after.jwt, account_before.jwt,
+        "只读探针不得改写账号库 JWT"
     );
-    println!("[v4] PASS 客户端持有登录态：续期权归客户端，本次未轮换");
+    assert_eq!(
+        account_after.refresh_token, account_before.refresh_token,
+        "只读探针不得轮换或改写 refresh token"
+    );
+    println!("[v4] PASS 客户端持有登录态：续期权归客户端（只读判定，未联网、未轮换）");
     println!("[v4] 结论：V4 无法用工具主动验证；真实到期验证等 access token 到期（§2.1）");
 }
 

@@ -2549,6 +2549,17 @@ pub async fn refresh_jwt_forced_for(
     refresh_jwt_typed_with(variant, user_id, true).await
 }
 
+/// 客户端此刻是否**正持有**该账号的登录态（续期让位判据，**只读**）。
+///
+/// 生产续期路径用它决定「让位给客户端」（D57 纪律）；只读探针也用它验证同一条
+/// 纪律 —— 探针不能为了断言 `ClientOwned` 去调用 [`refresh_jwt_forced_for`]：
+/// 那条路径会先 `adopt_newest_available_for`（客户端凭据更新时**写账号库**），
+/// 并可能推进槽位，探针就不再是只读的，还会让「槽位与账号库同代」的断言误报失败。
+pub(crate) fn live_session_owns(variant: TraeVariant, user_id: &str) -> bool {
+    crate::modules::trae::credential_sync::live_credential_for(variant)
+        .is_some_and(|live| live.user_id == user_id)
+}
+
 async fn refresh_jwt_typed_with(
     variant: TraeVariant,
     user_id: &str,
@@ -3235,18 +3246,18 @@ where
     /* ★ 同一份登录凭据**只由一方续期**（与 WorkBuddy 的 D57 同一条纪律）：
     客户端此刻登录着这个账号 ⇒ 续期权归客户端，本工具只读不写（不联网 exchange、
     不写回登录态）。两边同时轮换 refresh token 会让后手的那个被判「已轮换」，
-    整条会话一起掉（2026-12-04 现场）。 */
-    if let Some(live) = crate::modules::trae::credential_sync::live_credential_for(variant) {
-        if live.user_id == user_id {
-            store::append_log(
-                &paths::checkin_log_file_for(variant),
-                &format!("跳过联网续期: user={user_id}（客户端持有该账号登录态，只采纳不轮换）"),
-            );
-            return Ok(RefreshedJwt {
-                jwt: account.jwt,
-                source: JwtRefreshSource::ClientOwned,
-            });
-        }
+    整条会话一起掉（2026-12-04 现场）。
+    判定收口在 [`live_session_owns`]：只读探针需要验证同一条纪律时调用它，
+    而不是调本函数（本函数会先采纳、可能写账号库）。 */
+    if live_session_owns(variant, user_id) {
+        store::append_log(
+            &paths::checkin_log_file_for(variant),
+            &format!("跳过联网续期: user={user_id}（客户端持有该账号登录态，只采纳不轮换）"),
+        );
+        return Ok(RefreshedJwt {
+            jwt: account.jwt,
+            source: JwtRefreshSource::ClientOwned,
+        });
     }
 
     /* 采纳到的一代若已经不在续期窗口，且**不是强制恢复**，直接用它 —— 再跑一次

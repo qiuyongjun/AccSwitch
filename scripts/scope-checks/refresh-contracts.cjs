@@ -310,7 +310,14 @@ check("★ Trae 切换前凭据代次检查：旧快照不得写回客户端（2
   ) {
     throw new Error("续期前没有先采纳快照/客户端里更新的一代 —— 会拿被轮换掉的旧 refresh token 去换");
   }
-  if (!/fn refresh_jwt_inner[\s\S]{0,1600}live_credential_for/.test(traeAccount)) {
+  /* 让位判据于 2026-12-11 收口到 `live_session_owns`（只读探针复用同一条判据）；
+     断言接受两种形态，但**必须**仍出现在 `refresh_jwt_inner` 的判定窗口内 ——
+     删掉这条判定（或把它挪到 exchange 之后）依然会红。 */
+  if (
+    !/fn refresh_jwt_inner[\s\S]{0,1600}(?:live_credential_for|live_session_owns\()/.test(
+      traeAccount,
+    )
+  ) {
     throw new Error(
       "续期没有判定「客户端此刻登录着该账号」—— 两边同时轮换 refresh token 会把会话一起弄失效",
     );
