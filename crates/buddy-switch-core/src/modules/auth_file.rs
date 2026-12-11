@@ -7,6 +7,12 @@
 //! **region 化**：新增 `*_for(region, …)` 变体；旧 CN 签名保留为薄包装，内部转调
 //! `Region::Cn`，保证 P0-1「CN 行为零变化」。安全红线 F：读取后若凭据域与目标
 //! region 不符，必须拒绝使用并返回结构化 [`RegionMismatch`]，且不发起任何上游请求。
+//!
+//! **路径迁移（WorkBuddy 5.13.0，2026-12-11）**：客户端把认证文件从
+//! `CodeBuddyExtension/Data/Public/auth/` 迁到 `<客户端数据目录>/auth/`（CN
+//! `.workbuddy` / Global `.workbuddy-ai`），且只在升级时复制一次。所有读取、切号、
+//! 导入、续期写回、备份统一经 [`auth_file_path_for`] 解析**活动路径**；旧客户端仍走
+//! 旧目录（兼容 5.12 及更早）。
 
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -17,27 +23,72 @@ use crate::modules::region::{region_of, region_spec, Region};
 
 pub use crate::modules::region::RegionMismatch;
 
-/// CN 认证文件路径（与改造前完全一致；等价于候选列表第 0 项）。
+/// CN 认证文件路径（新版布局优先，见 [`auth_file_path_for`]）。
 pub fn auth_file_path() -> PathBuf {
     auth_file_path_for(Region::Cn)
 }
 
-/// region 认证文件主路径（候选列表第 0 项）。
+/// 当前客户端**实际使用**的认证文件路径（读取、切号、导入、续期写回、备份共用）。
+///
+/// WorkBuddy 5.13.0 把认证文件从 `CodeBuddyExtension/Data/Public/auth/` 迁到
+/// 客户端自己的数据目录（CN `.workbuddy/auth/`、Global `.workbuddy-ai/auth/`）。
+/// 迁移只在升级时复制一次，之后新旧两份**不再同步** —— 若继续只读旧目录，会读到
+/// 上一个账号的残留登录态（2026-12-11 真机：旧文件是 QYJ，新文件是「如愿以偿。」）。
+///
+/// 选择顺序（读写共用，避免「读新写旧」）：
+///
+/// 1. 新版认证文件存在 → 新版；
+/// 2. 迁移标记 `<文件名>.migrated` 存在 → 新版（客户端登出会删认证文件但不删标记，
+///    此时**不能**回落到旧目录的残留账号）；
+/// 3. 新版 `auth/` 目录存在 → 新版（5.13+ 已建立新布局）；
+/// 4. 旧版候选存在 → 旧版（兼容 5.12 及更早客户端）；
+/// 5. 都没有 → 旧版主路径（保持历史默认，旧客户端首次登录仍写在旧位置）。
 pub fn auth_file_path_for(region: Region) -> PathBuf {
-    auth_candidates_for(region)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| {
-            crate::modules::config::home_dir().join(region_spec(region).auth_filename)
-        })
+    let modern = modern_auth_file_path_for(region);
+    if path_present(&modern)
+        || path_present(&migration_marker_path_for(region))
+        || modern.parent().is_some_and(path_present)
+    {
+        return modern;
+    }
+    let legacy = legacy_auth_candidates_for(region);
+    if let Some(existing) = legacy.iter().find(|path| path_present(path)) {
+        return existing.clone();
+    }
+    legacy.into_iter().next().unwrap_or(modern)
 }
 
-/// region 认证文件探测候选（严格超集；第 0 项保证与既有主路径一致）。
+/// 路径是否存在；**无法判定时按存在处理**。
 ///
-/// CN 保留既有主路径为第 0 项（macOS `Library/Application Support/…`、
-/// Windows `AppData/Local/…`、Linux `.local/share/…`），其余仅为「主路径不存在
-/// 时的回退」，不改变既有命中结果。
-pub fn auth_candidates_for(region: Region) -> Vec<PathBuf> {
+/// `Path::exists()` 会把权限错误等一并折成 `false`，让主路径「消失」并回落到旧目录的
+/// 残留文件 —— 在认证文件上，这等于把别的账号当成当前登录态。
+fn path_present(path: &std::path::Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// 新版客户端（5.13+）认证文件：`<客户端数据目录>/auth/<auth_filename>`。
+///
+/// 目录复用 [`session_data_dir`](crate::modules::session::session_data_dir)：
+/// CN `.workbuddy` / Global `.workbuddy-ai`，不在这里手拼目录名。
+fn modern_auth_file_path_for(region: Region) -> PathBuf {
+    crate::modules::session::session_data_dir(region)
+        .join("auth")
+        .join(region_spec(region).auth_filename)
+}
+
+/// 迁移完成标记：与认证文件同目录的 `<auth_filename>.migrated`（5.13 迁移时写入）。
+fn migration_marker_path_for(region: Region) -> PathBuf {
+    let path = modern_auth_file_path_for(region);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".migrated");
+    path.with_file_name(name)
+}
+
+/// 旧版客户端（5.12 及更早）认证文件候选，按平台排列。
+fn legacy_auth_candidates_for(region: Region) -> Vec<PathBuf> {
     let home = crate::modules::config::home_dir();
     let filename = region_spec(region).auth_filename;
 
@@ -69,6 +120,16 @@ pub fn auth_candidates_for(region: Region) -> Vec<PathBuf> {
             )),
         ]
     }
+}
+
+/// 认证文件探测候选：新版在前，旧版按平台回退。
+///
+/// ⚠️ 候选顺序只描述**可能的位置**，不代表当前客户端用的是哪一份；
+/// 读写请一律走 [`auth_file_path_for`]，否则会出现「读新写旧」。
+pub fn auth_candidates_for(region: Region) -> Vec<PathBuf> {
+    let mut candidates = vec![modern_auth_file_path_for(region)];
+    candidates.extend(legacy_auth_candidates_for(region));
+    candidates
 }
 
 /// WorkBuddy 应用路径（CN）。
@@ -118,19 +179,15 @@ pub fn read_auth_file() -> Option<Value> {
     read_auth_file_for(Region::Cn)
 }
 
-/// 按 region 读取认证文件 JSON。
+/// 读取**当前客户端实际使用**的认证文件 JSON；不存在或解析失败返回 None。
 ///
-/// 逐个候选探测：仅「文件不存在」才回退到下一候选；文件存在但不可解析视为该
-/// 位置权威（返回 None），避免旧版残留文件静默盖过损坏的新文件。
+/// 选中哪一份由 [`auth_file_path_for`] 决定；这里**不再逐个候选回退** ——
+/// 5.13 升级后旧文件仍在，回退会造成「读旧文件、写新文件」的分叉，并把旧目录里
+/// 上一个账号的残留登录态当成当前账号。
 pub fn read_auth_file_for(region: Region) -> Option<Value> {
-    for path in auth_candidates_for(region) {
-        match std::fs::read_to_string(&path) {
-            Ok(text) => return serde_json::from_str(&text).ok(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
-        }
-    }
-    None
+    let path = auth_file_path_for(region);
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 /// 从认证文档提取凭据域（顶层 `domain` 或 `auth.domain`）。
@@ -167,7 +224,7 @@ pub fn backup_auth_file() -> Option<PathBuf> {
     backup_auth_file_for(Region::Cn)
 }
 
-/// 按 region 备份当前认证文件。
+/// 按 region 备份**当前客户端实际使用**的认证文件（路径见 [`auth_file_path_for`]）。
 pub fn backup_auth_file_for(region: Region) -> Option<PathBuf> {
     let path = auth_file_path_for(region);
     if !path.exists() {
@@ -635,52 +692,233 @@ mod tests {
         );
     }
 
-    #[test]
-    fn auth_file_path_is_expected_location() {
-        let p = auth_file_path();
-        let s = p.to_string_lossy();
-        assert!(
-            s.contains("CodeBuddyExtension"),
-            "路径应包含 CodeBuddyExtension: {s}"
-        );
-        assert!(
-            s.ends_with("workbuddy-desktop.info"),
-            "文件名应为 workbuddy-desktop.info: {s}"
-        );
+    /// 隔离 home；调用方负责 `drop(guard)` 后删除目录。
+    fn temp_home(tag: &str) -> (PathBuf, crate::modules::config::HomeOverrideGuard) {
+        let dir = std::env::temp_dir().join(format!(
+            "buddy-switch-auth-path-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp home");
+        let guard = crate::modules::config::HomeOverrideGuard::set(&dir);
+        (dir, guard)
     }
 
-    /// 三个取值入口必须给出同一个路径。
-    ///
-    /// ## 为什么必须持 `env_lock()`
-    ///
-    /// 断言的两侧各自**独立**读取进程级 `BUDDY_SWITCH_HOME`（`auth_file_path`、
-    /// `auth_file_path_for`、`auth_candidates_for` 都是无参/重读型路径函数）。
-    /// lib 单测在同一进程里并行跑，若有别的用例（`HomeOverrideGuard` 系列）
-    /// 在这几次读取之间换掉该变量，就会出现「左侧真实 home、右侧临时 home」
-    /// 的**假失败**（2026-09-24 实测踩到：新增用例改 home 后本用例开始红）。
-    /// 修法是让本用例与所有改 home 的用例互斥，而不是给断言加容错。
+    fn write_json(path: &std::path::Path, value: &Value) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(value).expect("serialize"),
+        )
+        .expect("write json");
+    }
+
+    fn auth_doc(uid: &str) -> Value {
+        json!({
+            "account": {"uid": uid},
+            "auth": {"accessToken": "AT", "domain": "www.codebuddy.cn"},
+        })
+    }
+
+    fn switchable_account(uid: &str) -> Value {
+        json!({
+            "id": "a-1",
+            "uid": uid,
+            "nickname": "切换目标",
+            "domain": "www.codebuddy.cn",
+            "access_token": "AT-NEW",
+            "refresh_token": "RT-NEW",
+        })
+    }
+
+    fn read_uid(path: &std::path::Path) -> String {
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("read auth file"))
+                .expect("auth json");
+        value["account"]["uid"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
     #[test]
-    fn cn_auth_file_path_is_first_candidate() {
-        let _lock = crate::modules::config::env_lock();
+    fn auth_file_path_uses_modern_layout_when_client_migrated() {
+        let (home, guard) = temp_home("modern-location");
+        let modern = modern_auth_file_path_for(Region::Cn);
+        write_json(&modern, &auth_doc("u-modern"));
+
+        assert_eq!(auth_file_path(), modern);
+        let text = modern.to_string_lossy();
+        assert!(
+            text.contains(".workbuddy"),
+            "新版路径应位于 .workbuddy/auth: {text}"
+        );
+        assert!(
+            text.ends_with("workbuddy-desktop.info"),
+            "文件名应为 workbuddy-desktop.info: {text}"
+        );
+        assert_eq!(read_uid(&modern), "u-modern");
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 新版布局存在时，`auth_file_path_for` 必须命中候选表的第 0 项（新版）。
+    ///
+    /// ## 为什么用隔离 home
+    ///
+    /// `auth_file_path_for` 会探测文件系统；直接读真实 home 会让断言依赖开发者
+    /// 本机是否装过 5.13，CI 与真机结论不一致。
+    #[test]
+    fn modern_auth_file_path_is_first_candidate() {
+        let (home, guard) = temp_home("first-candidate");
+        let modern = modern_auth_file_path_for(Region::Cn);
+        write_json(&modern, &auth_doc("u"));
+
+        assert_eq!(auth_candidates_for(Region::Cn)[0], modern);
         assert_eq!(auth_file_path(), auth_file_path_for(Region::Cn));
-        assert_eq!(
-            auth_file_path_for(Region::Cn),
-            auth_candidates_for(Region::Cn)[0]
-        );
+        assert_eq!(auth_file_path_for(Region::Cn), modern);
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn global_auth_path_uses_ai_filename() {
-        let p = auth_file_path_for(Region::Global);
+    fn global_auth_path_uses_ai_filename_and_own_data_dir() {
+        let (home, guard) = temp_home("global-location");
+        let modern = modern_auth_file_path_for(Region::Global);
+        write_json(
+            &modern,
+            &json!({
+                "account": {"uid": "u-global"},
+                "auth": {"accessToken": "AT", "domain": "www.workbuddy.ai"},
+            }),
+        );
+
         assert!(
-            p.to_string_lossy().ends_with("workbuddy-desktop-ai.info"),
-            "国际版文件名应为 workbuddy-desktop-ai.info: {p:?}"
+            modern
+                .to_string_lossy()
+                .ends_with("workbuddy-desktop-ai.info"),
+            "国际版文件名应为 workbuddy-desktop-ai.info: {modern:?}"
         );
-        // CN 与 Global 目录相同、文件名不同。
+        assert_eq!(auth_file_path_for(Region::Global), modern);
+        // 两版各有自己的客户端数据目录，认证文件不再共用同一父目录。
+        assert_ne!(
+            modern_auth_file_path_for(Region::Cn).parent(),
+            modern_auth_file_path_for(Region::Global).parent()
+        );
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★ 5.13 升级后新旧两份并存：必须读/写新版，绝不能继续读旧目录的残留账号。
+    ///
+    /// 可证伪：把 `auth_file_path_for` 改回「候选表第 0 项」以外的旧优先级、
+    /// 或让 `read_auth_file_for` 逐个候选回退，本用例第一条断言即红。
+    #[test]
+    fn migrated_client_reads_and_writes_modern_file_not_legacy_copy() {
+        let (home, guard) = temp_home("modern-wins");
+        let modern = modern_auth_file_path_for(Region::Cn);
+        let legacy = legacy_auth_candidates_for(Region::Cn)[0].clone();
+        write_json(&modern, &auth_doc("uid-modern"));
+        write_json(&legacy, &auth_doc("uid-legacy"));
+
+        assert_eq!(auth_file_path_for(Region::Cn), modern);
         assert_eq!(
-            auth_file_path_for(Region::Cn).parent(),
-            auth_file_path_for(Region::Global).parent()
+            read_auth_file_for(Region::Cn).expect("应读到新版")["account"]["uid"],
+            "uid-modern",
+            "新旧并存时必须读新版（旧目录是 5.13 迁移后的残留）"
         );
+        assert_eq!(
+            logout_marker_path_for(Region::Cn),
+            modern.with_file_name("workbuddy-desktop.info.logged-out"),
+            "登出标记必须跟着活动认证目录走"
+        );
+        // 「从本机导入」走同一条读取链：必须导入新版里的账号，而不是旧目录残留。
+        let imported = import_from_auth_file_for(Region::Cn).expect("导入应读到新版");
+        assert_eq!(imported["uid"], "uid-modern");
+
+        write_account_to_auth_file_for(Region::Cn, &switchable_account("uid-switched"))
+            .expect("写新版认证文件");
+        assert_eq!(read_uid(&modern), "uid-switched");
+        assert_eq!(read_uid(&legacy), "uid-legacy", "切换不得改写旧目录残留");
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★ 客户端登出会删新版认证文件，但 `.migrated` 标记仍在：必须继续用新版路径，
+    /// 不能回落到旧目录的残留账号（否则界面会把上一个账号显示成当前登录）。
+    #[test]
+    fn migration_marker_keeps_modern_path_after_auth_file_is_gone() {
+        let (home, guard) = temp_home("marker");
+        let modern = modern_auth_file_path_for(Region::Cn);
+        let legacy = legacy_auth_candidates_for(Region::Cn)[0].clone();
+        write_json(
+            &migration_marker_path_for(Region::Cn),
+            &json!({"result": "copied"}),
+        );
+        write_json(&legacy, &auth_doc("uid-stale"));
+
+        assert_eq!(auth_file_path_for(Region::Cn), modern);
+        assert!(
+            read_auth_file_for(Region::Cn).is_none(),
+            "已迁移但当前未登录时，不得回落到旧目录残留"
+        );
+
+        write_account_to_auth_file_for(Region::Cn, &switchable_account("uid-switched"))
+            .expect("应写入新版路径");
+        assert!(modern.is_file(), "切号应落到新版路径");
+        assert_eq!(read_uid(&modern), "uid-switched");
+        assert_eq!(read_uid(&legacy), "uid-stale", "旧目录残留必须原样不动");
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 旧客户端（5.12 及更早）没有新版布局：读、写、登出标记都必须留在旧目录。
+    #[test]
+    fn legacy_client_without_modern_layout_still_uses_legacy_path() {
+        let (home, guard) = temp_home("legacy");
+        let legacy = legacy_auth_candidates_for(Region::Cn)[0].clone();
+        write_json(&legacy, &auth_doc("uid-legacy"));
+
+        assert_eq!(auth_file_path_for(Region::Cn), legacy);
+        assert_eq!(
+            read_auth_file_for(Region::Cn).expect("应读到旧版")["account"]["uid"],
+            "uid-legacy"
+        );
+        assert_eq!(
+            logout_marker_path_for(Region::Cn),
+            legacy.with_file_name("workbuddy-desktop.info.logged-out")
+        );
+
+        write_account_to_auth_file_for(Region::Cn, &switchable_account("uid-switched"))
+            .expect("写旧版认证文件");
+        assert_eq!(read_uid(&legacy), "uid-switched");
+        assert!(
+            !modern_auth_file_path_for(Region::Cn).exists(),
+            "旧客户端场景不得凭空创建新版认证文件"
+        );
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 备份必须抄**当前使用**的那一份（新版），而不是旧目录残留。
+    #[test]
+    fn backup_copies_active_modern_auth_file() {
+        let (home, guard) = temp_home("backup");
+        let modern = modern_auth_file_path_for(Region::Cn);
+        let legacy = legacy_auth_candidates_for(Region::Cn)[0].clone();
+        write_json(&modern, &auth_doc("uid-modern"));
+        write_json(&legacy, &auth_doc("uid-legacy"));
+
+        let backup = backup_auth_file_for(Region::Cn).expect("应产生备份");
+        assert_eq!(read_uid(&backup), "uid-modern");
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

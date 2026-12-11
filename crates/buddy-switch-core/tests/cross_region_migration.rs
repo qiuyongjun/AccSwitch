@@ -41,7 +41,10 @@ const CN_UID: &str = "uid-cn-src";
 const GLOBAL_UID: &str = "uid-global-dst";
 const CID: &str = "11111111-2222-3333-4444-555555555555";
 
-/// 认证文件相对 home 的平台结构（与 `auth_file` 独立编码，避免依赖被测函数自身）。
+/// **旧版客户端**认证文件相对 home 的平台结构（5.13+ 已迁到 `<home>/.workbuddy/auth`）。
+///
+/// 这里刻意独立编码旧路径，用来钉住「旧客户端兼容分支」：新版布局不存在时，
+/// 生产代码必须仍能从旧目录读写。
 fn auth_rel(filename: &str) -> PathBuf {
     #[cfg(target_os = "windows")]
     let dir = "AppData/Local/CodeBuddyExtension/Data/Public/auth";

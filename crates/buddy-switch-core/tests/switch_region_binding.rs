@@ -66,8 +66,10 @@ const CN_AUTH_BEFORE: &str = r#"{"account":{"uid":"preexisting-cn"},"auth":{"acc
 
 const GLOBAL_AUTH_BEFORE: &str = r#"{"account":{"uid":"preexisting-global"},"auth":{"accessToken":"GLOBAL_PRE","domain":"www.workbuddy.ai"},"marker":"GLOBAL_BEFORE"}"#;
 
-/// 认证文件相对 home 的平台结构（与 `auth_file::auth_candidates_for` 独立编码，
-/// 从而不依赖被测函数自身，保证断言可证伪）。
+/// **旧版客户端**认证文件相对 home 的平台结构（5.13+ 已迁到 `<home>/.workbuddy/auth`）。
+///
+/// 这里刻意独立编码旧路径，用来钉住「旧客户端兼容分支」：新版布局不存在时，
+/// 生产代码必须仍能从旧目录读写。
 fn auth_rel(filename: &str) -> PathBuf {
     #[cfg(target_os = "windows")]
     let dir = "AppData/Local/CodeBuddyExtension/Data/Public/auth";
@@ -153,8 +155,12 @@ struct RealHomeSnapshot {
     store_dir_exists: bool,
     accounts: Option<Vec<u8>>,
     accounts_global: Option<Vec<u8>>,
+    /// 旧版客户端认证文件（5.12 及更早）。
     cn_auth: Option<Vec<u8>>,
     global_auth: Option<Vec<u8>>,
+    /// 新版客户端认证文件（5.13+，`<客户端数据目录>/auth`）。
+    cn_auth_modern: Option<Vec<u8>>,
+    global_auth_modern: Option<Vec<u8>>,
 }
 
 fn file_bytes(path: &Path) -> Option<Vec<u8>> {
@@ -174,6 +180,18 @@ fn real_home_snapshot() -> RealHomeSnapshot {
         accounts_global: file_bytes(&store.join("accounts.global.json")),
         cn_auth: file_bytes(&home.join(auth_rel("workbuddy-desktop.info"))),
         global_auth: file_bytes(&home.join(auth_rel("workbuddy-desktop-ai.info"))),
+        cn_auth_modern: file_bytes(
+            &home
+                .join(".workbuddy")
+                .join("auth")
+                .join("workbuddy-desktop.info"),
+        ),
+        global_auth_modern: file_bytes(
+            &home
+                .join(".workbuddy-ai")
+                .join("auth")
+                .join("workbuddy-desktop-ai.info"),
+        ),
     }
 }
 

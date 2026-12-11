@@ -180,9 +180,10 @@ impl UpstreamAttempt {
 pub enum NoCredentialCause {
     /// `current` 策略：本机该 region 的认证文件缺失，或存在但读不出凭据。
     ///
-    /// （`read_auth_file_for` 把「文件存在但不可解析」视为该位置的**权威**结果，
-    /// 不回退下一候选；`imported_account_from_root` 取不到 `access_token` 也返回 `None`。
-    /// 两者都落到这一档。）
+    /// （`read_auth_file_for` 只读 `auth_file_path_for` 选中的活动文件：新版在
+    /// `<客户端数据目录>/auth/`、旧版在 `CodeBuddyExtension/Data/Public/auth/`；
+    /// 文件缺失或不可解析都返回 `None`；`imported_account_from_root` 取不到
+    /// `access_token` 也返回 `None`。两者都落到这一档。）
     AuthFileMissing,
     /// 该 region 账号库为空（`max_credits` 策略，或 relay 同步后池内该区域 0 条）。
     StoreEmpty,

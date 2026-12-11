@@ -53,7 +53,10 @@ fn open_db(path: &Path, read_only: bool) -> Option<Connection> {
     Some(conn)
 }
 
-/// 客户端会话数据目录（CN `.workbuddy` / Global `.workbuddy-ai`）。
+/// 客户端数据目录（CN `.workbuddy` / Global `.workbuddy-ai`）。
+///
+/// 会话、认证文件（`auth/`，见 `auth_file::modern_auth_file_path_for`）、设置都从
+/// 这里派生；函数名沿用历史叫法，不改以免大面积改调用点。
 pub fn session_data_dir(region: Region) -> PathBuf {
     let name = match region {
         Region::Cn => ".workbuddy",
@@ -3922,8 +3925,8 @@ mod tests {
     /// `copy_sessions_for_switch_cross` 的源 uid 取自**源版本**的认证文件 ——
     /// 夹具必须把它写对，否则批量复制会因「源 uid 取不到」整批跳过。
     fn write_source_auth(home: &Path, region: Region, uid: &str) {
-        // 与 `auth_file::auth_candidates_for` **独立编码**（不 import 被测路径，
-        // 保证「写错位置 ⇒ 测试红」是可证伪的）。
+        // **旧版客户端**认证文件路径（5.13+ 已迁到 `<home>/.workbuddy/auth`）；
+        // 这里刻意独立编码，用来钉住旧客户端兼容分支。
         #[cfg(target_os = "windows")]
         let dir = "AppData/Local/CodeBuddyExtension/Data/Public/auth";
         #[cfg(target_os = "macos")]
