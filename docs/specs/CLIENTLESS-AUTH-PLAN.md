@@ -490,6 +490,39 @@ persistedKey），客户端启动时会用新 token 对旧缓存做同源校验�
 而中断，App 刷新后仍显示呆冷冷当前登录，结果未确认；缺快照重建、旧缓存清理与失败反馈待从
 Trae 外部继续。
 
+**今日验收进度（2026-12-12，v2026.12.111744，WebUI 通道 + 真实客户端）**：用
+`target/release/buddy-switch.exe serve --port 57890`（同一份前端构建、同一 Rust core、真实
+`~/.buddy-switch` 与 `%APPDATA%\Trae CN`）驱动，UI 用 Playwright 操作 —— **不是 Tauri 窗口**，
+窗口级行为（托盘、置顶、小窗口限高）仍未验。验收前已把账号库、两个快照池与客户端 `User/`
+整份备份到 `~/accswitch-acceptance-backup-20261212`。
+
+- ✅ **确认取消**：在「保存登录态前会关闭 Trae CN」确认框点取消，`accounts.json` mtime、
+  `switcher.log` 行数、快照池目录与客户端进程数全部未变。
+- ✅ **缺快照自动补存**：把 QYJ 槽位移出池子后约 6 秒，`switcher.log` 自行记录
+  `[2026-12-12 10:47:20] 自动保存登录态: user=3810270489353475 文件数=323（客户端未运行，缺快照）`，
+  槽位恢复为 324 文件（含 `state.vscdb`）—— 缺快照时不再需要用户手动「保存登录态」。
+- ✅ **普通切换确认框**：`需要重启 Trae CN` +「未保存的文件可能丢失，请先保存」+
+  「切换后自动重开」开关，与 §E 设计一致。
+- ✅ **QYJ → LF → QYJ 两次真实切换**：`profiles.currentAccount` 依次变为 `3775080875178424` /
+  `3810270489353475`，客户端被重启（同时 9 个 `Trae CN.exe` 进程），客户端
+  `logs/<ts>/main.log` 无 `forcing logout` / `corrupted local storage`。
+  **未复验**：切换后发一次模型请求（对话是否可用）。
+- ❌ **切换请求在写入与启动都生效后不返回**：两次切换后页面状态条一直停在
+  「正在切换Trae CN账号…」，被点的程序位按钮永久 `disabled`，卡片仍显示旧的「当前账号」；
+  `profiles_trae_merged/.profile_op_lease.json` 一直保持 `op:"switch"`，只有杀掉服务才解除。
+  桌面（Tauri）通道未在本次复验，需单独确认是否同源。
+- ⚠️ **环境前提（否则必然误判）**：从 Agent shell 拉起的 Electron 客户端会秒退，
+  `Trae CN/debug.log` 只留下一行 `SetPartitionAllocOOMCallback…`。原因是继承了
+  `ELECTRON_RUN_AS_NODE=1`；`env -u ELECTRON_RUN_AS_NODE` 后正常（同时清 `NODE_OPTIONS`）。
+  第一轮「切换后客户端起不来」即此因，**不是**快照损坏；期间已按原内容重建
+  `%APPDATA%\Trae CN`，旧目录留在 `Trae CN.broken-acceptance-1212-1105`。
+
+**本轮未覆盖**：① 缺快照「重建并切换」的**成功**分支 —— 本机两账号都有快照；把槽位移出后，
+客户端当场登录的正是该账号（卡片 / 抽屉在该程序位只给只读角标），切换入口不出现；
+② 旧缓存清理 —— 本机 `state.vscdb` 与两个槽位的 `iCubeAuthInfo://%` 命中数**均为 0**，
+清理路径删不到行，无法给出「删除 > 0 条」的证据（只能证明恢复没被它破坏）；
+③ 失效账号重新授权后恢复、④ 未保存编辑（SOLO 模式未复现）。
+
 **长期验收（单独跟踪；完成前重建保持实验性）**：自然续期（V4）、并发续期、重新授权回归
 （被客户端登出吊销的账号 OAuth 复登后冷却清除、可切换对话）。
 
