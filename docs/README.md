@@ -86,7 +86,7 @@
 | [`KEY-PERMISSION-UI-DESIGN.md`](specs/KEY-PERMISSION-UI-DESIGN.md) | 密钥访问权限管理（issue #76）：每把 Key 的配额与账号白名单，数据契约见 §6–§8 |
 | [`QODER-PLATFORM.md`](specs/QODER-PLATFORM.md) | Qoder 平台事实与建模决策 |
 | [`QODER-INTEGRATION-PLAN.md`](specs/QODER-INTEGRATION-PLAN.md) | Qoder 集成的模块 / 接口 / 依赖梳理 |
-| [`trae-parity-design.md`](specs/trae-parity-design.md) | Trae / Qoder 对齐 WorkBuddy；§11 账号界面修复；§12 切换可靠性、一次检查与显式重建确认（已实现，9 项专项验证通过，确认 UI 待新版真机验收） |
+| [`trae-parity-design.md`](specs/trae-parity-design.md) | Trae / Qoder 对齐 WorkBuddy；§11 账号界面修复；§12 切换可靠性、一次检查与显式重建确认（已实现，9 项专项验证通过；12-12 部分真机确认及剩余边界见 `CLIENTLESS-AUTH-PLAN.md` §2.1） |
 | [`trae-parity-matrix.md`](specs/trae-parity-matrix.md) | Trae 差距矩阵与需求池（带 `文件:行号` 证据） |
 
 ### 专题方案（已落地，保留作设计依据）
@@ -95,7 +95,7 @@
 |:--|:--|:--|
 | [`MODEL-LIMIT-PROBE-PLAN.md`](specs/MODEL-LIMIT-PROBE-PLAN.md) | 账号池 × 模型限流探测的完整方案 | **已落地**（`model_probe.rs` + `probe_start/status/cancel`；Trae 只探测不回填） |
 | [`POOL-PICK-EXCLUDE-PLAN.md`](specs/POOL-PICK-EXCLUDE-PLAN.md) | 账号池选号 Bug + 「排除账号」方案 | **已落地**（2026-10-17；三平台排除入口 + 选号修复） |
-| [`CLIENTLESS-AUTH-PLAN.md`](specs/CLIENTLESS-AUTH-PLAN.md) | 无客户端部署（issue #62）；§2.1 本机重建、确认流程及分列的真机 / 隔离验证记录 | 后端与简化确认已实现，9 项切换专项验证通过；QYJ / LF 重建与 A→B→A 已有真机记录，新确认 UI、旧库清理、V4 自然续期及并发 / 重新授权回归待新版验收，保持实验性 |
+| [`CLIENTLESS-AUTH-PLAN.md`](specs/CLIENTLESS-AUTH-PLAN.md) | 无客户端部署（issue #62）；§2.1 本机重建、确认流程及分列的真机 / 隔离验证记录 | 12-12 补 LF 重建、真实保存、注入缓存选择性清理、Tauri 最小窗口普通 / 保存确认、未保存编辑取消保护、手动保存文件重开后保留及两账号对话；自然旧库缓存、V4 自然续期与并发 / 重新授权等边界待验，保持实验性 |
 
 ---
 
@@ -142,7 +142,8 @@
 
 | 文档 | 内容 | 状态 |
 |:--|:--|:--|
-| [`v2026.12.111611.md`](releases/v2026.12.111611.md) | 自 `v2026.12.91728` 后的 Trae 实验重建与确认流程简化、旧库缓存清理、设备取钥容错、WorkBuddy 5.13 兼容及回滚改进 | 待验收，未发布 |
+| [`v2026.12.111744.md`](releases/v2026.12.111744.md) | 本次发布：Trae 失效恢复守卫与确认保护、WorkBuddy 兼容与回滚；12-12 实机验收和后续改进 | 核心验收通过，提交发布；重建保持实验性 |
+| [`v2026.12.111611.md`](releases/v2026.12.111611.md) | 前一验收版本：Trae 重建与确认简化、旧库缓存清理、设备取钥容错、WorkBuddy 5.13 兼容及回滚改进 | 旧版验收记录，未发布；后续验收使用 `v2026.12.111744` |
 
 ---
 
