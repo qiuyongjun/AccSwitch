@@ -8,7 +8,7 @@
  *
  * ```text
  * detail（打开时的快照） + rows（列表活值）  → detailLive / detailRows / detailIsCurrent
- * credits + webPacks（逐包）                 → detailStats / detailCredential / detailPacks
+ * credits + webPacks（逐包）                 → detailStats / detailPacks
  * checkinEntryOf + checkinDisplayOf          → detailCheckinText / detailCheckin
  * ```
  *
@@ -30,11 +30,11 @@ import { useMemo } from "react";
 
 import { formatCredits, nextExpiryLabel } from "@/components/account-card";
 import {
-  type DetailCredential,
   type DetailPack,
   type DetailStat,
 } from "@/components/account-detail-drawer";
 import {
+  qoderCredentialExpired,
   qoderSourceLabel,
   type QoderCheckinDisplay,
 } from "@/components/qoder/qoder-account-card";
@@ -188,7 +188,7 @@ export function useQoderDetailModel({
     if (!detailLive) return [];
     /* 展示用：聚合额度优先，逐包合计兜底（见 `creditForDisplay`）。 */
     const row = creditForDisplay(detailLive.uid);
-    const expired = detailLive.expiresAt != null && detailLive.expiresAt < Date.now();
+    const expired = qoderCredentialExpired(detailLive);
     const credBad = expired || !detailLive.hasCredential;
     /* ★ 2026-10-27（用户报障「详情页积分卡没像 WB 显示剩余/总数与到期」）：
        与 WB / Trae **同一口径** —— 副行报最急一批的「金额 + 到期」，3 天内警示。
@@ -243,83 +243,22 @@ export function useQoderDetailModel({
             : undefined,
         refreshKind: "checkin",
       },
-      {
-        key: "credential",
-        label: t("shared.stat.credential"),
-        valueText: credBad
-          ? expired
-            ? t("shared.stat.credentialExpired")
-            : t("shared.stat.credentialRelogin")
-          : t("shared.stat.credentialOk"),
-        /* ★ 2026-10-29（用户要求，与 WB / Trae 同口径）：「可正常使用」不携带信息，
-           副行改为**具体到期时刻**（`formatDate` = `MM-DD HH:mm`，与 WB 的
-           `credentialHintOf` 同一格式）。`expiresAt` 已由 core 归一成 Unix 毫秒；
-           缺值 / 无法识别 ⇒ **不写副行** —— Qoder 没有可靠依据说「长期有效」，
-           不编结论（Trae 同处理）。 */
-        subText: credBad
-          ? t("shared.stat.credentialBadSub")
-          : detailLive.expiresAt != null
-            ? t("shared.stat.credentialValidUntil", { date: formatDate(detailLive.expiresAt) })
-            : undefined,
-        tone: credBad ? "bad" : undefined,
-        refreshKind: "credential",
-      },
+      /* 登录态只在失效时出现（有效时整块不渲染）；不给 ⟳ —— 状态由后台同步更新。 */
+      ...(credBad
+        ? [
+            {
+              key: "signin",
+              label: t("shared.stat.credential"),
+              valueText: expired
+                ? t("shared.stat.credentialExpired")
+                : t("shared.stat.credentialRelogin"),
+              subText: t("shared.stat.credentialBadSub"),
+              tone: "bad" as const,
+            },
+          ]
+        : []),
     ];
   }, [detailLive, creditForDisplay, detailCheckinText, checkinEntryOf, webPacks, t]);
-  /**
-   * ★ 2026-10-26（用户报障「凭证页不显示内容」）：抽屉的**凭据页签**只渲染调用方注入的
-   * `credential` 块 —— Qoder 此前没传，页签里只剩按钮。
-   *
-   * 数据全部来自 `QoderAccountView` 已有的凭据形态（`credential.access / refresh / pat`），
-   * **不新增读法**。状态语气与指标块同一判据（`expired || !hasCredential`）。
-   *
-   * ★ 2026-10-27：`expiresAt` 已在 core 归一成 Unix 毫秒（无效 / 无法识别 ⇒ null），
-   * 因此「凭据到期」行可如实展示；缺值时不写该行，不编日期。
-   */
-  const detailCredential: DetailCredential | null = detailLive
-    ? (() => {
-        const expired = detailLive.expiresAt != null && detailLive.expiresAt < Date.now();
-        const bad = expired || !detailLive.hasCredential;
-        const present = (value: boolean) =>
-          value ? t("qoder.page.accounts.drawer.present") : t("qoder.page.accounts.drawer.absent");
-        return {
-          statusText: bad
-            ? expired
-              ? t("shared.stat.credentialExpired")
-              : t("shared.stat.credentialRelogin")
-            : t("shared.stat.credentialOk"),
-          tone: bad ? ("bad" as const) : ("ok" as const),
-          rows: [
-            {
-              label: t("qoder.page.accounts.drawer.credential"),
-              value: displayText(detailLive.credentialSummary) ?? "—",
-            },
-            /* ★ 2026-10-27（T02）：`expiresAt` 已在 core 归一成 Unix 毫秒（无效/无法识别 ⇒ null），
-               因此可以如实展示；缺值就不写这一行（不编日期）。 */
-            ...(detailLive.expiresAt != null
-              ? [
-                  {
-                    label: t("qoder.page.accounts.drawer.expiresAt"),
-                    value: formatAbsoluteTime(detailLive.expiresAt),
-                  },
-                ]
-              : []),
-            {
-              label: t("qoder.page.accounts.drawer.accessToken"),
-              value: present(detailLive.hasAccessToken),
-            },
-            {
-              label: t("qoder.page.accounts.drawer.refreshToken"),
-              value: present(detailLive.hasRefreshToken),
-            },
-            {
-              label: t("qoder.page.accounts.drawer.personalToken"),
-              value: present(detailLive.hasPersonalToken),
-            },
-          ],
-        };
-      })()
-    : null;
   /**
    * 抽屉的积分包 —— **套餐行 + 资源包行**（有逐包用逐包，没有回落资源包汇总）。
    *
@@ -470,7 +409,6 @@ export function useQoderDetailModel({
     detailRows,
     detailGroups,
     detailStats,
-    detailCredential,
     detailPacks,
     detailCheckin,
   };

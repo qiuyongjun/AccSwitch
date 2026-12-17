@@ -8,7 +8,6 @@ import {
   AccountCard,
   AccountStatusBadge,
   ACCOUNT_CHIP_CLASS,
-  CredentialExpiryMeta,
   GrowthHintBadge,
   ProgramSlotChip,
   TravelStatusBadge,
@@ -35,7 +34,7 @@ import {
 import { type AccountColumn } from "@/components/account-table";
 import { type ToolbarOption } from "@/components/account-toolbar";
 import { AddAccountDrawer, type AddAccountWay } from "@/components/add-account-drawer";
-import { AccountDetailDrawer, type DetailActions, type DetailCheckinHistoryRow, type DetailCredential, type DetailPack, type DetailProgramBadge, type DetailSection, type DetailStat, type DetailSwitchTarget } from "@/components/account-detail-drawer";
+import { AccountDetailDrawer, type DetailActions, type DetailCheckinHistoryRow, type DetailPack, type DetailProgramBadge, type DetailSection, type DetailStat, type DetailSwitchTarget } from "@/components/account-detail-drawer";
 import { ClientLimitsCard } from "@/components/client-limits-card";
 import { DemoAction } from "@/components/demo-action";
 import { ScopeChip, scopeLabel } from "@/components/scope-chip";
@@ -86,13 +85,11 @@ import {
 } from "@/lib/account-list-view";
 import { displayText } from "@/lib/display-text";
 import { isExpiryUrgent, summarizeExpiry, type ExpiringBatch } from "@/lib/credit-expiry";
-import { formatDate, formatExpiry } from "@/lib/format";
 import { regionDescriptor } from "@/lib/region";
 import { EmptyRegionCard } from "@/pages/workbuddy/workbuddy-account-parts";
 import {
   LOCAL_PROBE_DEFER_MS,
   WB_MENU_REFRESH_KINDS,
-  credentialHintOf,
   fetchTodayCheckinMap,
   fetchTravelMap,
   isWorkbuddyCurrent,
@@ -161,15 +158,13 @@ type QuickActionKind = "refresh" | "checkin";
 /**
  * 批量条上「刷新」相关动作的进行中标识。
  *
- * - `AccountRefreshKind`：下拉里的只读刷新项（积分 / 签到 / 凭据）；
- * - `"token"`：**下拉外**的「续期凭据」按钮（写 `refresh_token`）；
+ * - `AccountRefreshKind`：下拉里的只读刷新项（积分 / 旅行 / 签到）；
  * - `"growth"`：下拉里的「刷新任务」（`growth_tasks_scan`，仅 WB·CN）。
  *
- * ⚠️ 后两者**不是** `AccountRefreshKind`：那个类型描述的是「重读某一层现成数据」的
- * 通用语义，而它们是「写凭据」与「重扫上游任务摘要」。区别只在类型层面 ——
- * 2026-10-26 起它们在**展示上**都归「刷新」这一族（续期凭据除外，它挪到了下拉外部）。
+ * ⚠️ `"growth"` **不是** `AccountRefreshKind`：那个类型描述的是「重读某一层现成数据」的
+ * 通用语义，而它是「重扫上游任务摘要」；展示上并入「刷新」这一族。
  */
-type BatchRefreshTarget = AccountRefreshKind | "token" | "growth";
+type BatchRefreshTarget = AccountRefreshKind | "growth";
 
 /**
  * 单个账号的签到结局。
@@ -390,14 +385,6 @@ function RegionPanel({ region }: { region: Region }) {
   const [jetbrainsPlugin, setJetbrainsPlugin] = useState<JetbrainsCodebuddyPluginStatus | null>(null);
   const [jetbrainsPluginSwitchingId, setJetbrainsPluginSwitchingId] = useState<string | null>(null);
   const [installingCodebuddyCli, setInstallingCodebuddyCli] = useState(false);
-  /**
-   * 「续期凭据」正在跑的账号 id（`null` = 没有）。
-   *
-   * ⚠️ 续期是**写操作**（会消费 refresh_token），重复点击等于连打两次上游 ——
-   * 因此既要在菜单项上转圈，也要**拦住第二个点击**（只转圈不禁用不够：Radix 菜单项
-   * 关掉再打开仍可点）。
-   */
-  const [tokenRenewBusyId, setTokenRenewBusyId] = useState<string | null>(null);
   /** 接入/升级 CLI helper 确认框 */
   const [installConfirmOpen, setInstallConfirmOpen] = useState(false);
   /** 删除账号确认目标（null=关闭） */
@@ -597,7 +584,7 @@ function RegionPanel({ region }: { region: Region }) {
 
   /**
    * @param tab 指定落点页签（卡片 / 表格上的可点标签都会传：积分与到期 → `credits`，
-   *            签到 / 凭据状态 → `checkin` / `credential`，成长任务 → `tasks`）；
+   *            签到 → `checkin`，成长任务 → `tasks`）；
    *            不传 ⇒ 沿用「上次停留页签」的记忆（issue #49）。
    */
   function openDetail(account: AccountMeta, tab?: DrawerTab) {
@@ -732,7 +719,7 @@ function RegionPanel({ region }: { region: Region }) {
    * | 作用域 | 入口 | 允许做什么 |
    * |:--|:--|:--|
    * | **一键**（页头，全部账号） | `quickRefreshAll` / `quickCheckinAll` | 只做**安全、幂等、可重复执行**的批处理：只读刷新，或自动跳过已完成项。**不做**删除 / 导出 / 凭据续期 / 完成任务 —— 在「全部账号」范围上误触发代价太大，且「完成任务」本身低频（2026-10-26 用户要求删除「一键完成」）。 |
-   * | **批量**（勾选条，所选账号） | `batchRefreshPart` / `batchRefreshGrowth` / `batchRefreshToken` / `batchCheckin` / `batchCompleteTasks` / 导出 / 删除 | 用户**显式勾选**后才执行 ⇒ 允许写操作与破坏性操作（续期、删除）。只读刷新**不替用户跳过**账号，失败 / 跳过都写进结果文案。 |
+   * | **批量**（勾选条，所选账号） | `batchRefreshPart` / `batchRefreshGrowth` / `batchCheckin` / `batchCompleteTasks` / 导出 / 删除 | 用户**显式勾选**后才执行 ⇒ 允许写操作与破坏性操作（签到 / 完成任务 / 删除）。只读刷新**不替用户跳过**账号，失败 / 跳过都写进结果文案。 |
    * | **单账号**（卡片 / 表格菜单、详情抽屉） | `onRefresh` / `onRefreshPart` / `onCheckin` / `onCompleteTasks` / 导出 / 删除 | 单实例、需要上下文才能判断的动作。菜单负责「一步做完」，抽屉负责「看清楚再决定」。 |
    *
    * ⚠️ 同一个动作**允许**在三个作用域各有一个入口（作用域不同、误触代价不同），
@@ -890,88 +877,6 @@ function RegionPanel({ region }: { region: Region }) {
   }
 
   /**
-   * 批量条「续期凭据」：对所选账号**续期凭据**（写 refresh_token）。
-   *
-   * 这是四项只读刷新之外唯一的写操作，与单账号抽屉的「续期凭据」同一路径；
-   * 没有 refresh_token 的账号回 `needsRelogin`，计入「需重新登录」而不是失败。
-   * 续期成功后按单账号口径补齐卡片读数（积分 / 旅行 / 签到状态），
-   * 否则用户只看到「已续期」而卡片数字一个没变。
-   */
-  async function batchRefreshToken() {
-    if (batchBusy || quickActionBusy) return;
-    const targets = accounts.filter((a) => selectedKeys.has(selectionKey(a.id)));
-    if (targets.length === 0) return;
-    setBatchBusy(true);
-    setBatchRefreshKind("token");
-    const controller = beginBulkProgress(targets.length);
-    try {
-      let outcomes: ("renewed" | "relogin" | "client" | "failed" | undefined)[] = [];
-      try {
-        outcomes = await mapWithConcurrency(
-          targets,
-          async (account) => {
-            try {
-              const res = await api.refreshAccountToken(account.id, region);
-              if (res.needsRelogin) return "relogin";
-              /* 上游成功但本地落盘失败：库里的凭据没更新，不能计成「已续期」。 */
-              if (res.refreshSaveError) return "failed";
-              /* 客户端保活的账号单独计一档（D57），不能混进「已续期」里充数。 */
-              return res.refreshSkipped === "client_owned" ? "client" : "renewed";
-            } catch {
-              return "failed";
-            }
-          },
-          {
-            concurrency: BATCH_WRITE_CONCURRENCY,
-            gapMs: BATCH_WRITE_GAP_MS,
-            signal: controller.signal,
-            onProgress: reportBulkProgress,
-          },
-        );
-      } finally {
-        endBulkProgress();
-      }
-      const renewed = outcomes.filter((outcome) => outcome === "renewed").length;
-      const clientOwned = outcomes.filter((outcome) => outcome === "client").length;
-      const needRelogin = outcomes.filter((outcome) => outcome === "relogin").length;
-      const failed = outcomes.filter((outcome) => outcome === "failed").length;
-      const notAttempted = outcomes.filter((outcome) => outcome === undefined).length;
-      /* 只补读**真的发出过请求**的账号：取消掉的账号没被写过，重读它们是白打上游。 */
-      const attemptedIds = targets.filter((_, index) => outcomes[index] !== undefined).map((a) => a.id);
-      void reconcileAccounts(region);
-      if (attemptedIds.length > 0) {
-        void refreshCredits(attemptedIds, { region });
-        void loadTravelMap(attemptedIds);
-        try {
-          const next = await fetchTodayCheckinMap(attemptedIds, region);
-          if (Object.keys(next).length > 0) setCheckinMap((prev) => ({ ...prev, ...next }));
-        } catch {
-          /* 签到状态属辅助信息：失败不影响续期结论。 */
-        }
-      }
-
-      const parts: string[] = [];
-      if (renewed > 0) parts.push(t("wbAccounts.toast.batchTokenRenewed", { n: renewed }));
-      if (clientOwned > 0) parts.push(t("wbAccounts.toast.batchTokenClientOwned", { n: clientOwned }));
-      if (needRelogin > 0) parts.push(t("wbAccounts.toast.batchTokenRelogin", { n: needRelogin }));
-      if (failed > 0) parts.push(t("wbAccounts.toast.batchTokenFailed", { n: failed }));
-      if (notAttempted > 0) parts.push(t("wbAccounts.toast.batchCancelled", { n: notAttempted }));
-      const summary = parts.join(t("shared.punct.comma"));
-      /* 成功判据不是「续期了 n 个」：只勾了当前登录账号时 `renewed` 恒为 0，
-         而这一轮其实**做对了事**（只读不写）—— 报红色失败会把人推去重复点。 */
-      if (renewed === 0 && clientOwned === 0) {
-        toast.error(t("wbAccounts.toast.batchTokenFail"), { description: summary });
-      } else {
-        toast.success(t("wbAccounts.toast.batchTokenDone"), { description: summary });
-      }
-      setBatchRefreshDoneKind("token");
-    } finally {
-      setBatchRefreshKind(null);
-      setBatchBusy(false);
-    }
-  }
-
-  /**
    * 刷新下拉的「刷新任务」：对**所选账号逐个**强制重扫任务摘要（仅 WB·CN 注入）。
    *
    * ## 为什么逐个扫，而不是一次全量 `growthTasksScan(scope, { force: true })`
@@ -1060,22 +965,15 @@ function RegionPanel({ region }: { region: Region }) {
    * | 积分 `credits` | ✅ | 上游，N 账号 × 3 路（3 并发 + 120ms） |
    * | 旅行 `travel` | ✅ | 上游，webui 下 1 次批量 |
    * | 签到状态 `checkin` | ✅ | 本机签到记录，1 次批量 |
-   * | 凭据状态 `credential` | ✅ | `reconcileAccounts`（重取账号库：昵称 / 到期 / 需重登） |
+   * | 账号元信息 | ✅ | `reconcileAccounts`（重取账号库：昵称 / 需重登；不展示凭据到期） |
    * | 任务摘要 `growth` | ✅ 仅国区 | 全量强制重扫（本来就覆盖全部账号） |
    * | 今日 Token | ❌ **不在范围内** | 2026-10-29 起账号页（卡片 / 表格 / 抽屉）都不展示它；用量看用量统计页 |
    *
-   * ## ★ 「凭据状态」为什么留在这里（2026-10-26 用户拍板）
+   * ## 账号元信息为什么仍要一并重取
    *
-   * 卡片上的「凭据到期 / 刷新令牌到期」来自 `account.expiresAt` / `refreshExpiresAt`，
-   * **只能**由 `getAccounts`（即 `reconcileAccounts`）更新。把它移出会留下
-   * 「积分 / 旅行 / 签到都新了、凭据还是旧日期」的半新半旧卡片 —— 用户报过这类障。
-   * 因此一键刷新覆盖
-   * **卡片上所有可见读数**，不做取舍。
-   *
-   * ⚠️ 顶栏 ⟳ 与这里共用同一条命令（`reconcileAccounts`），这是**刻意**的：
-   * - 顶栏 ⟳ = 「重新发现账号库」：账号增减、安装 / 运行状态；
-   * - 页头一键刷新 = 「刷新这张卡上的数字」，含凭据到期。
-   * 两者数据层重叠，但用户心智不同；不要再试图把某一个拆成"只做一半"。
+   * `reconcileAccounts` 负责账号增减、昵称、`needsRelogin` 等元信息；留在这是
+   * **必须**的：登录失效后卡片 / 表格的状态提示（需重新登录 / 已过期）才会刷新出来。
+   * 凭据到期时间不再展示，也不再有手动刷新 / 续期入口。
    *
    * 与「一键签到」明确分开：这里只重读数据，**不提交签到** ——
    * 否则点一次刷新就会把所有账号各打一次签到接口，正是用户要求避免的重复请求。
@@ -1154,7 +1052,7 @@ function RegionPanel({ region }: { region: Region }) {
         parts.push(t("wbAccounts.toast.quickRefreshTravelFailed", { failed: travelFailed }));
       }
       if (growthFailed) parts.push(t("wbAccounts.toast.quickRefreshTasksPartFailed"));
-      if (snapshotFailed) parts.push(t("wbAccounts.toast.quickRefreshCredentialFailed"));
+      if (snapshotFailed) parts.push(t("wbAccounts.toast.quickRefreshMetaFailed"));
       const partialDetail = parts.join(t("shared.punct.comma"));
       /* 失败原因优先用后端给的第一条：只说「刷新失败」用户看不出下一步该做什么。 */
       const failureReason = creditResult.failures[0]?.error ?? (partialDetail || undefined);
@@ -1891,9 +1789,8 @@ function RegionPanel({ region }: { region: Region }) {
   /**
    * 单项刷新（四项各自独立）。
    *
-   * 与 {@link onRefresh} 的区别：那个是**续期**凭据（写 `refresh_token`），
-   * 这里是**重读**某一层数据 —— 积分打上游、Token 重扫本机会话日志、签到读签到状态、
-   * 凭据只是重取账号元数据。合成一个动作会让「刷新失败」分不清是哪一层的问题。
+   * 这里只做**重读**某一层数据 —— 积分打上游、签到读签到状态、旅行读上游；
+   * 凭据刷新与续期入口已移除（登录失效只由后台自动续期与状态提示承担）。
    */
   const onRefreshPart = useCallback(
     async (a: AccountMeta, kind: AccountRefreshKind) => {
@@ -1931,64 +1828,6 @@ function RegionPanel({ region }: { region: Region }) {
     },
     [refreshBusy, refreshCredits, region, reconcileAccounts, t],
   );
-
-  async function onRefresh(a: AccountMeta) {
-    /* 续期是写操作（消费 refresh_token）：同一时刻只允许一个，连点等于连打两次上游。
-       菜单项上的转圈只解决「看得见」，这里才是真正的闸。 */
-    if (tokenRenewBusyId !== null) return;
-    setTokenRenewBusyId(a.id);
-    try {
-      const res = await api.refreshAccountToken(a.id, region);
-      const label = accountDisplayName(a);
-      if (res.needsRelogin) {
-        // `needsReloginReason` 是后端给出的**自足**原因（自带「需重新登录…」这一步），
-        // 旧实现把它塞进「需重新登录（…）」的括号里 ⇒ 同一句话在一条 toast 里出现两遍
-        //（2026-09-24 用户截图：「Andev：需重新登录（缺少 refresh token，无法刷新，需重新登录）」）。
-        // 有原因就**只用原因**；只有原因缺失时才退回本地化的「需重新登录」。
-        toast.error(t("wbAccounts.toast.tokenRefreshFail"), {
-          description: res.needsReloginReason
-            ? `${label}${t("shared.punct.colon")}${res.needsReloginReason}`
-            : `${label}${t("shared.punct.colon")}${t("wbAccounts.toast.needRelogin")}`,
-        });
-      } else if (res.refreshSaveError) {
-        /* ★ 上游轮换成功、但新令牌没写进账号库：不能报「已续期」，也不能继续用
-           旧库里的凭据去补读数（那会拿失败当成功）。 */
-        toast.error(t("wbAccounts.toast.tokenRefreshFail"), {
-          description: `${label}${t("shared.punct.colon")}${res.refreshSaveError}`,
-        });
-        return;
-      } else if (res.refreshSkipped === "client_owned") {
-        /* 后端**没有联网刷新** —— 这个账号正是客户端当前登录的那个，刷新权归它（D57）。
-           抄到客户端新一代时走「已同步」，否则明说「本次未联网刷新」。 */
-        toast.success(
-          t(
-            res.refreshAdopted
-              ? "wbAccounts.toast.tokenClientOwnedAdopted"
-              : "wbAccounts.toast.tokenClientOwnedNoChange",
-          ),
-          { description: label },
-        );
-      } else {
-        toast.success(t("wbAccounts.toast.tokenRefreshed"), { description: label });
-      }
-      void reconcileAccounts(region);
-      /* ★ 刷新成功后补齐卡片上的其余读数（token 已换新 ⇒ 重新打一次上游才拿得到新值）。 */
-      void refreshCredits([a.id], { region });
-      void loadTravelMap([a.id]);
-      try {
-        const next = await fetchTodayCheckinMap([a.id], region);
-        if (Object.keys(next).length > 0) {
-          setCheckinMap((prev) => ({ ...prev, ...next }));
-        }
-      } catch {
-        /* ignore */
-      }
-    } catch (e) {
-      toast.error(t("wbAccounts.toast.tokenRefreshFail"), { description: api.asError(e) });
-    } finally {
-      setTokenRenewBusyId(null);
-    }
-  }
 
   /** 点「切换 CLI」：先走**统一重启确认**（CLI 例外 —— 不重开，但当前 CLI 会话会中断）。 */
   function onSwitchCodebuddyCli(account: AccountMeta) {
@@ -2341,13 +2180,6 @@ function RegionPanel({ region }: { region: Region }) {
     };
     const nameComparator: AccountComparator<AccountMeta> = (left, right) =>
       wbAccountName(left).localeCompare(wbAccountName(right), undefined, { numeric: true, sensitivity: "base" });
-    /* 凭据到期升序；缺值沉底（显式判相等，避免 `Infinity - Infinity = NaN`）。 */
-    const expiryComparator: AccountComparator<AccountMeta> = (left, right) => {
-      const leftExpiry = left.expiresAt ?? Number.POSITIVE_INFINITY;
-      const rightExpiry = right.expiresAt ?? Number.POSITIVE_INFINITY;
-      if (leftExpiry === rightExpiry) return 0;
-      return leftExpiry - rightExpiry;
-    };
     /* 桶的固定顺序 —— 与当前排序键解耦（见 `AccountListConfig.bucketCompare`）。
        「问题桶在前、正常最后」是三个平台同一口径，具体状态集仍各平台自备（决策 #8）。 */
     const statusOrder = [
@@ -2380,7 +2212,6 @@ function RegionPanel({ region }: { region: Region }) {
       comparators: {
         priority: creditOrderingReady ? priorityComparator : () => 0,
         name: nameComparator,
-        expiry: expiryComparator,
       },
       /**
        * `pin_current_account` 打开时把当前登录账号整体提到第一位。
@@ -2435,7 +2266,7 @@ function RegionPanel({ region }: { region: Region }) {
         }
         return 0;
       },
-      availableSorts: ["priority", "name", "expiry"],
+      availableSorts: ["priority", "name"],
       availableGroups: ["none", "program", "status", "group"],
     };
   }, [creditOrderingReady, creditMap, nextBatchById, switchConfig, current, cnIdeCurrentAccountId, cliCurrentAccountId, vscodePluginCurrentAccountId, jetbrainsPluginCurrentAccountId, checkinMap, t]);
@@ -2455,7 +2286,6 @@ function RegionPanel({ region }: { region: Region }) {
   const sortLabels: Partial<Record<AccountSortKey, string>> = {
     priority: t("wbAccounts.toolbar.sort.priority"),
     name: t("wbAccounts.toolbar.sort.name"),
-    expiry: t("wbAccounts.toolbar.sort.expiry"),
   };
   const groupLabels: Partial<Record<AccountGroupKey, string>> = {
     none: t("wbAccounts.toolbar.group.none"),
@@ -2526,8 +2356,6 @@ function RegionPanel({ region }: { region: Region }) {
         refreshKinds={WB_MENU_REFRESH_KINDS}
         refreshingKinds={refreshBusy.kindsOf(a.id)}
         doneKinds={refreshBusy.doneKindsOf(a.id)}
-        onRefresh={() => void onRefresh(a)}
-        refreshingToken={tokenRenewBusyId === a.id}
         todayCheckedIn={checkinMap[a.id]}
         expired={typeof a.expiresAt === "number" && a.expiresAt < Date.now()}
         needsRelogin={a.needsRelogin}
@@ -2677,16 +2505,6 @@ function RegionPanel({ region }: { region: Region }) {
         );
       },
     },
-    /* ★ 2026-10-26：卡片指标行下方新增「凭证到期 · 刷新令牌到期」，表格同批补「凭据」列。
-       2026-10-23 删掉旧「到期」列的理由是「卡片从不显示凭证到期」—— 该前提已不成立，
-       现在两边必须说法一致。单元格走卡片导出的 `CredentialExpiryMeta`（同一份日期格式与
-       缺值三分支），**不在这里另拼字符串**；纵向两行是因为单元格比卡片整行窄得多。
-       纯文本、无 `onClick`：表格行的可点区预算不变（勾选 + 行本身）。 */
-    {
-      key: "credential",
-      header: t("wbAccounts.table.credential"),
-      render: (account) => <CredentialExpiryMeta account={account} layout="column" />,
-    },
     {
       key: "programs",
       header: t("wbAccounts.table.programs"),
@@ -2750,15 +2568,6 @@ function RegionPanel({ region }: { region: Region }) {
             { label: t("wbAccounts.detail.email"), value: displayText(detail.email) ?? "—", mono: true },
             { label: t("wbAccounts.detail.uid"), value: displayText(detail.uid) ?? "—", mono: true },
             { label: t("wbAccounts.detail.id"), value: displayText(detail.id) ?? "—", mono: true },
-            {
-              label: t("wbAccounts.detail.tokenExpiry"),
-              value:
-                typeof detail.expiresAt === "number"
-                  ? detail.expiresAt < Date.now()
-                    ? t("wbAccounts.detail.expired")
-                    : formatExpiry(detail.expiresAt)
-                  : t("wbAccounts.card.forever"),
-            },
             {
               label: t("wbAccounts.detail.checkedIn"),
               value:
@@ -2863,72 +2672,23 @@ function RegionPanel({ region }: { region: Region }) {
             },
           ]
         : []),
-      {
-        key: "credential",
-        label: t("shared.stat.credential"),
-        valueText: credBad
-          ? detail.needsRelogin
-            ? t("shared.stat.credentialRelogin")
-            : t("shared.stat.credentialExpired")
-          : t("shared.stat.credentialOk"),
-        subText: credentialHintOf(detail, t, now),
-        tone: credBad ? "bad" : undefined,
-        refreshKind: "credential",
-      },
+      /* 登录态只在失效时出现（有效时整块不渲染）；不给 ⟳ —— 状态由后台同步更新。 */
+      ...(credBad
+        ? [
+            {
+              key: "signin",
+              label: t("shared.stat.credential"),
+              valueText: detail.needsRelogin
+                ? t("shared.stat.credentialRelogin")
+                : t("shared.stat.credentialExpired"),
+              subText: t("shared.stat.credentialBadSub"),
+              tone: "bad" as const,
+            },
+          ]
+        : []),
     ];
     return stats;
   }, [detail, displayCreditMap, checkinMap, growthHints, growthRefreshBusyId, scope, t, now]);
-
-  /**
-   * 「凭据」页签的凭据信息 —— 状态徽标 + 三行明细（凭据到期 / 刷新令牌到期 / 最近续期）。
-   *
-   * ★ 2026-10-23（用户要求）：这一页此前只有两枚按钮，点下去才知道凭据什么状态。
-   * 三个时间字段全部来自账号元数据（`reconcileAccounts` 刷新后即更新），
-   * **没有**一个是推算的：缺值渲染「—」，凭据永久有效才写「长期有效」。
-   */
-  const detailCredential: DetailCredential | null = detail
-    ? (() => {
-        const credExpired = typeof detail.expiresAt === "number" && detail.expiresAt < Date.now();
-        const credBad = credExpired || Boolean(detail.needsRelogin);
-        return {
-          statusText: credBad
-            ? detail.needsRelogin
-              ? t("shared.stat.credentialRelogin")
-              : t("shared.stat.credentialExpired")
-            : t("shared.stat.credentialOk"),
-          tone: credBad ? ("bad" as const) : ("ok" as const),
-          hint: credentialHintOf(detail, t, now),
-          rows: [
-            {
-              label: t("wbAccounts.detail.tokenExpiry"),
-              value:
-                typeof detail.expiresAt === "number"
-                  ? credExpired
-                    ? t("wbAccounts.detail.expired")
-                    : formatDate(detail.expiresAt)
-                  : t("wbAccounts.card.forever"),
-              mono: true,
-            },
-            {
-              label: t("wbAccounts.detail.refreshTokenExpiry"),
-              value:
-                typeof detail.refreshExpiresAt === "number"
-                  ? formatExpiry(detail.refreshExpiresAt)
-                  : "—",
-              mono: true,
-            },
-            {
-              label: t("wbAccounts.detail.refreshedAt"),
-              value:
-                typeof detail.refreshedAt === "number" && detail.refreshedAt > 0
-                  ? formatDate(detail.refreshedAt)
-                  : "—",
-              mono: true,
-            },
-          ],
-        };
-      })()
-    : null;
 
   const detailPacks: DetailPack[] =
     detail && detailCredit?.ok
@@ -3090,7 +2850,7 @@ function RegionPanel({ region }: { region: Region }) {
    * 「手动签到」按 F5 口径门控（过期 / 需重登不给入口）—— 与卡片菜单、批量签到同一条规则。
    */
   /**
-   * ★ 抽屉「操作」区：只注入凭据相关的两枚（续期凭据 / 签到由「签到」页签自己用）。
+   * ★ 抽屉「操作」区：只注入签到（由「签到」页签自己用）；续期凭据入口已移除。
    *
    * ★ 2026-10-23（用户要求）：移除 `导出` 与 `切换权限诊断` ——
    * 导出在卡片「更多」与批量条已有（不必三个入口），权限诊断与本页职责无关。
@@ -3098,7 +2858,6 @@ function RegionPanel({ region }: { region: Region }) {
    */
   const detailActions: DetailActions | null = detail
     ? {
-        onRefresh: () => onRefresh(detail),
         onCheckin: () => onCheckin(detail),
         /* 门控读**与页签同一个数据源**：详情已加载时以 `checkinDetailMap` 为准，
            否则两个陈旧度不同的 map 会让「页签写着已签到、按钮却还在」。 */
@@ -3482,19 +3241,12 @@ function RegionPanel({ region }: { region: Region }) {
           progress: bulkProgress,
           onCancel: cancelBulk,
           onRefreshPart: (kind) => void batchRefreshPart(kind),
-          /* ⚠️ 只把四项 `AccountRefreshKind` 传给刷新组：`"token"` / `"growth"` 不是只读刷新项，
-             混进 `kinds` 会让 `RefreshMenuGroup` 渲染出两个空槽（它按 kind 过滤图标与文案）。 */
+          /* ⚠️ 只把 `AccountRefreshKind` 传给刷新组：`"growth"` 走任务项，
+             混进 `kinds` 会让 `RefreshMenuGroup` 渲染出空槽（它按 kind 过滤图标与文案）。 */
           refreshingKinds:
-            batchRefreshKind && batchRefreshKind !== "token" && batchRefreshKind !== "growth"
-              ? [batchRefreshKind]
-              : [],
+            batchRefreshKind && batchRefreshKind !== "growth" ? [batchRefreshKind] : [],
           doneKinds:
-            batchRefreshDoneKind && batchRefreshDoneKind !== "token" && batchRefreshDoneKind !== "growth"
-              ? [batchRefreshDoneKind]
-              : [],
-          onRefreshToken: () => void batchRefreshToken(),
-          refreshingToken: batchRefreshKind === "token",
-          doneToken: batchRefreshDoneKind === "token",
+            batchRefreshDoneKind && batchRefreshDoneKind !== "growth" ? [batchRefreshDoneKind] : [],
           /* ★ 任务重扫（仅国内版）：下拉里的「刷新任务」，与单账号菜单**同一项**、
               同一条分隔线位置（都在刷新组内、无分隔线）。国际版没有成长体系 ⇒ 不注入。
               ⚠️ 直接返回 Promise<boolean>：`RefreshTasksItem` 靠它决定亮不亮「已更新」。 */
@@ -3904,8 +3656,6 @@ function RegionPanel({ region }: { region: Region }) {
         }
         /* ★ 「操作」区：只剩凭据续期（导出 / 权限诊断已于 2026-10-23 移除）。 */
         actions={detailActions}
-        /* ★ 「凭据」页签的凭证信息（状态 + 到期 / 续期时间）。 */
-        credential={detailCredential}
         /* ★ 「签到历史（近 7 天）」（原型 :3428）：日期 / 结果来自签到日志，金额来自积分统计（缺失「—」）。 */
         checkinHistory={detailCheckinHistory}
         /* ★ 成长任务中心：**只在 WorkBuddy 国内版**注入 —— 国际版没有这套成长体系

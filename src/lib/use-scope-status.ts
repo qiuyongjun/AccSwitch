@@ -36,6 +36,7 @@ import * as api from "@/lib/api";
 import type { AccountMeta, AppStatus } from "@/lib/types";
 import type { TraeRegionId, TraeVariantStatus } from "@/lib/trae-types";
 import type { Scope } from "@/lib/scope";
+import { qoderCredentialNeedsRelogin } from "@/lib/qoder-credential";
 import {
   findRegionStatus,
   loadTraeVariantLogins,
@@ -208,11 +209,12 @@ async function loadQoderScopeSnapshot(): Promise<QoderScopeSnapshot> {
       running: list.some((program) => program.running),
       loggedInName: logged ? (logged.nickname ?? logged.name) : null,
       accountCount: accounts.length,
-      // 与 WorkBuddy 侧同一口径（过期 or 无可用凭据 ⇒ 需处理）；Qoder 没有「需重登」概念。
+      // 与 WorkBuddy 侧同一口径（失效 or 无可用凭据 ⇒ 需处理）；过期但有续期材料
+      // 的账号后端会自动续期，不人工计为「需处理」（Qoder 没有「需重登」布尔字段）。
       attentionCount: accounts.filter(
         (account) =>
           !account.hasCredential ||
-          (account.expiresAt != null && account.expiresAt <= now),
+          qoderCredentialNeedsRelogin(account, now),
       ).length,
     };
   };

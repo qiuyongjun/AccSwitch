@@ -15,7 +15,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
  * | `travel` | 上游接口（旅行 / 加速器状态） | 逐账号，webui 下一次批量；**仅 WorkBuddy** |
  * | `tokens` | 本机客户端日志 + 网关日志 | 快，离线可读。**⚠️ 已无界面入口，仅保留类型与文案** |
  * | `checkin` | 本机签到记录 | 快 |
- * | `credential` | 本机账号库（JWT 有效期 / 需重登） | 最快；**实际重取整个账号库**（`getAccounts` 无单账号变体），菜单 tooltip 已标注「刷新所有账号」 |
  *
  * 合成一个动作时，慢的拖住快的，而且失败原因分不清 —— 凭据过期的账号其实只有
  * 「凭据状态」能刷出真值，另外三项必然失败。拆开之后用户能只刷要用的那项，
@@ -40,7 +39,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
  * 用一个布尔会让后开始的把先开始的转圈吞掉；用一个 `Set<accountId>` 又会让
  * 「点了积分，全部项一起转」。所以键是 `id:kind`。
  */
-export type AccountRefreshKind = "credits" | "tokens" | "travel" | "checkin" | "credential";
+export type AccountRefreshKind = "credits" | "tokens" | "travel" | "checkin";
 
 /**
  * **菜单里能出现**的刷新项，固定顺序（图标 / 文案的过滤依据）。
@@ -53,7 +52,6 @@ export const ACCOUNT_REFRESH_KINDS: readonly AccountRefreshKind[] = [
   "credits",
   "travel",
   "checkin",
-  "credential",
 ] as const;
 
 const keyOf = (accountId: string, kind: AccountRefreshKind) => `${accountId}:${kind}`;
@@ -69,7 +67,6 @@ export const REFRESH_DONE_LABEL = {
   tokens: "shared.refreshPart.tokens",
   travel: "shared.refreshPart.travel",
   checkin: "shared.refreshPart.checkin",
-  credential: "shared.refreshPart.credential",
 } as const;
 
 /**

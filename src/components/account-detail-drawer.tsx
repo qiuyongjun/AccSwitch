@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowRight, Check, Info, KeyRound, Loader2, MessageSquare, Pencil, RefreshCw, StickyNote, XIcon } from "lucide-react";
+import { ArrowRight, Check, Info, Loader2, MessageSquare, Pencil, RefreshCw, StickyNote, XIcon } from "lucide-react";
 
 import { AVATAR_TEXT_CLASS, accountInitials, avatarTone, formatCredits } from "@/components/account-card";
 import { AccountGroupPicker } from "@/components/account-group-picker";
@@ -19,7 +19,6 @@ import {
   type DrawerTab,
 } from "@/lib/drawer-tab-preference";
 import { useT } from "@/lib/i18n";
-import { useRefreshAction } from "@/lib/use-refresh-action";
 import { CheckinIcon } from "@/lib/semantic-icons";
 import { cn } from "@/lib/utils";
 
@@ -198,13 +197,6 @@ export interface DetailSwitchTarget {
  *   没有任何渲染点，等于死字段 —— 用户反馈「签到页没有签到入口」正是它）。
  */
 export interface DetailActions {
-  /**
-   * 「续期凭据」（写 `refresh_token`）。
-   *
-   * ★ 返回 Promise：抽屉的⟳ 忙态必须跟真实耗时走 —— 调用方若是
-   * `() => void refreshOne()`，Promise 被截断，按钮几乎立刻退出忙态（R06）。
-   */
-  onRefresh?: () => Promise<unknown> | void;
   /** 「签到」按钮（签到页签顶部）。只在 `showCheckin` 为真时渲染。 */
   onCheckin?: () => void;
   /** 是否展示「签到」按钮（凭据可用且今日未签到）。 */
@@ -212,24 +204,6 @@ export interface DetailActions {
   onDelete?: () => void;
   /** 凭据已过期 / 需重登 ⇒ 展示「不提供签到入口」的说明（与卡片 / 批量签到同口径）。 */
   credentialUnavailable?: boolean;
-}
-
-/**
- * 「凭据」页签的内容：状态徽标 + 凭证明细行。
- *
- * ⚠️ 与其余区块同一条约束：`statusText` / `rows[].value` 全部**已在调用方格式化**，
- * 抽屉只排版。不传 ⇒ 该页签退化为「只有两枚按钮」（Trae / Qoder 的现状），
- * 不会凭空多出一个空的「凭证信息」区块。
- */
-export interface DetailCredential {
-  /** 已 i18n 的状态文案（有效 / 已过期 / 需重登）。 */
-  statusText: string;
-  /** 状态语气：有效 = ok，临期 / 需重登 = warn，过期 = bad。 */
-  tone: "ok" | "warn" | "bad";
-  /** 状态补充说明（如「可正常使用」/「先重新登录」）。 */
-  hint?: string;
-  /** 凭证明细（凭据到期 / 刷新令牌到期 / 最近续期 …）。 */
-  rows: DetailRow[];
 }
 
 /**
@@ -400,12 +374,6 @@ export interface AccountDetailDrawerProps {
   extClientLabel?: string;
   /** 「操作」区回调。`null` / 不传 = 不渲染该区块。 */
   actions?: DetailActions | null;
-  /**
-   * ★ 「凭据」页签的凭证信息（状态 + 明细行）。
-   *
-   * `null` / 不传 = 该页签只渲染动作按钮（Trae / Qoder 现状，行为不变）。
-   */
-  credential?: DetailCredential | null;
   /** 签到历史（近 7 天）；`null` / 空数组 = 不渲染该区块。 */
   checkinHistory?: DetailCheckinHistoryRow[] | null;
   /**
@@ -520,7 +488,6 @@ export function AccountDetailDrawer({
   onExtSessions,
   extClientLabel,
   actions = null,
-  credential = null,
   checkinHistory = null,
   growthTasks = null,
   onGrowthTasksChanged,
@@ -529,8 +496,6 @@ export function AccountDetailDrawer({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
-  /** 「续期凭据」按钮的进行中态（回调是 fire-and-forget ⇒ 最小展示时长保证可见）。 */
-  const { busy: refreshBusy, run: runRefresh } = useRefreshAction();
   const inputRef = useRef<HTMLInputElement | null>(null);
   /**
    * 取消编辑时置位，用来抵掉紧随其后的那次 blur。
@@ -613,17 +578,6 @@ export function AccountDetailDrawer({
   /* 操作区只在调用方**显式注入** `actions` 时出现 —— 未注入（如 Trae）时保持原样，
      不因为共享壳新增了一个「编辑备注」入口而改变另一平台的行为。 */
   /**
-   * 操作区是否渲染。
-   *
-   * ⚠️ 只数**抽屉独有**的动作（续期凭据 —— 即凭据续期）。
-   * 手动签到 / 编辑备注 / 编辑分组 / 删除**不在这里**：签到有自己的页签入口，
-   * 其余三个已经在卡片的「更多」菜单里。
-   *
-   * ★ 2026-10-23：`导出` 与 `切换权限诊断` 已从抽屉移除（见 `DetailActions` 注释），
-   * 所以判据只剩 `onRefresh`。
-   */
-  const hasActions = Boolean(actions?.onRefresh);
-  /**
    * 今日签到**真领到**的积分；`null` = 已签到但金额未知（上游只回状态）。
    * 抽屉与 tooltip 都据此显示「—」，**不补 0**（R：未知 ≠ 零）。
    */
@@ -636,8 +590,7 @@ export function AccountDetailDrawer({
     sections.length === 0 &&
     programs.length === 0 &&
     switchTargets.length === 0 &&
-    (checkinHistory === null || checkinHistory.length === 0) &&
-    !hasActions;
+    (checkinHistory === null || checkinHistory.length === 0);
 
   /**
    * 本次**可用**的页签，按渲染顺序排列（issue #49）。
@@ -656,7 +609,6 @@ export function AccountDetailDrawer({
   // 成长任务：调用方注入账号定位才出现（仅 WB·CN）。**不依赖**其它区块是否为空 ——
   // 任务列表与积分 / 签到是独立数据源，没有积分明细也一样能领任务奖励。
   if (growthTasks) availableTabs.push("tasks");
-  if (hasActions) availableTabs.push("credential");
   if (snapshots.length > 0) availableTabs.push("snapshot");
 
   const [rememberedTab, rememberTab] = useDrawerTab(accountKey);
@@ -1340,116 +1292,6 @@ export function AccountDetailDrawer({
                 </TabsContent>
               )}
 
-              {hasActions && (
-                <TabsContent value="credential" className="space-y-4 pt-1">
-{/* ★ 凭据页签（2026-10-23 用户要求重做）：**先看凭据信息与有效状态，再做动作**。
-                  旧版这一页只有两枚按钮，点了才知道凭据是什么状态 —— 顺序反了。
-
-                  动作只剩两个，且**语义不同**（所以不是一个「刷新」了事）：
-                  - 「刷新凭据状态」= 重读本机凭据元数据（续期状态、是否需重登），只读；
-                  - 「续期凭据」= 真的去续期（写 refresh_token，会消耗令牌），有副作用。
-                  ★ 2026-10-23：两枚动作从页签底部挪到**标题行右侧**（布局对标任务页签
-                  的汇总行）：⟳ 仅图标 = 刷新凭据状态（只读）；「续期凭据」= 钥匙
-                  图标 + 文字的主按钮 —— 钥匙即 `KeyRound`，与卡片「更多」菜单、
-                  批量栏的续期凭据图标同源，暗示「动的是令牌本身」。
-                  逐项进行中态来自页面的 `refreshingKinds`，与指标块右上角 ⟳ **同源**。 */}
-              {hasActions && (
-                <section>
-                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-[11.5px] font-medium text-muted-foreground">
-                      {t("shared.drawer.tab.credential")}
-                    </h3>
-                    <div className="flex items-center gap-1.5">
-                      {onRefreshPart && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          className="h-7 px-2"
-                          disabled={(refreshingKinds ?? []).includes("credential")}
-                          onClick={() => onRefreshPart("credential")}
-                          aria-label={t("shared.drawer.actions.refreshStatus")}
-                          title={t("shared.drawer.actions.refreshStatus")}
-                        >
-                          {(refreshingKinds ?? []).includes("credential") ? (
-                            <Loader2 className="animate-spin" />
-                          ) : (
-                            <RefreshCw />
-                          )}
-                        </Button>
-                      )}
-                      {actions?.onRefresh && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          className="h-7 px-2.5"
-                          disabled={refreshBusy}
-                          onClick={() => void runRefresh(() => actions.onRefresh?.())}
-                        >
-                          {refreshBusy ? (
-                            <Loader2 className="animate-spin" />
-                          ) : (
-                            <KeyRound />
-                          )}
-                          {t("shared.drawer.actions.refresh")}
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-
-                  {credential && (
-                    <div className="rounded-lg border border-border px-2.5 py-2">
-                      <div className="flex items-center gap-2">
-                        <Badge
-                          variant={
-                            credential.tone === "ok"
-                              ? "success"
-                              : credential.tone === "warn"
-                                ? "warning"
-                                : "destructive"
-                          }
-                        >
-                          {credential.statusText}
-                        </Badge>
-                        {credential.hint ? (
-                          <span className="min-w-0 truncate text-[11px] text-muted-foreground">
-                            {credential.hint}
-                          </span>
-                        ) : null}
-                      </div>
-                      {credential.rows.length > 0 && (
-                        <dl className="mt-1.5 space-y-0">
-                          {credential.rows.map((row, index) => (
-                            <div
-                              key={`${row.label}-${index}`}
-                              className="grid grid-cols-[96px_minmax(0,1fr)] items-baseline gap-2.5 border-b border-dashed border-border py-1.5 text-[12.5px] last:border-b-0"
-                            >
-                              <dt className="shrink-0 text-[11.5px] text-muted-foreground">{row.label}</dt>
-                              <dd
-                                className={cn(
-                                  "min-w-0 truncate text-right text-foreground/80",
-                                  row.mono && "font-mono tabular-nums",
-                                  row.value === EMPTY_VALUE && "font-mono",
-                                )}
-                                title={row.title ?? row.value}
-                              >
-                                {row.value}
-                              </dd>
-                            </div>
-                          ))}
-                        </dl>
-                      )}
-                    </div>
-                  )}
-                  {actions?.credentialUnavailable && (
-                    <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
-                      {t("shared.drawer.actions.credentialNote")}
-                    </p>
-                  )}
-                </section>
-              )}
-                </TabsContent>
-              )}
               {snapshots.length > 0 && (
                 <TabsContent value="snapshot" className="space-y-4 pt-1">
                   <section>

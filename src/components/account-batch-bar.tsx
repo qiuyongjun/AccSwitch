@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Download, KeyRound, Loader2, RefreshCw, Trash2, XIcon } from "lucide-react";
+import { ChevronDown, Download, Loader2, RefreshCw, Trash2, XIcon } from "lucide-react";
 
 import { RefreshMenuGroup, RefreshTasksItem } from "@/components/account-menu-parts";
 import { Badge } from "@/components/ui/badge";
@@ -22,7 +22,7 @@ import { cn } from "@/lib/utils";
  * ⚠️ **不再用底部浮条**：浮条会盖住列表底部（网格视图尤甚），且「选择模式」是
  * **当前列表上下文**的动作，跟着列表走才符合直觉。
  *
- * ## 动作是可选的（`onCheckin?` / `onRefresh?` / `onRefreshPart?` / `onRefreshToken?` / `onRefreshTasks?` / `onCompleteTasks?` / `onExport?` / `onDelete?`）
+ * ## 动作是可选的（`onCheckin?` / `onRefresh?` / `onRefreshPart?` / `onRefreshTasks?` / `onCompleteTasks?` / `onExport?` / `onDelete?`）
  *
  * 平台能力不同（WB 有积分刷新与成长任务、Trae 侧动作集不同、Qoder 只有删除），**缺哪个就不渲染哪个**，
  * 而不是渲染一枚点了没反应的按钮 —— 后者比不渲染更差。
@@ -35,7 +35,7 @@ import { cn } from "@/lib/utils";
  * | 位置 | 动作 |
  * |:--|:--|
  * | 下拉（= 单账号菜单的刷新组） | 刷新积分 / 刷新签到状态 / 刷新凭证状态 / 刷新任务 |
- * | 下拉**外部**的按钮行 | 签到 / 完成任务 / **续期凭据** / 导出 / 删除 |
+ * | 下拉**外部**的按钮行 | 签到 / 完成任务 / 导出 / 删除（续期凭据已于 2026-12-17 D64 移除） |
  *
  * 判据是「读 / 写」：下拉里的只读项只重读现成数据；续期凭据会写 `refresh_token`，
  * 与签到、完成任务同属账号级写动作，混进下拉会让人以为点「刷新积分」也会顺带续期。
@@ -89,14 +89,6 @@ export interface AccountBatchBarProps {
   /** 刚刷新成功的项（显示对勾，调用方负责淡出）。 */
   doneKinds?: readonly AccountRefreshKind[];
   /**
-   * 批量续期凭据（写 refresh_token）。这是只读刷新之外的**写操作**，
-   * 与单账号抽屉里的「续期凭据」同一条路径，渲染为下拉**外部**的独立按钮
-   * （2026-10-26 用户要求：续期 / 签到 / 完成任务都在刷新菜单外）。
-   */
-  onRefreshToken?: () => void;
-  refreshingToken?: boolean;
-  doneToken?: boolean;
-  /**
    * 批量**重扫任务摘要**（仅 WorkBuddy 国内版注入）。
    *
    * 对所选账号**逐个** `growth_tasks_scan(force, accountId)` —— 不能用全量扫描，
@@ -137,9 +129,6 @@ export function AccountBatchBar({
   refreshKinds,
   refreshingKinds,
   doneKinds,
-  onRefreshToken,
-  refreshingToken,
-  doneToken,
   onRefreshTasks,
   onCompleteTasks,
   onExport,
@@ -248,28 +237,6 @@ export function AccountBatchBar({
           >
             <GrowthTaskIcon />
             {t("shared.batch.completeTasks")}
-          </Button>
-        )}
-        {/* ★ 续期凭据（写 `refresh_token`）：与签到 / 完成任务同为账号级写动作，
-            因此摆在刷新下拉**外部**（2026-10-26 用户要求）—— 混进下拉会让人以为
-            「点刷新积分」也会顺带续期。 */}
-        {onRefreshToken && (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-8 rounded-full px-3 text-xs"
-            disabled={busy}
-            title={t("shared.cardMenu.refreshTokenHint")}
-            onClick={onRefreshToken}
-          >
-            {refreshingToken ? (
-              <Loader2 className="animate-spin" />
-            ) : doneToken ? (
-              <Check className="text-primary" />
-            ) : (
-              <KeyRound />
-            )}
-            {t("shared.batch.refreshToken")}
           </Button>
         )}
         {onExport && (

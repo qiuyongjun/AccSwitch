@@ -5,21 +5,19 @@
  */
 import * as api from "@/lib/api";
 import type { AccountRefreshKind } from "@/lib/account-refresh";
-import { formatExpiry } from "@/lib/format";
-import type { Translate } from "@/lib/i18n";
 import type { AccountMeta, AppStatus, Region } from "@/lib/types";
 
 /**
  * WorkBuddy 卡片 / 表格菜单的刷新项。
  *
- * 2026-10-26 用户要求：刷新菜单 = 积分 / 旅行 / 签到状态 / 凭证状态（+ 任务项，
- * 由 `onRefreshTasks` 注入）。「刷新今日 Token」已从所有刷新菜单移除 ——
+ * 刷新菜单 = 积分 / 旅行 / 签到状态（+ 任务项，由 `onRefreshTasks` 注入）。
+ * 凭据状态不在菜单里：登录失效只由后台自动续期与状态提示承担。「刷新今日 Token」已从所有刷新菜单移除 ——
  * 卡片与表格都不再展示今日 Token，菜单里留入口会让人以为有东西会变；
  * Token 的重读仍留在指标块（用量页 / 抽屉）与续期后的自动补齐里。
  *
  * ★ 2026-10-26 补 `travel`：旅行 chip 在卡片上可见，但此前只有「一键刷新」能更新它。
  */
-export const WB_MENU_REFRESH_KINDS = ["credits", "travel", "checkin", "credential"] as const satisfies readonly AccountRefreshKind[];
+export const WB_MENU_REFRESH_KINDS = ["credits", "travel", "checkin"] as const satisfies readonly AccountRefreshKind[];
 
 /**
  * 本机编辑器 / 插件状态探测的**挂载延迟**（毫秒）。
@@ -49,29 +47,6 @@ export function isWorkbuddyCurrent(account: AccountMeta, current: AppStatus["cur
     (current.uid && (account.uid === current.uid || account.id === current.uid)) ||
       (current.email && account.email === current.email),
   );
-}
-
-/**
- * 「凭据」的状态补充文案：有效 ⇒ **具体到期时刻**（`MM-DD HH:mm`）；
- * 没有到期时间 ⇒ 长期有效；过期 / 需重登 ⇒ 先重新登录。
- *
- * 指标块与「凭据」页签共用这一处，口径不漂移（2026-10-26 用户要求：
- * 「可正常使用」不携带信息，换成到期时间）。
- *
- * ⚠️ `expiresAt` 只认**正数毫秒**：`0` 过 `formatExpiry` 会变成「—」，
- * 拼出来是「有效至 —」，比不写更糟。
- */
-export function credentialHintOf(
-  account: Pick<AccountMeta, "expiresAt" | "needsRelogin">,
-  t: Translate,
-  now: number,
-): string {
-  if (account.needsRelogin || (typeof account.expiresAt === "number" && account.expiresAt < now)) {
-    return t("shared.stat.credentialBadSub");
-  }
-  return typeof account.expiresAt === "number" && account.expiresAt > 0
-    ? t("shared.stat.credentialValidUntil", { date: formatExpiry(account.expiresAt) })
-    : t("wbAccounts.card.forever");
 }
 
 /**

@@ -100,7 +100,7 @@ export const zh = {
   "firstRun.step.switch.title": "切换程序位",
   "firstRun.step.switch.desc": "点账号卡上的 IDE / CLI / VS Code 等按钮切换；桌面程序位会先关闭再重启客户端。",
   "firstRun.step.daily.title": "保持状态最新",
-  "firstRun.step.daily.desc": "页头的「{refresh}」「{checkin}」批量更新积分、签到与凭据状态。",
+  "firstRun.step.daily.desc": "页头的「{refresh}」「{checkin}」批量更新积分、签到状态与账号信息。",
   "firstRun.dismiss": "知道了",
 
   // ---- 撤销 toast（P6 T04 §1.4）----

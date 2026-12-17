@@ -64,7 +64,7 @@ import { ExportAccountsDialog } from "@/components/export-accounts-dialog";
 import { ImportAccountsDialog } from "@/components/import-accounts-dialog";
 import { RecycleBinSheet } from "@/components/recycle-bin-sheet";
 import { RestartConfirmDialog } from "@/components/restart-confirm-dialog";
-import { QoderAccountCard, qoderAccountName } from "@/components/qoder/qoder-account-card";
+import { QoderAccountCard, qoderAccountName, qoderCredentialExpired } from "@/components/qoder/qoder-account-card";
 import { qoderAccountColumns } from "@/components/qoder/qoder-account-columns";
 import { QoderEmptyCard } from "@/components/qoder/qoder-empty-card";
 import { PastePatDialog } from "@/components/qoder/paste-pat-dialog";
@@ -239,15 +239,6 @@ function QoderAccountsPanel({
    * 共享一个布尔会让批量条的按钮跟着一起转，用户分不清是哪一个在跑）。
    */
   const [quickBusy, setQuickBusy] = useState<"refresh" | "checkin" | null>(null);
-  /** 批量续期凭据进行中（与 `busy` 分开：批量条要单独给「续期凭据」转圈）。 */
-  const [renewBusy, setRenewBusy] = useState(false);
-  /**
-   * 续期进行中的账号集合（菜单项忙态）。
-   *
-   * ★ 用集合而不是单个 uid：批量续期有 3 个并发，单值只能表示最后一个 uid，
-   * 其余在途账号的菜单项会显示成「可点」—— 那是在骗用户。
-   */
-  const [renewingUids, setRenewingUids] = useState<ReadonlySet<string>>(() => new Set());
   /** 失败态「重新检测」按钮的进行中态（操作进行中 ⇒ 按钮内 Loader2）。 */
   const { busy: refreshBusy, run } = useRefreshAction();
 
@@ -296,9 +287,6 @@ function QoderAccountsPanel({
       batchTask.cancel();
     };
   }, []);
-
-  /** 同 uid 续期的在途 Promise（菜单 / 详情 / 批量共用，避免重复消耗续期材料）。 */
-  const renewInFlightRef = useRef(new Map<string, Promise<void>>());
 
   /** 写操作后强制回读两份资源，任一失败或被取代均不回报成功。 */
   const reload = useCallback(async () => {
@@ -441,7 +429,11 @@ function QoderAccountsPanel({
 
   const rows = accounts ?? [];
   const attentionCount = rows.filter(
-    (a) => !a.hasCredential || a.credential.unrecognized || a.domainMismatch,
+    (a) =>
+      !a.hasCredential ||
+      a.credential.unrecognized ||
+      qoderCredentialExpired(a) ||
+      a.domainMismatch,
   ).length;
   const foreignAccounts = rows.filter((a) => a.domainMismatch);
 
@@ -452,10 +444,7 @@ function QoderAccountsPanel({
    * - `priority` = **积分优先级**：额度到期最近的先用，同到期按剩余积分降序；无额度数据 /
    *   已全部过期 ⇒ 沉底（把「不知道」当成「最高」会让用户去用一个可能没余额的号）。
    * - `name`（名称）。
-   * - `expiry` = **凭据到期**（`expiresAt`，core 已归一成 Unix 毫秒；缺值沉底），
-   *   与抽屉 / 表格的「凭据」列同口径。
    *
-   * 积分到期与凭据到期是两根不同的轴：前者回答「先用哪个号」，后者回答「哪个号快失效」。
    */
   const listConfig = useMemo<AccountListConfig<QoderAccountView>>(() => {
     const nameComparator: AccountComparator<QoderAccountView> = (left, right) =>
@@ -482,18 +471,12 @@ function QoderAccountsPanel({
       if (leftExpiry !== rightExpiry) return leftExpiry - rightExpiry;
       return (credits[right.uid]?.remaining ?? 0) - (credits[left.uid]?.remaining ?? 0);
     };
-    /* 凭据到期升序；缺值沉底（显式判相等，避免 `Infinity - Infinity = NaN`）。 */
-    const expiryComparator: AccountComparator<QoderAccountView> = (left, right) => {
-      const leftExpiry = left.expiresAt ?? Number.POSITIVE_INFINITY;
-      const rightExpiry = right.expiresAt ?? Number.POSITIVE_INFINITY;
-      if (leftExpiry === rightExpiry) return 0;
-      return leftExpiry - rightExpiry;
-    };
     /* 桶的固定顺序 —— 与当前排序键解耦（见 `AccountListConfig.bucketCompare`）。
        状态集仍按平台自备（决策 #8）：Qoder 的三桶是凭据态，不是签到态。 */
     const statusOrder = [
       t("qoder.page.accounts.toolbar.statusBucket.noCredential"),
       t("qoder.page.accounts.toolbar.statusBucket.unrecognized"),
+      t("qoder.page.accounts.toolbar.statusBucket.expired"),
       t("qoder.page.accounts.toolbar.statusBucket.normal"),
     ];
     const programOrder = (programs ?? []).map((program) => program.label);
@@ -513,12 +496,12 @@ function QoderAccountsPanel({
       comparators: {
         priority: creditComparator,
         name: nameComparator,
-        expiry: expiryComparator,
       },
       bucketKey: (account, key) => {
         if (key === "status") {
           if (!account.hasCredential) return t("qoder.page.accounts.toolbar.statusBucket.noCredential");
           if (account.credential.unrecognized) return t("qoder.page.accounts.toolbar.statusBucket.unrecognized");
+          if (qoderCredentialExpired(account)) return t("qoder.page.accounts.toolbar.statusBucket.expired");
           return t("qoder.page.accounts.toolbar.statusBucket.normal");
         }
         if (key === "program") {
@@ -552,7 +535,7 @@ function QoderAccountsPanel({
         }
         return 0;
       },
-      availableSorts: ["priority", "name", "expiry"],
+      availableSorts: ["priority", "name"],
       availableGroups: ["none", "program", "status", "group"],
     };
   }, [t, credits, programs, webPacks]);
@@ -563,7 +546,6 @@ function QoderAccountsPanel({
         [
           ["priority", t("qoder.page.accounts.toolbar.sort.priority")],
           ["name", t("qoder.page.accounts.toolbar.sort.name")],
-          ["expiry", t("qoder.page.accounts.toolbar.sort.expiry")],
         ] as const
       ).map(([value, label]) => ({ value, label })),
     [t],
@@ -727,7 +709,7 @@ function QoderAccountsPanel({
    * credits、没有 token 概念（见 `qoder::usage` 模块头），摆一个点了只能重读缓存的
    * 菜单项比不摆更坏。
    */
-  const QODER_REFRESH_KINDS = ["credits", "checkin", "credential"] as const;
+  const QODER_REFRESH_KINDS = ["credits", "checkin"] as const;
   const refreshPartBusy = useAccountRefreshBusy();
 
 
@@ -775,64 +757,6 @@ function QoderAccountsPanel({
     },
     [refreshPartBusy, scope, reload, rememberCredits, t],
   );
-
-  /**
-   * 刷新一条账号的令牌（**续期凭据**）。
-   *
-   * ★ 走的是**同一份** `qoder_refresh_account`（网关页的「恢复」用的也是它）——
-   * 不另造一条「账号页专用刷新」。
-   *
-   * ★ 2026-10-27（R03/R06）：
-   * 1. 续期成功后**等待账号列表回读**（`reload`）与区域快照刷新，卡片 / 表格 / 抽屉读到活值；
-   * 2. 回读失败不能报「成功后再来一次」—— 令牌已经换新，重试会**重复消耗续期材料**，
-   *    因此只提示「续期已完成，界面同步失败」并提供重新读取；
-   * 3. 返回 Promise：抽屉与菜单的忙态要跟着真实耗时走（`void refreshOne()` 会让忙态提前结束）。
-   */
-  async function refreshOne(account: QoderAccountView): Promise<boolean> {
-    const name = qoderAccountName(account);
-    try {
-      await renewAccount(account.uid);
-    } catch (e) {
-      if (aliveRef.current) toast.error(api.asError(e));
-      return false;
-    }
-    const synced = await reload();
-    if (synced) await loadEnrichment({ force: true });
-    if (!aliveRef.current) return synced;
-    if (synced) toast.success(t("qoder.page.accounts.refresh.done", { name }));
-    else
-      toast.warning(t("qoder.page.accounts.refresh.syncFailed"), {
-        description: t("qoder.page.accounts.refresh.syncFailedDesc"),
-      });
-    return synced;
-  }
-
-  /**
-   * 单账号续期的**唯一入口**（菜单 / 详情 / 批量都走这里）。
-   *
-   * 按 uid 去重：同一账号已在续期中 ⇒ 复用同一个 Promise，不再发第二次请求
-   * （并发续期会重复消耗 `refresh_token`，两次回写还会互相覆盖）。
-   * core 侧另有 `(region, uid)` 串行闸门，挡住两个客户端同时对同一条账号续期。
-   */
-  function renewAccount(uid: string): Promise<void> {
-    const existing = renewInFlightRef.current.get(uid);
-    if (existing) return existing;
-    setRenewingUids((prev) => new Set(prev).add(uid));
-    const task = (async () => {
-      try {
-        await api.qoderRefreshAccount(scope, uid);
-      } finally {
-        renewInFlightRef.current.delete(uid);
-        setRenewingUids((prev) => {
-          const next = new Set(prev);
-          next.delete(uid);
-          return next;
-        });
-      }
-    })();
-    renewInFlightRef.current.set(uid, task);
-    return task;
-  }
 
   /**
    * 批量动作的并发档位 —— 与 WorkBuddy **同一口径**（`lib/concurrency.ts` 的
@@ -1083,47 +1007,6 @@ function QoderAccountsPanel({
       await loadEnrichment({ force: true });
     } finally {
       setBusy(false);
-    }
-  }
-
-  /**
-   * 批量**续期凭据**（写 `refresh_token`；与单账号「续期凭据」同一条路径）。
-   *
-   * 结果区分成功 / 失败 / 未处理（取消），重试名单**不含**已成功项 ——
-   * 重复续期会白耗 refresh_token。
-   */
-  async function runRenewBatch(targets: QoderAccountView[]) {
-    if (targets.length === 0 || busy) return;
-    setBusy(true);
-    setRenewBusy(true);
-    try {
-      const outcomes = await batchTask.run(targets, async (account) => {
-        try {
-          await renewAccount(account.uid);
-          return true;
-        } catch {
-          return false;
-        }
-      });
-      const ok = outcomes.filter((outcome) => outcome === true).length;
-      const fail = outcomes.filter((outcome) => outcome === false).length;
-      const unprocessed = outcomes.filter((outcome) => outcome === undefined).length;
-      /* 切换作用域后不再弹旧批次的结果（写请求仍会跑完，结果只属于原作用域）。 */
-      if (!aliveRef.current) return;
-      if (fail === 0 && unprocessed === 0) {
-        toast.success(t("qoder.page.accounts.refresh.batchDone", { n: String(ok) }));
-      } else {
-        toast.error(t("qoder.page.accounts.checkin.batchPartial", { ok: String(ok), fail: String(fail) }), {
-          description:
-            unprocessed > 0 ? t("shared.batch.cancelled", { n: unprocessed }) : undefined,
-        });
-      }
-      /* 续期是写操作 ⇒ 必须回读账号元数据（新令牌的到期时刻在列表载荷里）。 */
-      await reload();
-      await loadEnrichment({ force: true });
-    } finally {
-      setBusy(false);
-      setRenewBusy(false);
     }
   }
 
@@ -1511,12 +1394,8 @@ function QoderAccountsPanel({
         refreshKinds={QODER_REFRESH_KINDS}
         refreshingKinds={refreshPartBusy.kindsOf(account.uid)}
         doneKinds={refreshPartBusy.doneKindsOf(account.uid)}
-        onRefresh={async () => {
-          /* 忙态统一由 `renewAccount` 维护（与详情 / 批量共用同一个在途 Promise）。 */
-          await refreshOne(account);
-        }}
-        refreshingToken={renewingUids.has(account.uid)}
         checkinState={checkinStateOf(account)}
+        expired={qoderCredentialExpired(account)}
         onCheckin={() => void runCheckin([account])}
         /* ★ 2026-10-29（用户要求）：Qoder 菜单**不提供**「切换账号」——
            切换走卡片程序位胶囊 / 详情程序位区，不需要先跳详情再切。 */
@@ -1667,7 +1546,6 @@ function QoderAccountsPanel({
     detailRows,
     detailGroups,
     detailStats,
-    detailCredential,
     detailPacks,
     detailCheckin,
   } = useQoderDetailModel({
@@ -1769,17 +1647,18 @@ function QoderAccountsPanel({
    */
   const detailActions: DetailActions | null = detailLive
     ? {
-        onRefresh: () => refreshOne(detailLive),
         onCheckin: () => runCheckin([detailLive]),
-        /* 「手动签到」只在凭据可用时出现（凭据坏了点它必然失败）。 */
-        showCheckin: detailLive.hasCredential,
+        /* 「手动签到」只在凭据可用且未失效时出现（坏了点它必然失败）。
+           ⚠️ 这里的 `qoderCredentialExpired` 只判「过期且无续期材料」：带刷新令牌 / PAT
+           的过期账号后端会自动续期，必须放行签到以尝试自动恢复（评审 P2）。 */
+        showCheckin: detailLive.hasCredential && !qoderCredentialExpired(detailLive),
         /* ★ 2026-10-23：`导出` 已从共享抽屉移除（卡片「更多」里仍有）。 */
         onDelete: () => {
           const target = detailLive;
           setDetail(null);
           setPendingDelete(target);
         },
-        credentialUnavailable: !detailLive.hasCredential,
+        credentialUnavailable: !detailLive.hasCredential || qoderCredentialExpired(detailLive),
       }
     : null;
 
@@ -2037,8 +1916,6 @@ function QoderAccountsPanel({
           /* ★ R08：普通「刷新」只走读接口（下拉），续期凭据是下拉外的写操作。 */
           onRefreshPart: (kind) => void runRefreshPartBatch(kind),
           refreshKinds: QODER_REFRESH_KINDS,
-          onRefreshToken: () => void runRenewBatch(selectedRows),
-          refreshingToken: renewBusy,
           onCheckin: () => void runCheckin(selectedRows),
           onExport: () => {
             setExportTargets(selectedRows);
@@ -2286,7 +2163,6 @@ function QoderAccountsPanel({
               ? t("qoder.page.accounts.chip.checkinUnavailableTip")
               : undefined
         }
-        credential={detailCredential}
         /* ★ 2026-10-27（R10）：与卡片 / 表格同一判据的「当前登录」徽章。 */
         current={detailIsCurrent}
         /* ★ 2026-10-26：交给抽屉「本平台能刷哪些项」⇒ 积分页签常驻（无明细时给空态 + ⟳）。 */

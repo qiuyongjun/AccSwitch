@@ -1941,7 +1941,7 @@ check("★ B1 账号卡 programSlots 覆盖全部程序位，isCurrentAccount �
   return "programSlots 5 项统一派生 isCurrentAccount；使用中计数标签已移除";
 });
 
-check("★ B1b 三平台卡片同构：工具计数已去重、凭据到期单点换算、Qoder 凭据到期复用共享组件", () => {
+check("★ B1b 三平台卡片同构：工具计数已去重、凭据到期与凭据页签已移除", () => {
   /* 2026-10-26：WB 侧的卡片改动同步到 Trae / Qoder 时确立的四条契约。
      三张卡片仍是三份实现（刻意不重构），所以**结构一致性只能靠门禁钉住** ——
      否则下一次改 WB 时，Trae / Qoder 又会被落下。 */
@@ -1963,35 +1963,60 @@ check("★ B1b 三平台卡片同构：工具计数已去重、凭据到期单�
     throw new Error("Trae 卡片又渲染了「使用中 N 个工具」—— 页脚程序位行已显示激活项，计数是重复信息");
   }
 
-  // ② Trae 的凭据到期必须复用共享组件；秒→毫秒的换算只许在 `traeJwtExpiryMs` 里发生。
-  //    直接 `jwtExpTimestamp` 当毫秒会给 1970（后端 `trae/jwt.rs:20`：它是 Unix **秒**）。
-  if (!trae.includes("<CredentialExpiryMeta")) {
-    throw new Error("Trae 卡片未复用 `CredentialExpiryMeta` —— 日期格式与缺值分支会在三处漂移");
+  // ② 凭据到期展示与共享组件 `CredentialExpiryMeta` 已移除（2026-12 用户拍板：
+     //    不向用户展示凭据到期时间，正常账号不出现任何凭据信息）。三平台卡片都不得再引用它。
+  for (const [label, code] of [
+    ["WB", card],
+    ["Trae", trae],
+    ["Qoder", qoder],
+  ]) {
+    if (/CredentialExpiryMeta/.test(code)) {
+      throw new Error(`${label} 卡片又引用了已移除的 CredentialExpiryMeta —— 凭据到期不再展示`);
+    }
   }
-  if (!/export function traeJwtExpiryMs/.test(trae)) {
-    throw new Error("缺少 `traeJwtExpiryMs` —— `jwtExpTimestamp` 是秒，散着换算迟早有一处漏");
+  if (/export function CredentialExpiryMeta\(/.test(card)) {
+    throw new Error("`CredentialExpiryMeta` 已移除，不得从 account-card 导出");
   }
-  if (/[^s]\s*jwtExpTimestamp\s*\}\}/.test(trae)) {
-    throw new Error("Trae 卡片把 `jwtExpTimestamp` 直接当毫秒传了 —— 必须过 `traeJwtExpiryMs`");
-  }
-
-  // ③ Qoder 的**账号凭据**到期已由 core 的 `normalize_expiry_ms` 归一成 Unix 毫秒
-  //    （`account_view`、保活与切换写回共用一份；2026-10-27 T02）⇒ 卡片与 Trae 同口径，
-  //    必须复用 `CredentialExpiryMeta`（日期格式与缺值分支只有一份实现）。
-  //    `showRefreshToken={false}` 是诚实边界：Qoder 只有 `hasRefreshToken`，没有其到期时间。
-  //    ⚠️ 额度到期是**另一个**字段（`qoder_credits` 的 `expiresAt`，顶层 / 毫秒有出处），
-  //    它走指标行的 `nextExpiryLabel`，不在本约束范围内。
-  if (!/<CredentialExpiryMeta/.test(qoder)) {
-    throw new Error("Qoder 卡片未复用 `CredentialExpiryMeta` —— 凭据到期已可渲染（core 已归一毫秒），日期格式与缺值分支必须与 WB / Trae 同源");
-  }
-  if (!/showRefreshToken=\{false\}/.test(qoder)) {
-    throw new Error("Qoder 卡片没有显式关掉「刷新令牌到期」—— 它只有 hasRefreshToken，不能冒充到期时间");
+  if (/jwtExpiry|jwtAutoRefresh/.test(traePage)) {
+    throw new Error("Trae 账号页又出现凭据到期 / 自动续期行 —— 凭据页签与概览凭据行已移除");
   }
 
-  // ④ Trae 的刷新菜单只放只读项（积分 / 签到 / 凭据），「今日 Token」不再进菜单
-  //    —— 与 WB 同口径：卡片上的 Token 指标块自带刷新按钮。
-  if (!/TRAE_REFRESH_KINDS = \["credits", "checkin", "credential"\]/.test(traePage)) {
-    throw new Error("Trae 刷新菜单项变了 —— 与 WB 同口径应只有 积分 / 签到状态 / 凭证状态");
+  // ②b Qoder 过期账号必须给出失效提示（否则普通签到徽章会盖掉它）：过期判定要在签到分支之前。
+  if (
+    !/export function qoderCredentialExpired\(/.test(qoder) ||
+    !/if \(qoderCredentialExpired\(account\)\)/.test(qoder) ||
+    !/qoder\.page\.accounts\.chip\.expired/.test(qoder)
+  ) {
+    throw new Error("Qoder 卡片缺少过期判定 / 「登录已过期」徽标 —— 过期账号会被签到徽章盖住而无提示");
+  }
+  // ②c 过期判定必须区分「可自动续期」：带刷新令牌 / PAT 的账号不能判成需重新登录，
+  //     否则会禁用签到并把本可自动恢复的账号挡在恢复链路之外（2026-12-17 评审 P2）。
+  const qoderCredential = stripComments(
+    fs.readFileSync(path.join(ROOT, "src/lib/qoder-credential.ts"), "utf8"),
+  );
+  if (
+    !/hasRefreshToken/.test(qoderCredential) ||
+    !/hasPersonalToken/.test(qoderCredential) ||
+    !/qoderCredentialNeedsRelogin\(/.test(qoder)
+  ) {
+    throw new Error("Qoder 过期判定未区分续期材料 —— 可自动恢复的账号会被误判为需重新登录并禁用签到");
+  }
+  const qoderPageForExpired = stripComments(
+    fs.readFileSync(path.join(ROOT, "src/pages/QoderAccountsPage.tsx"), "utf8"),
+  );
+  if (!/qoderCredentialExpired\(a\)/.test(qoderPageForExpired) || !/qoder\.page\.accounts\.toolbar\.statusBucket\.expired/.test(qoderPageForExpired)) {
+    throw new Error("Qoder 账号页未把过期账号计入「需处理」/ 状态分桶 —— 过期账号会混进正常桶");
+  }
+
+  // ③ 刷新菜单只放只读项（积分 / 签到状态）—— 凭据刷新项已随凭据 UI 移除。
+  if (!/TRAE_REFRESH_KINDS = \["credits", "checkin"\]/.test(traePage)) {
+    throw new Error("Trae 刷新菜单项变了 —— 应只有 积分 / 签到状态（凭据刷新入口已移除）");
+  }
+  const qoderPageForKinds = stripComments(
+    fs.readFileSync(path.join(ROOT, "src/pages/QoderAccountsPage.tsx"), "utf8"),
+  );
+  if (!/QODER_REFRESH_KINDS = \["credits", "checkin"\]/.test(qoderPageForKinds)) {
+    throw new Error("Qoder 刷新菜单项变了 —— 应只有 积分 / 签到状态（凭据刷新入口已移除）");
   }
 
   /* ⑤ 2026-10-26 第二轮（用户看过界面后要求「尽量复刻」）：**能力可以缺，形态不能歪**。
@@ -2036,10 +2061,10 @@ check("★ B1b 三平台卡片同构：工具计数已去重、凭据到期单�
     if (/function (QuickActionButton|QuickRefreshAction)\s*\(/.test(page)) {
       throw new Error(`${label} 账号页又自己写了一份一键按钮 —— 三平台必须共用 account-quick-actions`);
     }
-    /* ② 抽屉三件套：凭据页要有内容、积分页要能常驻、分组要能编辑。
-       变异：删掉 `credential={…}` / `refreshKinds={…}` / `onSaveGroup` ⇒ 红。 */
-    if (!/credential=\{detailCredential\}/.test(page)) {
-      throw new Error(`${label} 抽屉没注入 \`credential\` —— 凭据页签会只剩按钮、没有内容`);
+    /* ② 抽屉：凭据页签已移除（不得再注入 `credential={…}`）；积分页仍要常驻、分组要能编辑。
+       变异：把 `credential={detailCredential}` 加回来 / 删掉 `refreshKinds` / `onSaveGroup` ⇒ 红。 */
+    if (/credential=\{detailCredential\}/.test(page)) {
+      throw new Error(`${label} 抽屉又注入了 \`credential\` —— 凭据页签已移除`);
     }
     if (!/refreshKinds=\{/.test(page)) {
       throw new Error(`${label} 抽屉没注入 \`refreshKinds\` —— 没刷过积分的账号连积分页签都没有`);
@@ -2100,7 +2125,7 @@ check("★ B1b 三平台卡片同构：工具计数已去重、凭据到期单�
     throw new Error("`jwtExpTimestamp` 是 Unix 秒，再除以 1000 会渲染成 1970 年");
   }
 
-  return "Trae 工具计数已去重 · 凭据到期复用 CredentialExpiryMeta（Trae 秒→毫秒单点换算）· Qoder 凭据到期同源（showRefreshToken=false；额度到期另走 nextExpiryLabel）· Trae 菜单不含 tokens · 三卡指标行同规格 · Qoder 竖条与徽章同源 · 页头一键动作共用控件 · 抽屉凭据/积分页/分组齐备 · 签到图标统一";
+  return "Trae 工具计数已去重 · 凭据到期与凭据页签已移除（CredentialExpiryMeta 不存在）· 刷新菜单仅积分/签到 · Trae 菜单不含 tokens · 三卡指标行同规格 · Qoder 竖条与徽章同源 · 页头一键动作共用控件 · 抽屉积分页/分组齐备 · 签到图标统一";
 });
 
 check("★ B2 账号页任何位置不得出现完整邮箱（回落链也不许）", () => {

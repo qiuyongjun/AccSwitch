@@ -46,9 +46,9 @@ export const zh = {
   "qoder.page.accounts.pat.cancel": "取消",
 
   // ---- 卡片 / 表格 / 工具栏（原型 `accountCard` / `tableView` / `viewAccounts` 的槽位） ----
-  "qoder.page.accounts.chip.ok": "凭据可用",
-  "qoder.page.accounts.chip.noCredential": "无可用凭据",
-  "qoder.page.accounts.chip.unrecognized": "凭据未识别",
+  "qoder.page.accounts.chip.noCredential": "未登录",
+  "qoder.page.accounts.chip.unrecognized": "登录状态异常",
+  "qoder.page.accounts.chip.expired": "登录已过期",
   "qoder.page.accounts.chip.foreign": "归属异常",
   "qoder.page.accounts.chip.foreignTip": "这条账号的归属域名不属于当前区域（可能被错误导入）",
 
@@ -63,14 +63,14 @@ export const zh = {
 
   "qoder.page.accounts.toolbar.sort.priority": "积分优先级",
   "qoder.page.accounts.toolbar.sort.name": "名称",
-  "qoder.page.accounts.toolbar.sort.expiry": "凭据到期",
   "qoder.page.accounts.toolbar.group.none": "不分组",
   "qoder.page.accounts.toolbar.group.status": "按状态",
   "qoder.page.accounts.toolbar.statusBucket.normal": "正常",
-  "qoder.page.accounts.toolbar.statusBucket.noCredential": "无可用凭据",
-  "qoder.page.accounts.toolbar.statusBucket.unrecognized": "凭据未识别",
+  "qoder.page.accounts.toolbar.statusBucket.noCredential": "未登录",
+  "qoder.page.accounts.toolbar.statusBucket.unrecognized": "登录状态异常",
+  "qoder.page.accounts.toolbar.statusBucket.expired": "登录已过期",
   "qoder.page.accounts.quickRefreshDone": "已刷新 {n} 个账号",
-  "qoder.page.accounts.quickRefreshScope": "积分 · 签到状态 · 凭据状态",
+  "qoder.page.accounts.quickRefreshScope": "积分 · 签到状态",
   "qoder.page.accounts.quickRefreshPartial": "已刷新 {n} 个账号，部分数据未更新",
   "qoder.page.accounts.quickRefreshFail": "刷新失败",
 
@@ -78,7 +78,6 @@ export const zh = {
   "qoder.page.accounts.table.status": "状态",
   // ★ 2026-10-27（T05）：`expiresAt` 已由 core 归一成 Unix 毫秒 ⇒ 列表补「凭据」列
   //   （与 WB / Trae 同列名；无值显示「—」）。
-  "qoder.page.accounts.table.credential": "凭据",
   // ★ 2026-10-28（用户要求）：补「程序位」列 —— 与 WB / Trae 同名同义。
   "qoder.page.accounts.table.programs": "程序位",
   // ★ 2026-10-28（用户要求）：删除「来源」「备注」两列 —— 来源留在详情抽屉，
@@ -96,15 +95,8 @@ export const zh = {
   "qoder.page.accounts.drawer.source": "来源",
   "qoder.page.accounts.drawer.addedAt": "添加时间",
   "qoder.page.accounts.drawer.updatedAt": "最近更新",
-  "qoder.page.accounts.drawer.credential": "凭据",
-  "qoder.page.accounts.drawer.accessToken": "访问令牌",
   // ★ 2026-10-26：凭据页签的明细行（此前页签里只有按钮、没有内容）。
-  "qoder.page.accounts.drawer.refreshToken": "刷新令牌",
-  "qoder.page.accounts.drawer.personalToken": "个人令牌",
-  "qoder.page.accounts.drawer.present": "有",
-  "qoder.page.accounts.drawer.absent": "无",
   // ★ 2026-10-27（T02 时间契约落地后）：`expiresAt` 已在 core 归一成 Unix 毫秒 ⇒ 可以如实展示。
-  "qoder.page.accounts.drawer.expiresAt": "凭据到期",
 
   // ---- 删除（**软删除**：进回收站可恢复 ⇒ 文案如实说「可恢复」，别再写「永久删除」） ----
   "qoder.page.accounts.removed": "已删除 {name}",
@@ -328,10 +320,6 @@ export const zh = {
     "官方未下发签到活动（如账号已过试用期），重试无效；可到官方客户端查看。",
   "qoder.page.accounts.checkin.resultOk": "签到成功 {n} 个",
   "qoder.page.accounts.checkin.resultFail": "签到失败 {n} 个",
-  "qoder.page.accounts.refresh.done": "{name} 的令牌已刷新",
-  "qoder.page.accounts.refresh.batchDone": "已刷新 {n} 个账号的令牌",
-  "qoder.page.accounts.refresh.syncFailed": "续期已完成，界面同步失败",
-  "qoder.page.accounts.refresh.syncFailedDesc": "令牌已换新，但账号列表回读失败。请重新读取，不要重复续期。",
 
   "qoder.page.accounts.toolbar.group.source": "按来源",
   "qoder.page.accounts.toolbar.group.checkin": "按签到",
@@ -372,10 +360,9 @@ export const zh = {
   "qoder.page.settings.schedule.checkinTimesLabel": "签到时点",
   "qoder.page.settings.schedule.checkinTimesDesc":
     "每天在这些时刻（本地时区）尝试一次；已有随机抖动，不会与官方风控撞在同一秒。",
-  "qoder.page.settings.schedule.keepaliveGroup": "令牌保活",
-  "qoder.page.settings.schedule.keepaliveEnable": "自动续期 refresh token",
-  "qoder.page.settings.schedule.keepaliveDesc":
-    "在令牌到期前 48 小时内续期（默认开启：refresh token 的唯一用途就是续期，它本来就是你在网页登录时交出来的）。窗口必须大于巡检间隔（默认每天 1 次），否则每轮巡检都判「还不需要刷」，账号会在两轮之间过期。",
+  "qoder.page.settings.schedule.keepaliveGroup": "登录态保活",
+  "qoder.page.settings.schedule.keepaliveEnable": "自动续期",
+  "qoder.page.settings.schedule.keepaliveDesc": "在登录失效前 48 小时内自动续期（默认开启）。续期窗口必须大于巡检间隔（默认每天 1 次），否则每轮巡检都判「还不需要续期」，账号会在两轮之间过期。",
   "qoder.page.settings.schedule.keepaliveTimesLabel": "保活时点",
   "qoder.page.settings.schedule.keepaliveTimesDesc": "每天在这些时刻检查一次是否临近到期。",
   "qoder.page.settings.schedule.saveFailed": "保存计划任务失败",

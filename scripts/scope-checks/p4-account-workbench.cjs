@@ -604,8 +604,9 @@ check("★ Qoder 账号页 = 原型工作台同构（工具栏一行 + 卡开抽
   }
   if (!/paste-pat/.test(page)) throw new Error("Qoder 添加抽屉缺「粘贴 PAT」的 extraOption");
   if (!/QoderOAuthDialog/.test(page)) throw new Error("Qoder 添加抽屉的 OAuth 卡没有接线到弹层（假控件）");
-  // ④ 批量条出**已实现**的动作：删除 + 签到 + 刷新 + 导出（后端命令齐备）。
-  for (const anchor of ["onDelete:", "onCheckin:", "onRefresh:", "onExport:"]) {
+  // ④ 批量条出**已实现**的动作：删除 + 签到 + 刷新（只读下拉）+ 导出。
+  //    续期凭据入口已移除（凭据不在界面上展示/操作）。
+  for (const anchor of ["onDelete:", "onCheckin:", "onRefreshPart:", "onExport:"]) {
     if (!page.includes(anchor)) {
       throw new Error(`Qoder 批量条缺 \`${anchor}\` 接线（对应后端命令已存在）`);
     }
@@ -835,13 +836,11 @@ check("★ Trae「当前登录」必须**逐程序位**判定（用区域去查 
   return "逐程序位判定 · 卡片/表格/抽屉共用";
 });
 
-check("★ P4 排序选项按平台数据：三平台统一为 priority / name / expiry，均不含 recent", () => {
+check("★ P4 排序选项按平台数据：三平台统一为 priority / name（无 expiry / recent）", () => {
   /* 原规则（决策 #3）：某排序键在当前平台无数据支撑就不渲染该选项。
-     2026-10-10 后端为 `AccountMeta` 记录了 `lastUsedAt` ⇒ WB 曾短暂提供 `recent`。
-     ★ 2026-10-28 用户要求移除 WB「最近使用」与 Qoder「最近更新」排序
-     ⇒ 三个平台统一为 `priority` / `name` / `expiry`，`recent` 不再出现在任何
-     `availableSorts` 里（`AccountSortKey` 也已删掉该键）。
-     变异：任一页把 recent 加回 availableSorts ⇒ 本条变红。 */
+     ★ 2026-10-28：移除 WB「最近使用」与 Qoder「最近更新」排序 ⇒ 统一 priority / name。
+     ★ 凭据到期展示与排序已移除（2026-12）：`expiry` 排序键一并删除，三平台都不再出现。
+     变异：任一页把 recent 或 expiry 加回 availableSorts ⇒ 本条变红。 */
   const pages = [
     ["WB", WB_PAGE],
     ["Trae", TRAE_PAGE],
@@ -853,9 +852,12 @@ check("★ P4 排序选项按平台数据：三平台统一为 priority / name /
     if (!match) throw new Error(`${name} 页找不到 availableSorts`);
     const list = match[0];
     if (/["']recent["']/.test(list)) {
-      throw new Error(`${name} 的 availableSorts 含 recent —— 三平台排序已统一为 priority / name / expiry`);
+      throw new Error(`${name} 的 availableSorts 含 recent —— 三平台统一为 priority / name`);
     }
-    for (const key of ["priority", "name", "expiry"]) {
+    if (/["']expiry["']/.test(list)) {
+      throw new Error(`${name} 的 availableSorts 含 expiry —— 凭据到期展示与排序已移除`);
+    }
+    for (const key of ["priority", "name"]) {
       if (!new RegExp(`["']${key}["']`).test(list)) {
         throw new Error(`${name} 的 availableSorts 缺 ${key} —— 三平台排序键应一致`);
       }
@@ -1008,7 +1010,7 @@ check("★ 「今日 Token」命令两端接线：路由 + 调用 + 命令名 + 
   return "route + call + 命令名 + 结果类型 四端齐备";
 });
 
-check("★ 列表与卡片同契约：今日用量不进表；积分 / 凭据 / 状态列复用卡片实现", () => {
+check("★ 列表与卡片同契约：今日用量与凭据列不进表；积分 / 状态列复用卡片实现", () => {
   /* ★ 2026-10-23：卡片指标行瘦身（2026-10-22 用户要求）后，表格仍挂着旧内容——
      「今日 Token」单独成列、积分列只给一个剩余数、状态列另写一套并列徽章。
      同一账号在卡片与列表里说法不同 ⇒ 本断言钉住「两边读同一份实现」：
@@ -1017,23 +1019,22 @@ check("★ 列表与卡片同契约：今日用量不进表；积分 / 凭据 / 
           并带上卡片指标行的两项文字：最近到期（`nextExpiryLabel`）与优先（`priority`）；
        ③ 状态列必须复用卡片的三个徽章组件（状态互斥 / 成长任务 / 旅行），
           表格壳提供 `TooltipProvider`（后两者带 tooltip，Radix Root 必须在 provider 内）；
-       ④ 2026-10-26：列**含**「凭据」（凭证到期 / 刷新令牌到期）—— 卡片当日补了这两项，
-          原「卡片从不显示凭证到期 ⇒ 列表不留到期列」的前提已不成立；单元格必须复用
-          卡片导出的 `CredentialExpiryMeta`（同一份日期格式与缺值三分支），
+       ④ 2026-12：凭据到期展示与「凭据」列已移除（`CredentialExpiryMeta` 一并删除）——
+          表格不得再出现 `credential` 列或凭据到期单元格；正常账号不展示任何凭据信息。
           账号格的当前徽标文案复用卡片的 `card.currentLogin`（「当前登录」），不再自造 `table.current`。
-     变异：恢复今日 Token / 单元格手拼日期 / 积分列改回 `totalRemaining` / 状态列另写一份 ⇒ 变红。 */
+     变异：恢复今日 Token / 恢复凭据列 / 积分列改回 `totalRemaining` / 状态列另写一份 ⇒ 变红。 */
   const page = readCode(WB_PAGE);
   if (/key:\s*"todayTokens"/.test(page) || page.includes("wbAccounts.table.todayTokens")) {
     throw new Error("WB 账号表又挂上了「今日 Token」列 —— 卡片已移除，用量在统计页与详情抽屉");
   }
   if (/key:\s*"expiry"/.test(page) || page.includes("wbAccounts.table.expiry")) {
-    throw new Error("WB 账号表又挂上了旧「到期」列 —— 凭证到期统一走「凭据」列（`CredentialExpiryMeta`）");
+    throw new Error("WB 账号表又挂上了旧「到期」列 —— 凭据到期不再展示");
   }
-  if (!/key:\s*"credential"/.test(page) || !/<CredentialExpiryMeta/.test(page)) {
-    throw new Error("WB 账号表缺「凭据」列 —— 卡片已显示凭证到期 / 刷新令牌到期，列表必须同源展示");
+  if (/key:\s*"credential"/.test(page) || /<CredentialExpiryMeta/.test(page)) {
+    throw new Error("WB 账号表又挂上了「凭据」列 —— 凭据到期展示已移除，正常账号不展示凭据信息");
   }
-  if (!/export function CredentialExpiryMeta\(/.test(readCode("src/components/account-card.tsx"))) {
-    throw new Error("卡片未导出 `CredentialExpiryMeta` —— 表格无法复用同一份凭证到期实现");
+  if (/export function CredentialExpiryMeta\(/.test(readCode("src/components/account-card.tsx"))) {
+    throw new Error("`CredentialExpiryMeta` 已移除，不得从卡片导出凭据到期实现");
   }
   if (!page.includes('"wbAccounts.card.currentLogin"')) {
     throw new Error("账号格「当前登录」徽标未复用 `card.currentLogin` —— 卡片与列表用词会分叉");
@@ -1066,7 +1067,7 @@ check("★ 列表与卡片同契约：今日用量不进表；积分 / 凭据 / 
   if (!/export function creditMetricValues\(/.test(readCode("src/components/account-card.tsx"))) {
     throw new Error("卡片未导出 `creditMetricValues` —— 两个视图必须读同一份积分口径");
   }
-  return "今日用量不进表 · 积分列=当前/总额+最近到期+优先 · 凭据列复用卡片 `CredentialExpiryMeta` · 当前登录复用卡片文案 · 状态列复用卡片徽章 · 表格壳有 tooltip provider";
+  return "今日用量与凭据列不进表 · 积分列=当前/总额+最近到期+优先 · 当前登录复用卡片文案 · 状态列复用卡片徽章 · 表格壳有 tooltip provider";
 });
 
 check("★ 积分「上次成功读数」占位：只落成功值 · 只做展示 · 不逐卡转圈、不标时间", () => {

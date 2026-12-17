@@ -18,7 +18,6 @@ import { demoModeEnabled } from "@/lib/demo-mode";
 import { displayText } from "@/lib/display-text";
 import { EXPIRY_TIP_LIMIT, expiryDay, isExpiryUrgent, summarizeExpiry, type ExpirySummary } from "@/lib/credit-expiry";
 import { formatAbsoluteTime } from "@/lib/catalog-source";
-import { formatExpiry } from "@/lib/format";
 import { useT, type Translate } from "@/lib/i18n";
 import { CheckinIcon, GrowthTaskIcon } from "@/lib/semantic-icons";
 import type { DrawerTab } from "@/lib/drawer-tab-preference";
@@ -331,16 +330,12 @@ export function checkinBadgeTip(checked: boolean, t: Translate): string {
  * 合成一句会让读屏用户每悬停一次都听到一次操作说明。
  */
 export function drawerTabOpenAria(
-  tab: "credential" | "checkin" | "credits",
+  tab: "checkin" | "credits",
   name: string,
   t: Translate,
 ): string {
   return t(
-    tab === "credential"
-      ? "wbAccounts.card.openCredential"
-      : tab === "checkin"
-        ? "wbAccounts.card.openCheckin"
-        : "wbAccounts.card.openCredits",
+    tab === "checkin" ? "wbAccounts.card.openCheckin" : "wbAccounts.card.openCredits",
     { name },
   );
 }
@@ -560,9 +555,8 @@ function travelTooltip(status: TravelStatus, t: Translate): string {
  * 此前表格自己写了一份「已签到 + 需重新登录」并列的组合，同一账号会同时挂两个
  * 互相矛盾的标签 ⇒ 收进这里，两个视图不可能再分叉。
  *
- * ★ 2026-10-23：标签**可点**跳详情抽屉的对应页签 —— 状态标签回答的就是「这号哪里不对」，
- * 点进去直接落在能解释它的那一页（凭据类 → `credential`，签到类 → `checkin`），
- * 而不是先落到「概览」再让用户自己找。页签不可用时由 `resolveDrawerTab` 回退。
+ * ★ 2026-12-17（D64）：凭据类状态（登录已过期 / 需重新登录）只提示、不可点（凭据页签已移除）；
+ * 签到类仍可点直达抽屉「签到」页签，页签不可用时由 `resolveDrawerTab` 回退。
  *
  * ★ 2026-10-23：签到两态（已签到 / 今日未签到）**共用** `CheckinIcon`，状态由文字与
  * 底色（success / warning）区分 —— 同一概念在页头、批量条、卡片、菜单里是同一枚图标，
@@ -599,7 +593,11 @@ export function AccountStatusBadge({
   if (!kind) return null;
 
   const credentialSide = kind === "expired" || kind === "needRelogin";
-  const tab: DrawerTab = credentialSide ? "credential" : "checkin";
+  /**
+   * 凭据类状态只提示、不可点（凭据页签已移除，没有与它对应的目的页）；
+   * 签到类仍直达抽屉「签到」页签。
+   */
+  const tab: "checkin" | null = credentialSide ? null : "checkin";
   const variant: "destructive" | "warning" | "success" = credentialSide
     ? "destructive"
     : kind === "notCheckedIn"
@@ -619,16 +617,17 @@ export function AccountStatusBadge({
         <CheckinIcon /> {t("wbAccounts.card.checkedIn")}
       </>
     );
-  const ariaLabel = drawerTabOpenAria(tab, accountDisplayName(account), t);
+  const tappable = Boolean(onOpen && tab);
+  const ariaLabel = tab ? drawerTabOpenAria(tab, accountDisplayName(account), t) : undefined;
 
   const badge = (
     <Badge
-      asChild={Boolean(onOpen)}
+      asChild={tappable}
       variant={variant}
-      className={cn(chipClass, onOpen && "cursor-pointer transition-opacity hover:opacity-85")}
-      aria-label={onOpen ? ariaLabel : undefined}
+      className={cn(chipClass, tappable && "cursor-pointer transition-opacity hover:opacity-85")}
+      aria-label={tappable ? ariaLabel : undefined}
     >
-      {onOpen ? (
+      {tab && onOpen ? (
         <button type="button" data-no-account-open onClick={() => onOpen(tab)}>
           {content}
         </button>
@@ -649,100 +648,6 @@ export function AccountStatusBadge({
       <TooltipTrigger asChild>{badge}</TooltipTrigger>
       <TooltipContent side="top">{tip}</TooltipContent>
     </Tooltip>
-  );
-}
-
-/**
- * 「凭据到期 · 刷新令牌到期」——**三平台卡片与表格共用的唯一实现**（2026-10-26）。
- *
- * 卡片放在指标行下方单起一行；表格的「凭据」列用 `layout="column"` 渲染同一份内容。
- * 抽出来的理由与状态徽章一致：两处各写一遍必然漂移 —— 日期格式（`formatExpiry`：同年
- * `MM-DD HH:mm`、跨年补 `YYYY-`）、「刷新令牌到期」缺值时的三分支（有值 / 需重登 / 未知）都是易分叉处。
- *
- * ## 入参为什么是**结构类型**而不是 `Pick<AccountMeta, …>`
- *
- * 三个平台的账号类型不同（`AccountMeta` / `TraeAccount` / `QoderAccountView`），
- * 字段名与可得性也不同：
- *
- * | 平台 | 凭据到期 | 刷新令牌到期 |
- * |:--|:--|:--|
- * | WorkBuddy | `expiresAt` | `refreshExpiresAt` |
- * | Trae | `jwtExpTimestamp`（页面适配成 `expiresAt`） | **无此字段**（只有 `hasRefreshToken`） |
- * | Qoder | `expiresAt` | **无此字段**（只有 `hasRefreshToken`） |
- *
- * 收成 `Pick<AccountMeta, …>` 会逼 Trae / Qoder 造一个假的 `refreshExpiresAt`（例如用
- * 「有没有」冒充「到期时间」）。所以这里只要**渲染所需的最小形状**，第二段由
- * {@link showRefreshToken} 显式关掉 —— **宁可少一段，也不编一个语义不同的值**。
- *
- * 两条纪律（与卡片定稿同源）：
- * 1. 过期状态**不在这里标红** —— 上方状态标签（凭据已过期 / 需重新登录）已经说明，
- *    日期再着一次色是重复强调；缺值显示「—」，不编时间。
- * 2. tooltip **只解释字段**、不重复卡面已有的日期：两个「到期」的后果不同
- *    （前者可凭刷新令牌续期，后者必须重新登录），并列时只靠字面分不清。
- */
-export function CredentialExpiryMeta({
-  account,
-  layout = "row",
-  showRefreshToken = true,
-  className,
-}: {
-  /** **渲染所需的最小形状**：不要求各平台的账号类型彼此兼容（见上方表格）。 */
-  account: {
-    expiresAt?: number | null;
-    refreshExpiresAt?: number | null;
-    needsRelogin?: boolean;
-  };
-  /** `row` = 卡片（横排，`·` 分隔）；`column` = 表格（纵排，无分隔符）。 */
-  layout?: "row" | "column";
-  /**
-   * 是否渲染第二段「刷新令牌到期」。**默认 `true`**（WorkBuddy 有该字段）。
-   * Trae / Qoder 传 `false` —— 它们没有刷新令牌的到期时间。
-   */
-  showRefreshToken?: boolean;
-  /** 字号由调用方给：卡片 `11.5px`、表格单元格沿用 `11px`。 */
-  className?: string;
-}) {
-  const t = useT();
-  const column = layout === "column";
-  return (
-    <div
-      className={cn(
-        "flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-muted-foreground",
-        column && "flex-col items-start",
-        className,
-      )}
-    >
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span className="whitespace-nowrap">
-            {t("wbAccounts.card.credentialExpiry")} {formatExpiry(account.expiresAt ?? 0)}
-          </span>
-        </TooltipTrigger>
-        <TooltipContent side="top">{t("wbAccounts.card.credentialExpiryTip")}</TooltipContent>
-      </Tooltip>
-      {showRefreshToken ? (
-        <>
-          {column ? null : (
-            <span aria-hidden className="select-none text-muted-foreground/50">
-              ·
-            </span>
-          )}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span className="whitespace-nowrap">
-                {t("wbAccounts.card.refreshTokenExpiry")}{" "}
-                {account.refreshExpiresAt
-                  ? formatExpiry(account.refreshExpiresAt)
-                  : account.needsRelogin
-                    ? t("shared.stat.credentialRelogin")
-                    : "—"}
-              </span>
-            </TooltipTrigger>
-            <TooltipContent side="top">{t("wbAccounts.card.refreshTokenExpiryTip")}</TooltipContent>
-          </Tooltip>
-        </>
-      ) : null}
-    </div>
   );
 }
 
@@ -911,7 +816,6 @@ interface Props {
   account: AccountMeta;
   onDelete?: (a: AccountMeta) => void;
   onCheckin?: (a: AccountMeta) => void;
-  onRefresh?: (a: AccountMeta) => void;
   /**
    * 单项刷新（积分 / 旅行 / 签到状态 / 凭据状态）。
    *
@@ -963,8 +867,6 @@ interface Props {
   onRefreshTasks?: (a: AccountMeta) => void | Promise<boolean | void>;
   /** 该账号任务摘要重扫进行中（菜单项转圈）。 */
   refreshingTasks?: boolean;
-  /** 本账号正在续期凭据（菜单里的「续期凭据」转圈并禁止重复点击）。 */
-  refreshingToken?: boolean;
   credit?: CreditExpiry;
   creditPriority?: boolean;
   workbuddyActive?: boolean;
@@ -1062,7 +964,7 @@ function ProductCurrentState({
   );
 }
 
-export function AccountCard({ account, onDelete, onCheckin, onRefresh, refreshingToken, onRefreshPart, refreshingKinds, doneKinds, refreshKinds, onExport, onSwitch, todayCheckedIn, travelStatus, growthHint, onOpenTab, onCompleteTasks, onRefreshTasks, refreshingTasks, credit, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, vscodePluginAvailable, vscodePluginActive, vscodePluginBusy, vscodePluginLoading, onSwitchVscodePlugin, jetbrainsPluginAvailable, jetbrainsPluginActive, jetbrainsPluginBusy, jetbrainsPluginLoading, onSwitchJetbrainsPlugin, onGuidePlugin, onAddPlaintextAccount, onGuideToSetting, selected = false, onToggleSelect, onOpenDetail, featuresDisabled = true, menu }: Props) {
+export function AccountCard({ account, onDelete, onCheckin, onRefreshPart, refreshingKinds, doneKinds, refreshKinds, onExport, onSwitch, todayCheckedIn, travelStatus, growthHint, onOpenTab, onCompleteTasks, onRefreshTasks, refreshingTasks, credit, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, vscodePluginAvailable, vscodePluginActive, vscodePluginBusy, vscodePluginLoading, onSwitchVscodePlugin, jetbrainsPluginAvailable, jetbrainsPluginActive, jetbrainsPluginBusy, jetbrainsPluginLoading, onSwitchJetbrainsPlugin, onGuidePlugin, onAddPlaintextAccount, onGuideToSetting, selected = false, onToggleSelect, onOpenDetail, featuresDisabled = true, menu }: Props) {
   const t = useT();
   /**
    * 兜底归一（第三道闸）。
@@ -1623,8 +1525,6 @@ const workbuddyControl = workbuddyActive ? (
       refreshingKinds={refreshingKinds}
       doneKinds={doneKinds}
       refreshKinds={refreshKinds}
-      onRefresh={onRefresh ? () => onRefresh(account) : undefined}
-      refreshingToken={refreshingToken}
       todayCheckedIn={todayCheckedIn}
       expired={expired}
       needsRelogin={account.needsRelogin}
@@ -1744,14 +1644,6 @@ const workbuddyControl = workbuddyActive ? (
         {/* ★ 指标行：`积分 x/y` + 临期徽章 + 「优先」徽章（2026-10-22 起，见 `metricsRow`）。
             始终渲染 —— 积分未就绪时显示「—」，不闪不藏。 */}
         {metricsRow}
-        {/* ★ 2026-10-26 用户要求：凭据不在卡片别处展示 ⇒ 指标行下面单起一行给出
-            凭证到期 / 刷新令牌到期。过期状态已由上方状态标签说明，这里不再重复标红；
-            没有值不编时间，显示「—」。
-            ★ 同日晚些：两项各补 tooltip —— 两个「到期」的后果不同（续期 vs 必须重新登录），
-            并列时只靠字面分不清。tooltip 只解释字段，不重复卡面上已有的日期。
-            ★ 再晚些（表格补齐时）：整段抽成 `CredentialExpiryMeta` —— 表格「凭据」列
-            用的是同一个组件，两处的日期格式与三分支缺值口径只可能有一份。 */}
-        <CredentialExpiryMeta account={account} className="text-[11.5px]" />
         {/*
          * ★ 2026-11-17：逐卡「积分查询中…」已移除 —— 页头已有统一的「正在同步…」，
          * 卡片再转一份是同一轮请求的第二遍表达（三端里只有 WB 有）。

@@ -81,7 +81,6 @@ export const zh = {
 
   // ---- 正文行标签 ----
   "trae.comp.card.label.device": "设备",
-  "trae.comp.card.label.jwtExpiry": "JWT 到期",
   "trae.comp.card.label.addedAt": "加入时间",
   "trae.comp.card.label.updatedAt": "最近更新",
   "trae.comp.card.label.group": "分组",
@@ -91,18 +90,16 @@ export const zh = {
   // ★ 2026-10-12：与 WorkBuddy 卡片**同一组槽位**（原型对两个平台用同一个渲染器）。
   // ★ 2026-10-26：`chip.toolsInUse`（使用中 {n} 个工具）随卡片去重一并删除 ——
   //   页脚程序位行已直接显示哪些工具在亮，计数是重复信息（与 WB 侧同批）。
-  "trae.comp.card.chip.expired": "凭据已过期",
+  "trae.comp.card.chip.expired": "登录已过期",
   "trae.comp.card.chip.needRelogin": "需重新登录",
   // ★ 2026-10-26（复刻 WB）：`chip.expiringToday / Tomorrow / Date / TipTitle / TipLine / TipMore`
   //   六条已删 —— Trae 的临期不再是一枚徽章，改成指标行里的一段文字，文案与 tooltip 都走
   //   共享的 `nextExpiryLabel` / `expiryTooltipLines`（与 WB 逐字一致）。
   "trae.comp.card.chip.unchecked": "今日未签到",
   "trae.comp.card.chip.cooling": "冷却中",
-  "trae.comp.card.chip.jwtAuto": "自动刷新 JWT",
-  "trae.comp.card.chip.jwtManual": "支持刷新 JWT",
   "trae.comp.card.cooldown.until": " · 至 {time}",
   "trae.comp.card.cooldown.fallback": "冷却中（{type}）",
-  "trae.comp.card.chip.authRejected": "凭据被拒（可自愈）",
+  "trae.comp.card.chip.authRejected": "登录被拒（可自愈）",
   "trae.comp.card.chip.snapshotStale": "快照较旧",
   "trae.comp.card.snapshotStaleTip":
     "客户端登录快照（{time} 保存）的凭据比账号库旧，不代表当前客户端登录已失效。切换后可能需要重新登录；请先在 Trae 客户端确认该账号的登录状态并「保存登录态」",
@@ -148,7 +145,6 @@ export const zh = {
   "trae.comp.card.manage.title": "更多账号操作",
   "trae.comp.card.selectAria": "选择账号 {name}",
   "trae.comp.card.menu.save": "保存登录态",
-  "trae.comp.card.menu.refreshJwt": "刷新 JWT",
   "trae.comp.card.menu.refreshCredits": "刷新积分",
   "trae.comp.card.menu.checkin": "手动签到",
   "trae.comp.card.menu.thaw": "解除冷却",
@@ -175,7 +171,6 @@ export const zh = {
   // 保存的目标只能是「该账号此刻登录着的那个程序位」—— 一个都没有时后端守卫也会拒绝，
   // 所以就地禁用并说明，别让用户点了再吃一句看不懂的拒绝。
   "trae.comp.card.action.saveNoLogin": "该账号当前没有登录在任何 Trae 客户端上 —— 先在客户端里登录它，再保存",
-  "trae.comp.card.action.refreshJwtTip": "用 refresh token 换一份新的 JWT",
   // issue #44：这条说明挂在两个入口上（积分提示行的按钮 / 菜单项）—— 要写清「只动这一个账号」，
   // 否则用户仍会以为必须全选账号才能刷。
   "trae.comp.card.action.refreshCreditsTip": "只重新查询该账号的剩余积分，不必全选账号批量刷新",
@@ -209,15 +204,8 @@ export const zh = {
   // ★ 2026-10-29：抽屉副标题改由共享 `shared.drawer.subtitleUid` 生成（只显示 UID）
   //   ⇒ `trae.comp.card.detail.subtitle` 已删除。
   // ★ 2026-10-27：概览不再重复账号 ID（抽屉副标题已带 UID），「凭据到期」只在凭据页签展示。
-  "trae.comp.card.detail.jwtExpiry": "凭据到期",
-  "trae.comp.card.detail.jwtAutoRefresh": "自动刷新 JWT",
-  "trae.comp.card.detail.deviceId": "设备标识",
   "trae.comp.card.detail.cooldown": "冷却",
   "trae.comp.card.detail.none": "无",
-  "trae.comp.card.detail.jwtAutoOn": "本次将续期",
-  "trae.comp.card.detail.jwtAutoOff": "到期前自动续期",
-  "trae.comp.card.detail.jwtAutoDisabled": "已关闭（仅可手动刷新）",
-  "trae.comp.card.detail.noRefreshToken": "无 refresh token",
 
   // =====================================================================
   // trae-oauth-login-dialog.tsx —— OAuth 网页登录

@@ -16,7 +16,6 @@ import { AddAccountDrawer, type AddAccountWay } from "@/components/add-account-d
 import { AccountsTableAvatar } from "@/components/account-list-parts";
 import {
   ACCOUNT_CHIP_CLASS,
-  CredentialExpiryMeta,
   ProgramSlotChip,
   creditMetricTip,
   drawerTabOpenAria,
@@ -44,7 +43,6 @@ import {
   AccountDetailDrawer,
   type DetailActions,
   type DetailCheckinHistoryRow,
-  type DetailCredential,
   type DetailPack,
   type DetailStat,
   type DetailProgramBadge,
@@ -60,11 +58,9 @@ import {
   TraeStatusChips,
   type CheckinChipState,
   formatCredits,
-  jwtStatusText,
   shortTime,
   traeCreditPackages,
   traeCreditTotal,
-  traeJwtExpiryMs,
   type TraeProgram,
 } from "@/components/trae-account-card";
 import { isExpiryUrgent, summarizeExpiry } from "@/lib/credit-expiry";
@@ -117,10 +113,6 @@ import { useMediaQuery } from "@/lib/use-media-query";
 import { useT } from "@/lib/i18n";
 import type { TranslationKey } from "@/locales/zh";
 import {
-  loadScheduleConfig,
-  SCHEDULE_CONFIG_KEY,
-} from "@/lib/schedule-config";
-import {
   traeRegionOf,
   traeVariantLabel,
   type TraeLogEntry,
@@ -132,7 +124,6 @@ import {
   loadTraeVariantStatuses,
   type TraeVariantLogins,
 } from "@/lib/trae-variant-status";
-import type { ScheduleConfig } from "@/lib/types";
 import type {
   TraeAccount,
   TraeAccountsOverview,
@@ -379,19 +370,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   const loadAll = useCallback(async () => {
     await loadAllWithResult();
   }, [loadAllWithResult]);
-
-  /**
-   * 自动签到的**排程**（何时跑），与 Trae 设置页共用同一把键（`SCHEDULE_CONFIG_KEY`）。
-   *
-   * ⚠️ 2026-10-23：账号页**只读不写**。原先这里还挂着「自动签到 / 跳过已签到」两枚开关
-   * （在「添加账号 → 更多操作」里），该分区已整块删除 ⇒ 开关只留在
-   * `TraeSettingsPage`；`trae:settings` 那份资源也随之下线（本页不再读它）。
-   * 卡片仍需要 `trae_jwt_refresh_enabled` 来判断「JWT 自动续期是否关着」，故 `schedule` 保留。
-   */
-  const { data: schedule } = useCachedResource<ScheduleConfig>(
-    SCHEDULE_CONFIG_KEY,
-    loadScheduleConfig,
-  );
 
   /**
    * 本机全部 Trae 产品线的环境状态（并排视角），与状态条、卡片共用同一份。
@@ -641,8 +619,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   const selectionKey = (userId: string) => `${scope}:${userId}`;
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [batchBusy, setBatchBusy] = useState(false);
-  /** 批量续期凭据进行中（与 `batchBusy` 分开：批量条要单独给「续期凭据」转圈）。 */
-  const [renewBusy, setRenewBusy] = useState(false);
   /** 当前签到任务 id（协作式取消用；`null` = 没有在跑的签到）。 */
   const checkinTaskIdRef = useRef<string | null>(null);
   /**
@@ -1403,12 +1379,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
    * ⚠️ 它们原先全是卡片上的内联箭头。抽屉要复用就只能再抄一遍 ——
    * 而「同一动作两处实现」正是本仓反复出现的分叉来源（确认流程、保存登录态都栽过）。
    */
-  async function refreshJwt(account: TraeAccount) {
-    await run(`jwt-${account.userId}`, "trae.page.accounts.actionRefreshJwt", () =>
-      api.traeRefreshJwt(account.userId, variant),
-    );
-  }
-
   /**
    * 单账号刷新积分（issue #44）。
    *
@@ -1433,7 +1403,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
    *   写入本地台账，重启后的初值因此不再依赖这份内存快照。
    *   **绝不**借刷新之名触发 claim（那是写操作，走独立的「签到」入口）。
    */
-  const TRAE_REFRESH_KINDS = ["credits", "checkin", "credential"] as const;
+  const TRAE_REFRESH_KINDS = ["credits", "checkin"] as const;
   const refreshBusy = useAccountRefreshBusy();
 
   /* ★ 2026-10-29（用户要求）：抽屉概览的「今日 Token」行已移除，页面对
@@ -1807,64 +1777,10 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     }
   }
 
-  /** 批量「刷新凭据状态」：只重取账号元数据（JWT 有效期 / 需重登标记都在列表载荷里）。 */
-  async function batchRefreshCredential() {
-    if (batchBusy) return;
-    setBatchBusy(true);
-    try {
-      const result = await loadAllWithResult();
-      if (!result.ok || result.superseded) throw result.error ?? new Error(t("shared.refreshPart.fail"));
-      if (aliveRef.current) toast.success(t("trae.page.accounts.actionDone", { label: t("shared.cardMenu.refresh.credential") }));
-    } catch (e) {
-      if (aliveRef.current) toast.error(t("shared.refreshPart.fail"), { description: api.asError(e) });
-    } finally {
-      setBatchBusy(false);
-    }
-  }
-
-  /**
-   * 批量**续期凭据**（写 `refresh_token`）：逐账号走 `trae_refresh_jwt`。
-   *
-   * 与只读刷新分开：这是写操作，重试名单**不含**已成功项（重复续期会白耗材料）。
-   */
-  async function batchRenewTokens() {
-    if (batchBusy) return;
-    const targets = accounts.filter((account) => selectedKeys.has(selectionKey(account.userId)));
-    if (targets.length === 0) return;
-    setBatchBusy(true);
-    setRenewBusy(true);
-    const label = t("trae.page.accounts.actionRefreshJwt");
-    try {
-      const outcomes = await batchTask.run(targets, async (account) => {
-        try {
-          await api.traeRefreshJwt(account.userId, variant);
-          return true;
-        } catch {
-          return false;
-        }
-      });
-      const ok = outcomes.filter((outcome) => outcome === true).length;
-      const failed = outcomes.filter((outcome) => outcome === false).length;
-      const unprocessed = outcomes.filter((outcome) => outcome === undefined).length;
-      await loadAll();
-      if (failed === 0 && unprocessed === 0) {
-        if (aliveRef.current) toast.success(t("trae.page.accounts.actionDone", { label }));
-      } else {
-        if (aliveRef.current) toast.error(t("trae.page.accounts.actionFailed", { label }), {
-          description: t("trae.page.accounts.batchRefreshPartial", { ok, failed }),
-        });
-      }
-    } finally {
-      setBatchBusy(false);
-      setRenewBusy(false);
-    }
-  }
-
-  /** 批量条「刷新」下拉的分派：只走读接口（续期凭据在独立按钮）。 */
+  /** 批量条「刷新」下拉的分派：只走读接口（积分 / 签到状态）。 */
   function batchRefreshPart(kind: AccountRefreshKind) {
     if (kind === "credits") void batchRefresh();
     else if (kind === "checkin") void batchRefreshCheckin();
-    else void batchRefreshCredential();
   }
 
   /** 签到状态的显式取值（与卡片标签同源：上游读数优先，回落列表快照）。 */
@@ -1910,9 +1826,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         refreshKinds={TRAE_REFRESH_KINDS}
         refreshingKinds={refreshBusy.kindsOf(account.userId)}
         doneKinds={refreshBusy.doneKindsOf(account.userId)}
-        /* 续期凭据 = 用 refresh_token 换新 JWT（写操作）。返回 Promise，菜单忙态才准。 */
-        onRefresh={() => refreshJwt(account)}
-        refreshingToken={busy === `jwt-${account.userId}`}
         checkinState={checkinStateOf(account)}
         onCheckin={() => checkinOne(account)}
         /* ★ 2026-10-29（用户要求）：Trae 菜单**不提供**「切换账号」——
@@ -2418,14 +2331,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         numeric: true,
         sensitivity: "base",
       });
-    /* `expiry` = **凭据到期**（与三页「凭据」列同口径）；积分到期由 `priority` 承担。
-       缺值沉底（显式判相等，避免 `Infinity - Infinity = NaN`）。 */
-    const expiryComparator: AccountComparator<TraeAccount> = (left, right) => {
-      const leftExpiry = traeJwtExpiryMs(left) ?? Number.POSITIVE_INFINITY;
-      const rightExpiry = traeJwtExpiryMs(right) ?? Number.POSITIVE_INFINITY;
-      if (leftExpiry === rightExpiry) return 0;
-      return leftExpiry - rightExpiry;
-    };
     /* 桶的固定顺序 —— 与当前排序键解耦（见 `AccountListConfig.bucketCompare`）。 */
     const statusOrder = [
       t("trae.page.accounts.toolbar.statusBucket.needsRelogin"),
@@ -2451,7 +2356,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
           remark: displayText(account.remark),
           group: groupNameOf(account),
         }),
-      comparators: { priority: priorityComparator, name: nameComparator, expiry: expiryComparator },
+      comparators: { priority: priorityComparator, name: nameComparator },
       bucketKey: (account, key) => {
         if (key === "program") {
           const labels = programsFor(account)
@@ -2495,7 +2400,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         }
         return 0;
       },
-      availableSorts: ["priority", "name", "expiry"],
+      availableSorts: ["priority", "name"],
       availableGroups: ["none", "program", "status", "group"],
     };
     // `programsFor` / `groupNameOf` / `checkinTodayOf` 读 `variantStatuses` / `logins` / `groups`
@@ -2531,7 +2436,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   const sortLabels: Partial<Record<AccountSortKey, string>> = {
     priority: t("trae.page.accounts.toolbar.sort.priority"),
     name: t("trae.page.accounts.toolbar.sort.name"),
-    expiry: t("trae.page.accounts.toolbar.sort.expiry"),
   };
   const groupLabels: Partial<Record<AccountGroupKey, string>> = {
     none: t("trae.page.accounts.toolbar.group.none"),
@@ -2749,21 +2653,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         );
       },
     },
-    /* ★ 2026-10-26（与 WorkBuddy 同批）：卡片当日补了「凭据到期」⇒ 表格同批补列，
-       两边说法一致。⚠️ 与左边「到期」列（积分包到期）**不是同一件事**，列名必须分开。
-       单元格走卡片导出的 `CredentialExpiryMeta`（同一份日期格式与缺值分支），
-       不在这里另拼字符串；`showRefreshToken={false}` 同卡片理由（Trae 无该字段）。 */
-    {
-      key: "credential",
-      header: t("trae.page.accounts.table.credential"),
-      render: (account) => (
-        <CredentialExpiryMeta
-          account={{ expiresAt: traeJwtExpiryMs(account) }}
-          showRefreshToken={false}
-          layout="column"
-        />
-      ),
-    },
     {
       key: "programs",
       header: t("trae.page.accounts.table.programs"),
@@ -2894,77 +2783,12 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
                 ? `${detail.cooldownType}${detail.cooldownUntil ? ` · ${shortTime(detail.cooldownUntil)}` : ""}`
                 : t("trae.comp.card.detail.none"),
             },
-            {
-              label: t("trae.comp.card.detail.jwtExpiry"),
-              value: detail.jwtExpTimestamp
-                ? shortTime(detail.jwtExpTimestamp)
-                : t("trae.comp.card.detail.none"),
-              mono: true,
-            },
             { label: t("shared.stat.checkin"), value: detailCheckinText },
           ],
         },
       ]
     : [];
 
-  /**
-   * ★ 2026-10-26（用户报障「凭证页不显示内容」）：抽屉的**凭据页签**（`shared.drawer.tab.credential`）
-   * 只渲染调用方注入的 `credential` 块 —— Trae 此前没传，页签里只剩两枚按钮。
-   *
-   * 数据来自本页已有的 JWT 字段，**不新增读法**：状态词 / 语气 / 三行明细。
-   *
-   * ★ 2026-10-27（用户要求「概览去掉重复的凭据区块」）：概览不再摆凭据明细，
-   * 「自动刷新 JWT」「设备标识」只在这里出现 —— 所以这两行必须完整，
-   * 包括「总开关关着（只能手动）」这一态，不能因为概览删了就把信息一起丢掉。
-   */
-  const detailCredential: DetailCredential | null = detail
-    ? {
-        /* ★ 2026-10-29（用户要求与 WB / Qoder 统一）：状态词不再带剩余天数；
-           `warn`（≤24h）与 `ok` 同词「有效」，具体到期时刻在下面「凭据到期」行。
-           ★ 2026-11-01：上游拒绝凭据（SessionDead）时 JWT 可能尚未到期，
-           只看 `jwtStatus` 会显示「有效」—— 以冷却类型优先，写明「需重新登录」。 */
-        statusText:
-          detail.cooldownType === "SessionDead"
-            ? t("trae.comp.card.chip.needRelogin")
-            : jwtStatusText(detail.jwtStatus, t),
-        tone:
-          detail.cooldownType === "SessionDead" || detail.jwtStatus === "expired"
-            ? "bad"
-            : detail.jwtStatus === "unknown"
-              ? "warn"
-              : "ok",
-        /* 第一行「凭据到期」是主时间；后两行是 Trae 有、WB 没有的字段。
-           ⚠️ 不写 hint：WB 的 hint 是「可正常使用 / 建议续期」这类语气说明，
-           Trae 的凭据状态已由徽章 + 到期行说清，再加一句就是同一件事说三遍。 */
-        rows: [
-          {
-            label: t("trae.comp.card.detail.jwtExpiry"),
-            value: detail.jwtExpTimestamp
-              ? shortTime(detail.jwtExpTimestamp)
-              : t("trae.comp.card.detail.none"),
-            mono: true,
-          },
-          {
-            label: t("trae.comp.card.detail.jwtAutoRefresh"),
-            /* 三态：没 refresh_token（换不了）／总开关关着（只能手动）／开着（分「本次将续期」
-               与「未到期」）。★ 判据与后台续期任务同源（`account::needs_jwt_refresh`
-               → `jwtAutoRefresh`），所以这里说「本次将续期」的账号，正是下一轮会被换掉的那批。 */
-            value: !detail.hasRefreshToken
-              ? t("trae.comp.card.detail.noRefreshToken")
-              : schedule?.trae_jwt_refresh_enabled === false
-                ? t("trae.comp.card.detail.jwtAutoDisabled")
-                : detail.jwtAutoRefresh
-                  ? t("trae.comp.card.detail.jwtAutoOn")
-                  : t("trae.comp.card.detail.jwtAutoOff"),
-          },
-          {
-            label: t("trae.comp.card.detail.deviceId"),
-            value: displayText(detail.deviceIdMasked) ?? t("trae.comp.card.detail.none"),
-            mono: true,
-          },
-        ],
-      }
-    : null;
   /** 判定「临期」的同一时刻（下界与上界取同一个 `now`，口径见后端 `trae/credits.rs`）。 */
   const now = Date.now();
   /**
@@ -2985,10 +2809,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   const detailStats = useMemo<DetailStat[]>(() => {
     if (!detail) return [];
     /* 上游拒绝凭据时 JWT 可能还没到期：不能用 `jwtStatus` 冒充「有效」。 */
-    const credentialNeedsRelogin = detail.cooldownType === "SessionDead";
-    const credStatusText = credentialNeedsRelogin
-      ? t("trae.comp.card.chip.needRelogin")
-      : jwtStatusText(detail.jwtStatus, t);
     /* 与卡片 / 表格同一份汇总：有包明细就报最急一批，没有就回落账号自带的到期时刻。 */
     const expiryForDetail = summarizeExpiry(detailPackages, { unit: "s", now });
     const totalForDetail = traeCreditTotal({ creditPackages: detailPackages });
@@ -2996,6 +2816,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     const soon = nextBatchForDetail
       ? isExpiryUrgent(nextBatchForDetail.expireAt, now)
       : detail.creditsExpireAt != null && isExpiryUrgent(detail.creditsExpireAt * 1000, now);
+    const credentialNeedsRelogin = detail.cooldownType === "SessionDead";
     const credBad = detail.jwtStatus === "expired" || credentialNeedsRelogin;
 
     /* 签到：文案与概览行共用 `detailCheckinText`；这里只决定副行与 ⟳ ——
@@ -3047,24 +2868,20 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         refreshKind: "credits",
       },
       checkinBlock,
-      {
-        key: "credential",
-        label: t("shared.stat.credential"),
-        /* ★ 2026-10-29（用户要求与 WB / Qoder 统一）：主值只写状态词（有效 / 凭据已过期 /
-           无法解析），不再写「有效 13 天」；剩余时长一律由副行的具体到期时刻表达。 */
-        valueText: credStatusText,
-        /* ★ 2026-10-26（与 WorkBuddy 同口径）：状态词不带信息，副行给**具体到期时刻**。
-           三分支与 WB 一致，第三支不同：Trae 的 JWT **不存在「长期有效」** ——
-           `jwtExpTimestamp` 缺值意味着读不到（`unparsable`），此时不写副行，而不是编一个
-           「长期有效」。 */
-        subText: credBad
-          ? t("shared.stat.credentialBadSub")
-          : detail.jwtExpTimestamp
-            ? t("shared.stat.credentialValidUntil", { date: shortTime(detail.jwtExpTimestamp) })
-            : undefined,
-        tone: credBad ? "bad" : undefined,
-        refreshKind: "credential",
-      },
+      /* 登录态只在失效时出现（有效时整块不渲染）；不给 ⟳ —— 状态由后台同步更新。 */
+      ...(credBad
+        ? [
+            {
+              key: "signin",
+              label: t("shared.stat.credential"),
+              valueText: credentialNeedsRelogin
+                ? t("trae.comp.card.chip.needRelogin")
+                : t("trae.comp.card.chip.expired"),
+              subText: t("shared.stat.credentialBadSub"),
+              tone: "bad" as const,
+            },
+          ]
+        : []),
     ];
   }, [detail, detailPackages, t, detailCheckinText, checkinMap]);
 
@@ -3180,13 +2997,12 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     : false;
 
   /**
-   * ★ 抽屉「操作」区：回调全部复用页面**既有**处理函数（刷新 JWT / 签到 / 删除）。
+   * ★ 抽屉「操作」区：回调全部复用页面**既有**处理函数（签到 / 删除）。
    * 「手动签到」按与卡片菜单**同一门控**：今日未签到且凭据可用时才给入口。
    * ★ 2026-10-23：`导出` 已从抽屉移除（共享壳不再渲染该按钮，导出仍在卡片「更多」菜单里）。
    */
   const detailActions: DetailActions | null = detail
     ? {
-        onRefresh: () => refreshJwt(detail),
         onCheckin: () => void checkinOne(detail),
         /* 与卡片菜单**同一门控**，且用**同一个**已签到判据（`detailCheckinToday`）——
            否则会出现「抽屉说未签到、按钮却因已签到而消失」这种自相矛盾的组合。 */
@@ -3714,8 +3530,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
           /* ★ R08：普通「刷新」只走读接口（下拉）；续期凭据是下拉外的写操作。 */
           onRefreshPart: batchRefreshPart,
           refreshKinds: TRAE_REFRESH_KINDS,
-          onRefreshToken: () => void batchRenewTokens(),
-          refreshingToken: renewBusy,
           onCheckin: () => void batchCheckin(),
           /* ★ 导出所选账号：原型 `batchBarHtml` 的固定动作之一（`:2453`）。
              Trae 侧此前缺这一项 ⇒ 同一个批量条在两个分区动作集不同。 */
@@ -3822,7 +3636,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
                                  按钮的 disabled 与此刻的事实可能不一致。一个都没命中就如实报错，
                                  不要静默什么都不做（那正是本次要修的毛病）。 */
                               onSaveLogin={saveLogin}
-                              onRefreshJwt={refreshJwt}
                               onClearCooldown={clearCooldown}
                               onDelete={requestDelete}
                             />
@@ -4152,7 +3965,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         actions={detailActions}
         checkinHistory={detailCheckinHistory}
         checkin={detailCheckin}
-        credential={detailCredential}
         packs={detailPacks}
         stats={detailStats}
         snapshots={detailSnapshots}

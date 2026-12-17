@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type ReactNode } from "react";
-import { ArrowLeftRight, Download, Ellipsis, KeyRound, Loader2, Trash2 } from "lucide-react";
+import { ArrowLeftRight, Download, Ellipsis, Loader2, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -37,7 +37,8 @@ import { CheckinIcon, GrowthTaskIcon } from "@/lib/semantic-icons";
  * ## 结构
  *
  * 头部（账号名）· 刷新组（`refreshKinds` 给出的只读项 + 任务项）· 账号组（签到三态 /
- * 完成任务 / 续期凭据 / 切换账号 / 导出账号）· 删除 · 结尾提示。
+ * 完成任务 / 切换账号 / 导出账号 / 平台扩展）· 删除 · 结尾提示。
+ * 续期凭据入口已于 2026-12-17（D64）移除。
  * **两边不一致时以原型为准** —— 原型是设计评审通过的那一版。
  *
  * ★ 2026-10-26（用户要求，**覆盖原型**）：刷新组只剩**只读项** ——
@@ -115,16 +116,6 @@ export interface AccountMoreMenuProps {
   doneKinds?: readonly AccountRefreshKind[];
   refreshKinds?: readonly AccountRefreshKind[];
   /**
-   * 续期凭据（写 `refresh_token`）。
-   *
-   * 独立于只读刷新项（见文件头），位于「账号」组内「切换账号」之前；
-   * `onRefreshPart` 缺省时菜单退回旧形态，但该项仍在「账号」组里（不再单独立块）。
-   * ★ 返回 Promise：页面的忙态与实际耗时对齐（R06）。
-   */
-  onRefresh?: () => void | Promise<void>;
-  /** 续期进行中（该项转圈并禁用重复点击）。 */
-  refreshingToken?: boolean;
-  /**
    * 「刷新任务」：强制重扫该账号的成长任务摘要（只更新卡片标签，不执行任务）。
    *
    * 返回 `false` ⇒ 失败（由调用方 toast），菜单不亮「已更新」。不传 ⇒ 不渲染该项
@@ -174,8 +165,6 @@ export function AccountMoreMenu({
   refreshingKinds,
   doneKinds,
   refreshKinds,
-  onRefresh,
-  refreshingToken = false,
   onRefreshTasks,
   refreshingTasks = false,
   onSwitch,
@@ -385,30 +374,6 @@ export function AccountMoreMenu({
               </DropdownMenuItem>
             </span>
           ))}
-        {/* ★ 续期凭据：写操作（用 `refresh_token` 续期登录凭据），与只读刷新是两类动作。
-            ★ 2026-10-26（用户要求）：从「刷新组」后的单独一块挪进「账号」组、
-            紧贴「切换账号」之前 —— 与签到 / 完成任务同为账号级动作，不再单独立块。
-            保持菜单打开（`preventDefault`）—— 续期要在菜单里看到转圈与结果。 */}
-        {onRefresh && (
-          <DropdownMenuItem
-            disabled={featuresDisabled || refreshingToken}
-            title={t("shared.cardMenu.refreshTokenHint")}
-            onSelect={(event) => {
-              event.preventDefault();
-              onRefresh();
-            }}
-          >
-            <span className="grid size-4 shrink-0 place-items-center">
-              {refreshingToken ? <Loader2 className="size-4 animate-spin" /> : <KeyRound />}
-            </span>
-            <span className="min-w-0 flex-1 truncate">{t("shared.cardMenu.refreshToken")}</span>
-            {refreshingToken ? (
-              <span className="ml-2 shrink-0 text-[10.5px] text-muted-foreground">
-                {t("shared.cardMenu.busy")}
-              </span>
-            ) : null}
-          </DropdownMenuItem>
-        )}
         {/* ★ 切换账号：与详情抽屉底部的向导入口同一个动作（打开切换向导），
             因此这里不再区分程序位 —— 向导里会给出目标程序位与可迁移内容。 */}
         {onSwitch && (

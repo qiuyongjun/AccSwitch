@@ -50,25 +50,22 @@ export const en = {
 
   // ---- Body row labels ----
   "trae.comp.card.label.device": "Device",
-  "trae.comp.card.label.jwtExpiry": "JWT expiry",
   "trae.comp.card.label.addedAt": "Added",
   "trae.comp.card.label.updatedAt": "Last updated",
   "trae.comp.card.label.group": "Group",
 
   // ---- Status chips ----
   "trae.comp.card.chip.checked": "Checked in",
-  "trae.comp.card.chip.expired": "Credentials expired",
-  "trae.comp.card.chip.needRelogin": "Needs re-login",
+  "trae.comp.card.chip.expired": "Sign-in expired",
+  "trae.comp.card.chip.needRelogin": "Sign in again",
   // 2026-10-26: the six `chip.expiring*` keys were removed — the expiry is no longer a chip
   // but a text segment in the metrics row, rendered by the shared `nextExpiryLabel` /
   // `expiryTooltipLines` (identical wording to WorkBuddy).
   "trae.comp.card.chip.unchecked": "Not checked in today",
   "trae.comp.card.chip.cooling": "Cooling down",
-  "trae.comp.card.chip.jwtAuto": "Auto-refresh JWT",
-  "trae.comp.card.chip.jwtManual": "JWT refreshable",
   "trae.comp.card.cooldown.until": " · until {time}",
   "trae.comp.card.cooldown.fallback": "Cooling down ({type})",
-  "trae.comp.card.chip.authRejected": "Credential rejected (self-healing)",
+  "trae.comp.card.chip.authRejected": "Sign-in rejected (self-healing)",
   "trae.comp.card.chip.snapshotStale": "Older snapshot",
   "trae.comp.card.snapshotStaleTip":
     "The client login snapshot (saved {time}) has older credentials than the account library. This does not mean the current client sign-in is invalid. Switching may require signing in again; check this account's sign-in state in the Trae client and save the login state first.",
@@ -110,7 +107,6 @@ export const en = {
   "trae.comp.card.manage.title": "More account actions",
   "trae.comp.card.selectAria": "Select account {name}",
   "trae.comp.card.menu.save": "Save login state",
-  "trae.comp.card.menu.refreshJwt": "Refresh JWT",
   "trae.comp.card.menu.refreshCredits": "Refresh credits",
   "trae.comp.card.menu.checkin": "Check in manually",
   "trae.comp.card.menu.thaw": "Clear cooldown",
@@ -131,7 +127,6 @@ export const en = {
   // their explanations live on as menu-item titles so the "why disabled" is not lost.
   "trae.comp.card.action.saveTip": "Save the client's current login state under this account (used to restore when switching); the client will be closed and reopened first",
   "trae.comp.card.action.saveNoLogin": "This account is not signed in on any Trae client — sign in on the client first, then save",
-  "trae.comp.card.action.refreshJwtTip": "Exchange the refresh token for a new JWT",
   "trae.comp.card.action.refreshCreditsTip": "Re-query credits for this account only — no need to select all accounts and refresh in bulk",
   "trae.comp.card.footer.updatedAt": "Updated {time}",
   "trae.comp.card.footer.noUpdate": "No update time recorded",
@@ -155,15 +150,8 @@ export const en = {
   //  the card itself, so the key went with it.)
   // (2026-10-29: the drawer subtitle now comes from `shared.drawer.subtitleUid` — UID only —
   //  so `trae.comp.card.detail.subtitle` is gone.)
-  "trae.comp.card.detail.jwtExpiry": "Credential expiry",
-  "trae.comp.card.detail.jwtAutoRefresh": "Auto-refresh JWT",
-  "trae.comp.card.detail.deviceId": "Device ID",
   "trae.comp.card.detail.cooldown": "Cooldown",
   "trae.comp.card.detail.none": "None",
-  "trae.comp.card.detail.jwtAutoOn": "Due for renewal",
-  "trae.comp.card.detail.jwtAutoOff": "Auto-renews before expiry",
-  "trae.comp.card.detail.jwtAutoDisabled": "Off (manual refresh only)",
-  "trae.comp.card.detail.noRefreshToken": "No refresh token",
 
   // =====================================================================
   // trae-oauth-login-dialog.tsx —— OAuth web login

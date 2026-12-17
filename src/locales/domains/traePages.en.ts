@@ -40,14 +40,13 @@ export const en = {
   "trae.page.accounts.saveLoginNoProgram": "This account is not signed in on any Trae client, so its sign-in state cannot be saved",
   "trae.page.accounts.autosaveSaved": "Sign-in state saved automatically for {names}",
   "trae.page.accounts.autosaveFailed": "Could not save the sign-in state automatically",
-  "trae.page.accounts.actionRefreshJwt": "Refresh JWT",
   "trae.page.accounts.actionThaw": "Clear cooldown",
   "trae.page.accounts.actionDelete": "Delete account",
   // P4: labels for the minimal batch bar (composed via actionDone / actionFailed).
   "trae.page.accounts.actionBatchCheckin": "Batch check-in",
   "trae.page.accounts.actionRefreshCredits": "Refresh credits",
   "trae.page.accounts.quickRefreshDone": "Refreshed {n} account(s)",
-  "trae.page.accounts.quickRefreshScope": "Credits · check-in status · credential status",
+  "trae.page.accounts.quickRefreshScope": "Credits · check-in status",
   "trae.page.accounts.quickRefreshPartial": "Refreshed {n} account(s); some data did not update",
   "trae.page.accounts.quickRefreshFail": "Refresh failed",
   "trae.page.accounts.batchRefreshPartial": "{ok} succeeded, {failed} failed",
@@ -78,7 +77,7 @@ export const en = {
   // ---- Check-in (all / single) ----
   "trae.page.accounts.noNeedCheckin": "No accounts need a check-in",
   "trae.page.accounts.checkinNotRun": "Check-in not performed",
-  "trae.page.accounts.checkinSkippedDesc": "{name} was skipped (already checked in today, cooling down, or credentials expired)",
+  "trae.page.accounts.checkinSkippedDesc": "{name} was skipped (already checked in today, cooling down, or sign-in expired)",
   "trae.page.accounts.alreadyCheckedToday": "Already checked in today",
   "trae.page.accounts.checkinFailed": "Check-in failed",
   "trae.page.accounts.checkinFailedDesc": "{name}: {reason}",
@@ -126,14 +125,13 @@ export const en = {
   // P4 toolbar: sort / group options (driven by `availableSorts` / `availableGroups` data; no fake options)
   "trae.page.accounts.toolbar.sort.priority": "Credit priority",
   "trae.page.accounts.toolbar.sort.name": "Name",
-  "trae.page.accounts.toolbar.sort.expiry": "Credential expiry",
   "trae.page.accounts.toolbar.group.none": "No grouping",
   "trae.page.accounts.toolbar.group.program": "By program",
   "trae.page.accounts.toolbar.group.status": "By status",
   "trae.page.accounts.toolbar.group.group": "By custom group",
   "trae.page.accounts.toolbar.statusBucket.normal": "Normal",
   "trae.page.accounts.toolbar.statusBucket.notCheckedIn": "Not checked in today",
-  "trae.page.accounts.toolbar.statusBucket.expired": "Credentials expired",
+  "trae.page.accounts.toolbar.statusBucket.expired": "Sign-in expired",
   "trae.page.accounts.toolbar.statusBucket.needsRelogin": "Needs re-login",
   "trae.page.accounts.toolbar.statusBucket.cooling": "Cooling down",
   "trae.page.accounts.toolbar.programBucket.unbound": "Not signed in to any program slot",
@@ -144,7 +142,6 @@ export const en = {
   "trae.page.accounts.table.credits": "Credits",
   // 2026-10-26: `table.expiry` removed — the expiry now rides under the credits cell
   // (same shape as WorkBuddy's table).
-  "trae.page.accounts.table.credential": "Credential",
   "trae.page.accounts.table.programs": "Programs",
   // 2026-10-27: `table.current` removed — the table now uses the card's
   // `trae.comp.card.currentLogin` badge so both views share wording and background.
@@ -159,7 +156,7 @@ export const en = {
   "trae.page.accounts.resultSkipped": "Checked in",
   "trae.page.accounts.resultSuccess": "Succeeded",
   "trae.page.accounts.resultFailed": "Failed",
-  "trae.page.accounts.resultEmpty": "No account needed a check-in this round (already checked in today, cooling down, or credentials expired).",
+  "trae.page.accounts.resultEmpty": "No account needed a check-in this round (already checked in today, cooling down, or sign-in expired).",
 
   // 2026-10-10: the "last check-in card" keys were deleted along with that card.
   // Batch check-in results are shown inline by the shared `CheckinResultBar` instead.
@@ -168,7 +165,7 @@ export const en = {
   "trae.page.accounts.accountAdded": "Account added",
   "trae.page.accounts.accountAddedNoSnapshot":
     "This machine has no client login state for this account yet. Click Switch to try rebuilding it from existing local authorization (experimental). If it fails, follow the message to authorize again or sign in through the client.",
-  "trae.page.accounts.autoRenewSuffix": " · auto-renew supported",
+  "trae.page.accounts.autoRenewSuffix": " · auto-renews",
   "trae.page.accounts.exportedCount": "Exported {count} accounts",
   "trae.page.accounts.importDone": "Import finished",
   "trae.page.accounts.importSummary": "Added {added} · overwritten {overwritten} · skipped {skipped}",
@@ -187,7 +184,7 @@ export const en = {
   // ---- Add account by pasting JWT ----
   "trae.page.accounts.addDialogTitle": "Add account by pasting JWT",
   "trae.page.accounts.addDialogDesc": "A fallback for when web sign-in is unavailable. Paste the `Cloud-IDE-JWT …` token (grab it from the proxy log or the plaintext storage of older clients). If the name is left empty, the account is named after the UID suffix.",
-  "trae.page.accounts.addDialogNote": "Note: accounts added this way have no refresh_token, so the JWT must be pasted again once it expires; accounts added via web sign-in renew automatically.",
+  "trae.page.accounts.addDialogNote": "Note: accounts added this way cannot renew automatically and must be pasted again after sign-in expires; accounts added via web sign-in renew automatically.",
   "trae.page.accounts.addDialogName": "Account name (optional)",
   "trae.page.accounts.addDialogNamePlaceholder": "e.g. Main account",
   "trae.page.accounts.addDialogGroup": "Group (optional)",
@@ -270,19 +267,19 @@ export const en = {
   "trae.page.settings.checkinTimesLabel": "Trigger times",
   "trae.page.settings.checkinTimesDesc": "Run one check-in round at each of these times (HH:MM, minute precision, several allowed). Enable the switch above first; to run a round by hand use the refresh button in the accounts page toolbar.",
   "trae.page.settings.autoCheckinSaveFailed": "Failed to save auto check-in settings",
-  "trae.page.settings.jwtRefreshGroup": "Auto-refresh JWT",
+  "trae.page.settings.jwtRefreshGroup": "Auto-renew sign-in",
   "trae.page.settings.jwtRefreshEnable": "Enable auto-renewal",
-  "trae.page.settings.jwtRefreshDesc": "Once a JWT has under 24 hours left, exchange the account's refresh_token for a new one automatically. The background scheduler does this at the times below and catches up on launch. Only accounts added via web sign-in have a refresh_token. On by default; turn it off and the only way left is the manual \"Refresh JWT\" item in the account card menu.",
+  "trae.page.settings.jwtRefreshDesc": "Renews sign-in automatically once under 24 hours remain. The background scheduler runs at the times below and catches up on launch. Only accounts added via web sign-in can auto-renew. On by default; when off, an expired sign-in must be re-authenticated.",
   "trae.page.settings.jwtRefreshTimesLabel": "Check times",
   "trae.page.settings.jwtRefreshTimesDesc": "Run one check at each of these times (HH:MM, minute precision, several allowed). Only accounts close to expiry are contacted; the rest are skipped.",
-  "trae.page.settings.jwtRefreshSaveFailed": "Failed to save JWT renewal settings",
+  "trae.page.settings.jwtRefreshSaveFailed": "Failed to save auto-renewal settings",
 
   // ---- Check-in policy ----
   "trae.page.settings.checkinGroup": "Check-in policy",
   "trae.page.settings.skipCheckedLabel": "Skip accounts already checked in today",
   "trae.page.settings.skipCheckedDesc": "Avoids duplicate claim requests for the same account, cutting quota waste and risk-control exposure.",
   "trae.page.settings.skipExpiredLabel": "Skip accounts with an expired JWT",
-  "trae.page.settings.skipExpiredDesc": "Invalid credentials always return 401; skipping them keeps the account out of permanent cooldown.",
+  "trae.page.settings.skipExpiredDesc": "An expired sign-in always returns 401; skipping keeps the account out of permanent cooldown.",
   "trae.page.settings.retryLabel": "Network failure retries",
   "trae.page.settings.retryDesc": "Only network-level errors are retried; business failures (such as quota limits) are not.",
   "trae.page.settings.logRetentionGroup": "Log retention",

@@ -3,7 +3,7 @@
  *
  * ## 为什么单独一层
  *
- * 五列（账号 / 状态 / 积分 / 凭据 / 程序位）里没有一列持有状态：全部是
+ * 四列（账号 / 状态 / 积分 / 程序位）里没有一列持有状态：全部是
  * 「账号行 + 页面已有回调」的投影。留在页面里时，它夹在数据编排与 JSX 之间，
  * 读任何一段都得先跨过 160 行单元格。
  *
@@ -27,7 +27,6 @@ import { AccountsTableAvatar } from "@/components/account-list-parts";
 import { Badge } from "@/components/ui/badge";
 import {
   ACCOUNT_CHIP_CLASS,
-  CredentialExpiryMeta,
   ProgramSlotChip,
   creditMetricTip,
   drawerTabOpenAria,
@@ -195,21 +194,6 @@ export function qoderAccountColumns({
           </button>
         );
       },
-    },
-    /* ★ 2026-10-27（T05）：补「凭据」列 —— `expiresAt` 已由 core 的 `normalize_expiry_ms`
-       归一成 Unix 毫秒，「T02 完成后接真实到期信息」的前提已成立。
-       单元格复用卡片导出的 `CredentialExpiryMeta`（同一份日期格式与缺值分支）；
-       `showRefreshToken={false}` 与 Trae 同理由：Qoder 只有 `hasRefreshToken`，没有其到期时间。 */
-    {
-      key: "credential",
-      header: t("qoder.page.accounts.table.credential"),
-      render: (account) => (
-        <CredentialExpiryMeta
-          account={{ expiresAt: account.expiresAt }}
-          showRefreshToken={false}
-          layout="column"
-        />
-      ),
     },
     /* ★ 2026-10-28（用户要求）：删除「来源」与「备注」两列 —— 来源只保留在详情抽屉
        （同一信息在列表里是重复列）；备注已上移到「账号」列的身份行。 */

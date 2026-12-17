@@ -501,7 +501,6 @@ export const zh = {
   "shared.cardMenu.refresh.credits": "刷新积分",
   "shared.cardMenu.refresh.travel": "刷新旅行状态",
   "shared.cardMenu.refresh.checkin": "刷新签到状态",
-  "shared.cardMenu.refresh.credential": "刷新凭据状态",
   "shared.cardMenu.accountGroup": "账号",
   // ★ 2026-10-26：切换账号 = 详情抽屉底部的向导入口（同一个 action）。
   "shared.cardMenu.switchAccount": "切换账号",
@@ -510,7 +509,6 @@ export const zh = {
   "shared.cardMenu.refresh.creditsHint": "向上游查询剩余积分与到期时间（最慢，可能被限流）",
   "shared.cardMenu.refresh.travelHint": "向上游查询旅行 / 加速器状态（是否在途、到达时刻、奖励积分）",
   "shared.cardMenu.refresh.checkinHint": "重读今天这个账号的签到结果（本地）",
-  "shared.cardMenu.refresh.credentialHint": "重读本机登录凭据的有效期（刷新所有账号）",
   // ★ 2026-10-26：成长任务摘要作为刷新组的第四项（仅 WB·CN）—— 与前三项一样只读重扫，不执行任务。
   // 批量条与单账号菜单共用这一项（同一个 `RefreshTasksItem`），文案只有这一处。
   "shared.cardMenu.refresh.tasks": "刷新任务",
@@ -521,14 +519,12 @@ export const zh = {
   // 同一作用域内才不重复），理由见 `account-more-menu.tsx` 的刷新组注释。
   // ★ 2026-10-23：原「刷新 Token（续期凭据）」改为「续期凭据」—— 凭据含义的 Token
   // 一律改用中文「凭据」，与用量额度的「今日 Token」区分（用户要求，下同）。
-  "shared.cardMenu.refreshToken": "续期凭据",
-  "shared.cardMenu.refreshTokenHint": "用 refresh_token 续期登录凭据（写操作）；凭据失效时会提示重新登录",
   "shared.cardMenu.export": "导出账号",
   "shared.cardMenu.note": "备注与登录态在账号详情里（点卡片打开）",
   "shared.cardMenu.checkedToday": "今日已签到",
   "shared.cardMenu.checkedTodayHint": "今天已经签过，无需重复",
   "shared.cardMenu.needLogin": "需先登录",
-  "shared.cardMenu.needLoginHint": "凭据已失效，先重新登录才能签到",
+  "shared.cardMenu.needLoginHint": "登录已失效，先重新登录才能签到",
   "shared.cardMenu.busy": "刷新中…",
   "shared.cardMenu.done": "已更新",
   "shared.cardMenu.checkinDone": "今日已签到",
@@ -553,12 +549,11 @@ export const zh = {
   "shared.refreshPart.travel": "旅行状态已刷新",
   "shared.refreshPart.tokens": "今日 Token 已刷新",
   "shared.refreshPart.checkin": "签到状态已刷新",
-  "shared.refreshPart.credential": "凭据状态已刷新",
   "shared.refreshPart.fail": "刷新失败",
   // 详情抽屉顶部的四个指标块（文本在页面侧格式化，这里只提供标签与固定短语）。
   "shared.stat.credits": "积分",
   "shared.stat.checkin": "今日签到",
-  "shared.stat.credential": "凭据",
+  "shared.stat.credential": "登录状态",
   // ★ 2026-10-23：指标块由「积分 / 今日 Token / 签到 / 凭据」改为「积分 / 签到 / 任务 / 凭据」，
   // 与下面的页签一一对应（用户要求「对齐下面的页面」）。
   // ★ 2026-10-29（用户要求）：概览里的「今日 Token」行也一并移除，账号页不再展示该数字
@@ -577,15 +572,13 @@ export const zh = {
   "shared.stat.checkinUnreadable": "读不到",
   "shared.stat.checkinUnavailable": "本区域未开放",
   "shared.stat.checkinFromLedger": "按本地台账（刷新签到状态可向上游确认）",
-  "shared.stat.credentialOk": "有效",
-  "shared.stat.credentialExpired": "已过期",
-  "shared.stat.credentialRelogin": "需重登",
+  "shared.stat.credentialExpired": "登录已过期",
+  "shared.stat.credentialRelogin": "需重新登录",
   /* ★ 2026-10-26（用户要求）：「可正常使用」不携带信息 ⇒ 凭据有效时改报**具体到期时刻**
      （WB 侧 `expiresAt`）；没有到期时间才退回「长期有效」。
      ★ 2026-10-29：Qoder 侧也已改为到期时刻（与 WB / Trae 同口径，缺值不写副行），
      因此 `shared.stat.credentialOkSub`（「可正常使用」）已删除。 */
-  "shared.stat.credentialValidUntil": "有效至 {date}",
-  "shared.stat.credentialBadSub": "先重新登录",
+  "shared.stat.credentialBadSub": "请重新登录",
   "shared.stat.noExpiring": "无临期积分",
   /* `shared.stat.expiringSoon`（「{n} 积分 {d} 天内到期」）已删除（2026-10-23）：
      抽屉临期文案改用与卡片同源的 `nextExpiryLabel`，不再需要这句话。 */
@@ -606,7 +599,6 @@ export const zh = {
   "shared.drawer.tab.overview": "概览",
   "shared.drawer.tab.credits": "积分",
   "shared.drawer.tab.checkin": "签到",
-  "shared.drawer.tab.credential": "凭据",
   "shared.drawer.tab.snapshot": "快照",
   "shared.drawer.tab.tasks": "任务",
   // 成长任务中心（仅 WB·CN）：抽屉里的「任务」页签。
@@ -704,14 +696,12 @@ export const zh = {
   // 操作区：抽屉里只留「凭据」页签的两枚动作。
   // ★ 2026-10-23：「导出」「切换权限诊断」已移除（见 `account-detail-drawer.tsx` 文件头）。
   // ★ 2026-10-23：「刷新 Token」→「续期凭据」；「刷新凭证状态」→「刷新凭据状态」（统一用「凭据」）。
-  "shared.drawer.actions.refresh": "续期凭据",
-  "shared.drawer.actions.refreshStatus": "刷新凭据状态",
   // ★ 2026-10-26：抽屉页签标题行 ⟳ 的 tooltip。此前直接借了页签名（`tab.credits` / `tab.checkin`）
   // 当 aria-label/title，悬停提示变成「积分」「签到」—— 只说了这块叫什么，没说点了会做什么。
   "shared.drawer.actions.refreshCredits": "刷新积分",
   "shared.drawer.actions.refreshCheckin": "刷新签到状态",
   // 凭据不可用时的说明（原型 `.proto-note` :3526）—— 过期 / 需重登不给签到入口。
-  "shared.drawer.actions.credentialNote": "凭据已过期或需重新登录，不提供签到入口，请先处理凭据。",
+  "shared.drawer.actions.credentialNote": "登录已失效，请重新登录后再签到。",
   // 签到历史（近 7 天）：日期 / 结果 / 获得积分（原型 checkinHistoryHtml :3428-3439）。
   // ⚠️ 获得积分取自**积分统计的签到事件**（账号 + 日期）；取不到时渲染「—」，绝不臆造固定奖励。
   "shared.drawer.checkin.historyTitle": "签到历史（近 7 天）",
@@ -737,7 +727,6 @@ export const zh = {
   // 写操作：续期凭据，与只读刷新分开放（混在一起会让人以为点「刷新」就会续期）。
   // ★ 2026-10-23：原「刷新 Token（续期凭据）」改为「续期凭据」。
   // ★ 2026-10-26：它已从刷新下拉挪到**下拉外部**的按钮行（签到 / 完成任务同排）。
-  "shared.batch.refreshToken": "续期凭据",
   // 成长任务摘要刷新（仅 WorkBuddy 国内版注入）：对**所选账号逐个**强制重扫，
   // 不用全量扫描 —— 全量会越界更新未勾选账号的标签。
   // ★ 2026-10-26：文案统一由 `shared.cardMenu.refresh.tasks`（「刷新任务」）提供 ——

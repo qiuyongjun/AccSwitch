@@ -112,18 +112,18 @@ export function matchesAccountQuery(searchText: string, query: string): boolean;
 |:---|:---|:---|:---|:---|
 | `priority`（**默认**） | **积分优先级**：最急一批积分的到期时刻**升序** → 同到期按金额**降序**；**没有未来到期批次**（凭据失败 / 积分用完 / 全部过期）的账号**沉底** | ✓ | ✓ | ✓ |
 | `name` | 展示名（数字感知、忽略大小写） | ✓ | ✓ | ✓ |
-| `expiry` | **凭据到期**（`expiresAt` / JWT `exp`）**升序**，缺值沉底 | ✓ | ✓ | ✓（2026-10-28 新增） |
 
-> ★ **2026-10-28（本轮统一，用户拍板）**：三处改动 —— ① 三个平台默认排序统一为 `priority`；
-> ② `expiry` 一律读**凭据到期**（原 WB 就是；Trae 原读 `creditsExpireAt`（积分到期），Qoder 无此项），
-> 与三页的「凭据」列 / 抽屉「凭据」页签同口径；积分到期由 `priority` 承担，两者是两根不同的轴
-> （「先用哪个号」vs「哪个号快失效」）；③ Trae 的 `priority` 补上「无可用积分即沉底」
-> （`creditsExpireAt` 是 Unix 秒、可能落在过去，此前会把已过期的号排在最前）。
+> ★ **2026-12-17（D64）**：`expiry`（凭据到期）排序已删除，三平台只保留
+> `priority` / `name`。凭据到期不再向用户展示，`AccountSortKey` 不再含 `expiry`；
+> 下方 2026-10-28 关于 `expiry` 的历史说明已被本条覆盖。
+
+> ★ **2026-10-28（历史，已被 D64 覆盖）**：三个平台默认排序统一为 `priority`；
+> Trae 的 `priority` 补上「无可用积分即沉底」（`creditsExpireAt` 是 Unix 秒、可能落在过去）。
 > Qoder 的 `priority` 同时从「余额降序」改为与 WB 同义的「最急到期优先、同到期余额降序」，
 > 并新增 `expiry`。分组桶的顺序另见 §1.6 / §1.13。
 >
 > ★ **同日后续（用户要求）**：**移除 `recent` 排序** —— WB 的「最近使用」与 Qoder 的「最近更新」
-> 一并删除，`AccountSortKey` 不再含该键。三平台排序键统一为 `priority` / `name` / `expiry`。
+> 一并删除，`AccountSortKey` 不再含该键。三平台排序键为 `priority` / `name`（`expiry` 已于 2026-12-17 随凭据展示移除）。
 > `lastUsedAt` 仍由后端记录，但前端既不排序也不展示。
 >
 > **✅ 已决策 #3（2026-10-04；WB 部分 2026-10-10 反转、2026-10-28 随选项删除而复原）**：初版因
@@ -234,29 +234,18 @@ export interface AccountColumn<T> {
 }
 ```
 
-**WB 列**：账号（头像+名+脱敏邮箱+当前登录/使用中徽标）/ 状态 / 积分 / 凭据 / 程序位（只读徽标）。
+**WB 列**：账号（头像+名+脱敏邮箱+当前登录/使用中徽标）/ 状态 / 积分 / 程序位（只读徽标）。
 > ★ 2026-10-23：列表与卡片同契约 —— 「状态」列复用卡片的互斥状态 / 成长任务 / 旅行徽章；
 > 「积分」列 = `当前/总额` + `最近到期` + `优先`（与卡片指标行同一份 `creditMetricValues` 与
 > `nextExpiryLabel`；「最近到期」只报最急一批的金额与**到期日 + 时分**，更远批次在 tooltip）；
 > 账号格的当前徽标复用卡片文案 `card.currentLogin`（「当前登录」）。
 > 「今日 Token」列随卡片指标行瘦身一并移除（其正式界面是用量统计页；★ 2026-10-29 起详情抽屉也不再展示它）。
-> ★ 2026-10-26：「到期」列曾被移除（当时理由是「卡片从不显示凭证到期」）。同日卡片在
-> 指标行下方补了 `凭证到期 … · 刷新令牌到期 …`，该前提不再成立 ⇒ 表格补回一列，列头用
-> 「凭据」（与 `shared.stat.credential` / 抽屉页签同一措辞），两行分别给凭证到期与刷新令牌到期。
-> 单元格复用卡片导出的 `CredentialExpiryMeta`（`layout="column"`）：日期格式与
-> 「有值 / 需重登 / 未知」三分支只有一份实现，两处不可能漂移。理由是纯文本、无 `onClick`，
-> 不占用行可点区预算。排序项 `expiry` 不受影响（仍在详情抽屉与排序里）。
-**Trae 列**：账号 / 状态 / 积分（主行 `剩余/总量` + 副行最急一批到期）/ 凭据 / 程序位（只读徽标）。**无「今日 Token」**（Trae 无该口径 —— 与 `traeStats` 的既有说明一致）。
-> ★ 2026-10-26（跨作用域复刻）：Trae 表格按 WB 重排 —— ① 补「凭据」列，但**只给凭据到期**
-> （`TraeAccount` 只有 `hasRefreshToken`，没有刷新令牌的到期时间；用「有」冒充「到期日」会造出
-> 一行答非所问的信息），单元格复用 `CredentialExpiryMeta`（`showRefreshToken={false}`）；
-> ② **删掉独立的「到期」列**，改由积分列的副行承担（WB 同一形态）。
-> ⚠️ Trae 的 `jwtExpTimestamp` 是 **Unix 秒**（后端 `trae/jwt.rs:20`），换算必须过
-> `traeJwtExpiryMs`（卡片与表格两处共用）；积分总量过 `traeCreditTotal`。
-> **Qoder「凭据」列**（2026-10-27，T05 / T02 完成后启用）：`expiresAt` 已由 core 的
-> `normalize_expiry_ms` 从数据层归一成 Unix 毫秒 ⇒ 卡片与列表都复用 `CredentialExpiryMeta`
-> 展示凭据到期（列表 `layout="column"`，`showRefreshToken={false}` —— Qoder 无刷新令牌到期），
-> 抽屉「凭据」页签同样展示。卡片指标行仍只放**额度**到期，两条字段不要混用。
+> ★ **2026-12-17（D64）**：凭据到期行/列与 `CredentialExpiryMeta` 已删除，表格不再有「凭据」列；
+> 上方 2026-10-26「补回凭据列」描述已被覆盖。正常账号不展示任何凭据信息，失效账号只在状态列提示。
+**Trae 列**：账号 / 状态 / 积分（主行 `剩余/总量` + 副行最急一批到期）/ 程序位（只读徽标）。**无「今日 Token」**（Trae 无该口径 —— 与 `traeStats` 的既有说明一致）。
+> ★ **2026-12-17（D64）**：Trae 与 Qoder 的「凭据」列、卡片「凭据到期」行与抽屉「凭据」页签
+> 均已移除（`CredentialExpiryMeta` / `traeJwtExpiryMs` 不再用于展示）。Trae / Qoder 表格只保留
+> 账号 / 状态 / 积分 / 程序位；卡面与列表只展示额度到期，不展示凭据到期。
 > ★ 2026-10-27（用户要求「列表与卡片的标签一致」）：① 账号格徽标改用卡片同一枚
 > `trae.comp.card.currentLogin`（「当前登录」+ `info` primary 底），此前写「当前」+ secondary；
 > ② 积分明细先过 `traeCreditPackages`（`get_trae_credits.packages[uid]` 优先、回落账号快照）
@@ -875,7 +864,7 @@ graph TD
 `extraActions`，业务判定留在页面。
 
 **④ 批量与单账号共用动作定义，批量执行走固定并发池。**
-批量「刷新」是**只读下拉**（积分 / 签到 / 凭证），「续期凭据」是下拉外的写操作；
+批量「刷新」是**只读下拉**（积分 / 签到）；续期/刷新凭据入口已于 2026-12-17（D64）移除，写操作只有签到 / 完成任务 / 导出 / 删除；
 逐账号任务走 `mapWithConcurrency`（并发 3、间隔 150ms）并接进度与**协作式取消**。
 结果分四档：成功 / 已签或未开放（跳过）/ 失败 / **未处理**（取消后未发出）；
 重试名单只含失败 + 未处理，重复续期与未开放通道不重试。
@@ -919,11 +908,8 @@ Qoder 此前默认 `name`。`priority` 在三个平台是同一句话：**最急
   网页会话通道，未读取时只用套餐刷新时刻；读到后列表按新信息重排。`remaining` 为 0 或
   两者都未知 ⇒ 沉底。
 
-**② `expiry` 一律 = 凭据到期。**
-WB `expiresAt`；Trae `jwtExpTimestamp`（过 `traeJwtExpiryMs`）；Qoder `expiresAt`
-（2026-10-28 新增该项）。与三页的「凭据」列、抽屉「凭据」页签同口径。Trae 此前读的是
-**积分到期**（`creditsExpireAt`）—— 同一枚下拉在两页回答两个问题，是本轮消灭的主要歧义。
-缺值一律沉底（比较器**显式判相等**，避免 `Infinity - Infinity = NaN`）。
+**② `expiry` 排序已于 2026-12-17（D64）删除。**
+三平台只保留 `priority` / `name`；凭据到期不再展示，`AccountSortKey` 不含 `expiry`。
 
 **③ 桶的固定顺序（`bucketCompare`）。**
 `groupAccounts` 原按「首次出现」排桶 ⇒ 换个排序键组标题就换位置。新增可选
@@ -932,9 +918,9 @@ WB `expiresAt`；Trae `jwtExpTimestamp`（过 `traeJwtExpiryMs`）；Qoder `expi
 未分组永远最后。**状态集本身不统一**（决策 #8 不变）。
 
 **④ 词条对齐。**
-`sort.expiry` = 「凭据到期」；`group.group` = 「按自定义组」（Qoder 原「按分组」）；
+`group.group` = 「按自定义组」（Qoder 原「按分组」）；`sort.expiry` 条目已随 D64 删除；
 `group.program` = 「按程序位」；`programBucket.unbound` / `.none` = 「未登录任何程序位」；
-状态桶「凭据已过期」（与卡片徽章同措辞）。
+状态桶「登录已过期」（与卡片徽章同措辞，D64 起不用「凭据」字眼）。
 
 **⑤ 同日移除 `recent` 排序（用户要求）。**
 WB「最近使用」、Qoder「最近更新」两项删除，`AccountSortKey` 同步删掉该键；

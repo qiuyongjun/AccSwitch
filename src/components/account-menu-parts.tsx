@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Check, KeyRound, Loader2, PlaneTakeoff, type LucideIcon } from "lucide-react";
+import { Check, Loader2, PlaneTakeoff, type LucideIcon } from "lucide-react";
 
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { ACCOUNT_REFRESH_KINDS, REFRESH_DONE_MS, type AccountRefreshKind } from "@/lib/account-refresh";
@@ -113,7 +113,6 @@ const REFRESH_ITEMS = [
      「这一项刷的是哪层数据」，签到项此前用 `Sparkles`（与成长任务的自动完成同形）⇒
      读者会以为它是「智能/自动」类动作，而不是「重读签到状态」。 */
   { kind: "checkin", icon: CheckinIcon, labelKey: "shared.cardMenu.refresh.checkin", hintKey: "shared.cardMenu.refresh.checkinHint" },
-  { kind: "credential", icon: KeyRound, labelKey: "shared.cardMenu.refresh.credential", hintKey: "shared.cardMenu.refresh.credentialHint" },
 ] as const satisfies ReadonlyArray<{
   kind: AccountRefreshKind;
   icon: LucideIcon;

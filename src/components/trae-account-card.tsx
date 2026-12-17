@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { DrawerTab } from "@/lib/drawer-tab-preference";
-import { CircleCheck, CircleSlash, Coins, Ellipsis, KeyRound, Loader2, RefreshCw, Save, Trash2 } from "lucide-react";
+import { CircleCheck, CircleSlash, Coins, Ellipsis, Loader2, RefreshCw, Save, Trash2 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,7 +13,6 @@ import { shouldOpenAccountDetail } from "@/lib/account-open-guard";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   AVATAR_TEXT_CLASS,
-  CredentialExpiryMeta,
   PROGRAM_SLOT_BUTTON_CLASS,
   PROGRAM_SLOT_UNAVAILABLE_CLASS,
   ProgramSlotChip,
@@ -35,7 +34,6 @@ import { cn } from "@/lib/utils";
 import type {
   TraeAccount,
   TraeCreditPackage,
-  TraeJwtStatus,
   TraeProgramId,
   TraeRegionId,
   TraeVariantId,
@@ -93,40 +91,6 @@ export function traeCreditPackages(
   return overviewPackages?.[account.userId] ?? account.creditPackages ?? null;
 }
 
-/**
- * JWT 到期时刻（**毫秒**）—— 单位换算的**唯一入口**。
- *
- * ⚠️ `TraeAccount.jwtExpTimestamp` 是 **Unix 秒**，不是毫秒：后端 `trae/jwt.rs:20` 的
- * 字段注释写着「`exp` 的 Unix 秒时间戳」，同文件的 `exp_hours` 也是 `(exp - now) / 3600`
- * 用秒算的。直接把它当毫秒传给 `formatDate` 会渲染成 **1970**。
- *
- * 抽成函数而不是就地 `* 1000`：卡片与表格两处都要换算，散着写迟早有一处漏。
- */
-export function traeJwtExpiryMs(account: Pick<TraeAccount, "jwtExpTimestamp">): number | null {
-  return account.jwtExpTimestamp == null ? null : account.jwtExpTimestamp * 1000;
-}
-
-/**
- * JWT 状态 → **状态词**（与 WB / Qoder 同一套词表：有效 / 凭据已过期）。
- *
- * ★ 2026-10-29（用户要求与 WB / Qoder 统一）：不再输出「有效 13 天 / 临期 5.2 小时」。
- * 剩余时长不是状态 —— 三平台的状态词只有「有效 / 凭据已过期」，具体到期时刻由
- * 「凭据到期」行（`CredentialExpiryMeta`）与抽屉「凭据」页签如实给出。
- * `warn`（≤24h）与 `ok` 同词：到期时刻本身就在下一行，不重复倒计时。
- * `unknown`（解析不出 `exp`）保留单独说法 —— WB / Qoder 没有这一态，不能编「有效」。
- */
-export function jwtStatusText(status: TraeJwtStatus, t: Translate): string {
-  switch (status) {
-    case "ok":
-    case "warn":
-      return t("shared.stat.credentialOk");
-    case "expired":
-      return t("shared.stat.credentialExpired");
-    default:
-      return t("trae.comp.card.jwt.unparsable");
-  }
-}
-
 /** 冷却的 tooltip 文案（类型 · 解除时刻 · 原因）—— 卡片状态徽章与表格「冷却中」共用。 */
 export function traeCooldownTip(account: TraeAccount, t: Translate): string {
   return account.cooldownType
@@ -156,9 +120,8 @@ export type CheckinChipState = "checked" | "unchecked" | "unknown";
  * 凭据已过期 / 需重新登录(bad) → 今日未签到(warn) → 已签到(ok)   ＋  冷却中(warn)
  * ```
  *
- * ★ 2026-10-29（用户要求与 WB / Qoder 统一）：`有效 13 天` / `临期 5.2 小时` 标签
- * **已移除** —— 状态槽只放账号状态，JWT 到期时刻由卡片下方的「凭据到期」行与
- * 表格「凭据」列给出（与 WB / Qoder 同一口径）。
+ * ★ 2026-12-17（D64）：`有效 13 天` / `临期 5.2 小时` 与「凭据到期」行/列均已移除 ——
+ * 状态槽只放账号状态；正常账号不展示凭据信息，失效时提示需重新登录 / 登录已过期。
  *
  * ★ 2026-10-27（用户报障「今日未签到，卡片和列表标签不一致」）：表格此前另写一份 ——
  * 未签到是 secondary 灰、无图标，卡片是 warning 琥珀 + `CheckinIcon` ⇒ 同一状态两种画法。
@@ -205,7 +168,7 @@ export function TraeStatusChips({
     className?: string;
     content: ReactNode;
     tip?: string;
-    tab?: "credential" | "checkin";
+    tab?: "checkin";
   }) => {
     /* 先把「能点的话点是哪个页签」收进一个变量：`tab && onOpenTab` 在条件表达式里
        会把 `tab` 收窄到非 undefined，不必在下面各处重复判空。 */
@@ -290,7 +253,6 @@ export function TraeStatusChips({
               account.cooldownType === "SessionDead"
                 ? t("trae.comp.card.chip.needRelogin")
                 : t("trae.comp.card.chip.expired"),
-            tab: "credential",
           })
         : state === "checked"
           ? chip({
@@ -322,7 +284,6 @@ export function TraeStatusChips({
             variant: "warning",
             content: t("trae.comp.card.chip.cooling"),
             tip: traeCooldownTip(account, t) || undefined,
-            tab: "credential",
           })
         : null}
       {snapshotChip
@@ -330,7 +291,6 @@ export function TraeStatusChips({
             variant: snapshotChip.variant,
             content: snapshotChip.content,
             tip: snapshotChip.tip,
-            tab: "credential",
           })
         : null}
     </>
@@ -482,7 +442,6 @@ interface Props {
   /** 本平台真的能刷的项（见 `RefreshMenuGroup` 的注释）。 */
   refreshKinds?: readonly AccountRefreshKind[];
   onSaveLogin: (account: TraeAccount) => void;
-  onRefreshJwt: (account: TraeAccount) => void;
   onClearCooldown: (account: TraeAccount) => void;
   onDelete: (account: TraeAccount) => void;
   /** 是否被勾选（批量操作）。 */
@@ -536,7 +495,6 @@ export function TraeAccountCard({
   checkinState,
   refreshKinds,
   onSaveLogin,
-  onRefreshJwt,
   onClearCooldown,
   onDelete,
   selected = false,
@@ -554,7 +512,6 @@ export function TraeAccountCard({
     ? (busy.slice(switchKeyPrefix.length) as TraeVariantId)
     : null;
   const saving = busy === `save-${account.userId}`;
-  const refreshingJwt = busy === `jwt-${account.userId}`;
   /** 单账号刷新积分中（issue #44）—— 两个入口（积分提示行 / 菜单项）共用这一个忙标记。 */
   const refreshingCredits = busy === `credits-${account.userId}`;
   const thawing = busy === `thaw-${account.userId}`;
@@ -587,7 +544,7 @@ export function TraeAccountCard({
    * 已过期时不重复渲染 —— 第 2 槽此时已经是「凭据已过期」。
    *
    * ★ 2026-10-29（用户要求与 WB / Qoder 统一）：有效期标签**再次移出 chips 行**，
-   * 且不再显示剩余天数 —— JWT 到期时刻由下方「凭据到期」行承担（{@link CredentialExpiryMeta}，
+   * 且不再显示剩余天数；2026-12-17 起凭据到期行/列也已移除（D64）。
    * 与 WB / Qoder 同一条）。状态槽回到纯账号状态。
    *
    * ★ 2026-10-27（用户报障「今日未签到，卡片和列表标签不一致」）：渲染收进
@@ -980,11 +937,6 @@ export function TraeAccountCard({
         >
           <Save />{t("trae.comp.card.menu.save")}
         </DropdownMenuItem>
-        {account.hasRefreshToken && (
-          <DropdownMenuItem disabled={featuresDisabled || refreshingJwt} onSelect={() => onRefreshJwt(account)} title={t("trae.comp.card.action.refreshJwtTip")}>
-            <KeyRound />{t("trae.comp.card.menu.refreshJwt")}
-          </DropdownMenuItem>
-        )}
         {/* 「手动签到」与 WorkBuddy 卡片菜单同位（刷新之后、删除之前）。
             只在**未确认已签**时出现：已签到的账号再点一次只会被跳过策略拦下，
             摆一个点不动的入口比不摆更差；未知（还没查 / 读不到）仍保留入口 ——
@@ -1109,18 +1061,6 @@ export function TraeAccountCard({
             = 10px），不再塞进下面的 `<section>` —— 否则两行间距变成 section 自己的 0/6px，
             与 WB 卡片的节奏对不上。 */}
         {metricsRow}
-
-        {/* ★ 2026-10-26（与 WorkBuddy 同批）：凭据不在卡片别处展示 ⇒ 指标行下面单起一行
-            给出凭据到期。`showRefreshToken={false}` 是**诚实边界**：Trae 的账号模型只有
-            `hasRefreshToken`（有没有），**没有刷新令牌的到期时间** —— 用「有」冒充「到期日」
-            会造出一行看似完整、实则答非所问的信息。
-            ⚠️ `jwtExpTimestamp` 是 **Unix 秒**（后端 `trae/jwt.rs:20`），换算走 `traeJwtExpiryMs`；
-            JWT 不可解析时为 `null` ⇒ 落到「—」，不编时间。 */}
-        <CredentialExpiryMeta
-          account={{ expiresAt: traeJwtExpiryMs(account) }}
-          showRefreshToken={false}
-          className="text-[11.5px]"
-        />
 
         <section className="flex min-w-0 flex-1 flex-col">
           {/* 冷却 / 未查询提示：与 WorkBuddy 的积分错误行同形（同一图标位、同一配色语义）。 */}

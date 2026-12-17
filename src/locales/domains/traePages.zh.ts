@@ -50,7 +50,6 @@ export const zh = {
   // 自动补存：用户不需要知道「登录态快照」是什么，只在真的补存成功时轻提示一次。
   "trae.page.accounts.autosaveSaved": "已自动保存 {names} 的登录态",
   "trae.page.accounts.autosaveFailed": "登录态自动保存失败",
-  "trae.page.accounts.actionRefreshJwt": "刷新 JWT",
   "trae.page.accounts.actionThaw": "解除冷却",
   "trae.page.accounts.actionDelete": "删除账号",
   // P4：最小批量条的动作标签（走 actionDone / actionFailed 组合）。
@@ -59,7 +58,7 @@ export const zh = {
   // ★ 2026-10-26：页头「一键刷新」回执 —— 与 WB 同一句式（「已刷新 N 个账号：…」），
   //   只是项少三项（Trae 没有旅行 / 成长任务，Token 不进卡片）。
   "trae.page.accounts.quickRefreshDone": "已刷新 {n} 个账号",
-  "trae.page.accounts.quickRefreshScope": "积分 · 签到状态 · 凭据状态",
+  "trae.page.accounts.quickRefreshScope": "积分 · 签到状态",
   "trae.page.accounts.quickRefreshPartial": "已刷新 {n} 个账号，部分数据未更新",
   "trae.page.accounts.quickRefreshFail": "刷新失败",
   // 勾选批量刷新积分：逐账号结果（成功 / 失败）—— 部分失败时不中断整批。
@@ -93,7 +92,7 @@ export const zh = {
   // ---- 签到（全部 / 单个）----
   "trae.page.accounts.noNeedCheckin": "没有需要签到的账号",
   "trae.page.accounts.checkinNotRun": "未执行签到",
-  "trae.page.accounts.checkinSkippedDesc": "{name} 已被跳过（今日已签、冷却中或凭据过期）",
+  "trae.page.accounts.checkinSkippedDesc": "{name} 已被跳过（今日已签、冷却中或登录已过期）",
   "trae.page.accounts.alreadyCheckedToday": "今天已签到",
   "trae.page.accounts.checkinFailed": "签到失败",
   "trae.page.accounts.checkinFailedDesc": "{name}：{reason}",
@@ -144,14 +143,13 @@ export const zh = {
   // P4 工具栏：排序 / 分组选项（由 `availableSorts` / `availableGroups` 数据驱动，不摆假选项）
   "trae.page.accounts.toolbar.sort.priority": "积分优先级",
   "trae.page.accounts.toolbar.sort.name": "名称",
-  "trae.page.accounts.toolbar.sort.expiry": "凭据到期",
   "trae.page.accounts.toolbar.group.none": "不分组",
   "trae.page.accounts.toolbar.group.program": "按程序位",
   "trae.page.accounts.toolbar.group.status": "按状态",
   "trae.page.accounts.toolbar.group.group": "按自定义组",
   "trae.page.accounts.toolbar.statusBucket.normal": "正常",
   "trae.page.accounts.toolbar.statusBucket.notCheckedIn": "今日未签到",
-  "trae.page.accounts.toolbar.statusBucket.expired": "凭据已过期",
+  "trae.page.accounts.toolbar.statusBucket.expired": "登录已过期",
   "trae.page.accounts.toolbar.statusBucket.needsRelogin": "需重新登录",
   "trae.page.accounts.toolbar.statusBucket.cooling": "冷却中",
   "trae.page.accounts.toolbar.programBucket.unbound": "未登录任何程序位",
@@ -163,7 +161,6 @@ export const zh = {
   // ★ 2026-10-26：`table.expiry` 已删 —— 「到期」不再是独立列，改由积分列的副行承担
   //   （与 WB 表格同一形态；两列都写「到期」会让读者分不清是积分还是凭据到期）。
   // ★ 2026-10-26：与 WorkBuddy 同批补「凭据」列（凭据到期，不是左边「到期」列的积分包到期）。
-  "trae.page.accounts.table.credential": "凭据",
   "trae.page.accounts.table.programs": "程序位",
   // ★ 2026-10-27：`table.current`（「当前」）已删 —— 表格改用卡片同一枚
   //   `trae.comp.card.currentLogin`（「当前登录」），保持两种视图同一文案与同一底色。
@@ -180,7 +177,7 @@ export const zh = {
   "trae.page.accounts.resultSkipped": "已签到",
   "trae.page.accounts.resultSuccess": "成功",
   "trae.page.accounts.resultFailed": "失败",
-  "trae.page.accounts.resultEmpty": "本轮没有需要签到的账号（今日已签到、冷却中或凭据过期）。",
+  "trae.page.accounts.resultEmpty": "本轮没有需要签到的账号（今日已签到、冷却中或登录已过期）。",
 
   // ⚠️ 2026-10-10：原「上次签到卡」（`lastTitle` / `lastUnknownTime` / `lastNotToday` /
   //    `lastTruncated` / `lastCooldownDetail` / `lastCooldownItem` / `lastCooldownPermanent` /
@@ -192,7 +189,7 @@ export const zh = {
   // 账号授权与客户端登录态分开说明，缺失时优先尝试本机重建。
   "trae.page.accounts.accountAddedNoSnapshot":
     "本机还没有该账号的客户端登录态。点「切换」可尝试用本机已有授权重建（实验）；失败时请按提示重新授权或在客户端登录。",
-  "trae.page.accounts.autoRenewSuffix": " · 支持自动续期",
+  "trae.page.accounts.autoRenewSuffix": " · 自动续期",
   "trae.page.accounts.exportedCount": "已导出 {count} 个账号",
   "trae.page.accounts.importDone": "导入完成",
   "trae.page.accounts.importSummary": "新增 {added} · 覆盖 {overwritten} · 跳过 {skipped}",
@@ -212,7 +209,7 @@ export const zh = {
   // ---- 粘贴 JWT 添加账号 ----
   "trae.page.accounts.addDialogTitle": "粘贴 JWT 添加账号",
   "trae.page.accounts.addDialogDesc": "兜底方式，仅在无法使用网页登录时使用。填 `Cloud-IDE-JWT …` 令牌（可从代理日志或旧版客户端的明文存储中取得）。用户名留空时按 UID 尾部自动命名。",
-  "trae.page.accounts.addDialogNote": "注意：这种方式拿到的账号没有 refresh_token，JWT 过期后需要重新粘贴；网页登录的账号可以自动续期。",
+  "trae.page.accounts.addDialogNote": "注意：这种方式添加的账号无法自动续期，登录过期后需要重新粘贴；网页登录的账号会自动续期。",
   "trae.page.accounts.addDialogName": "账号名（可选）",
   "trae.page.accounts.addDialogNamePlaceholder": "例如 主号",
   "trae.page.accounts.addDialogGroup": "分组（可选）",
@@ -296,19 +293,19 @@ export const zh = {
   "trae.page.settings.checkinTimesLabel": "触发时间",
   "trae.page.settings.checkinTimesDesc": "每天在这些时点各签一轮（时:分，可精确到分钟，可多个）。需要先打开上面的开关；手动签一轮用账号页工具栏的刷新按钮。",
   "trae.page.settings.autoCheckinSaveFailed": "自动签到设置保存失败",
-  "trae.page.settings.jwtRefreshGroup": "自动刷新 JWT",
+  "trae.page.settings.jwtRefreshGroup": "自动续期",
   "trae.page.settings.jwtRefreshEnable": "启用自动续期",
-  "trae.page.settings.jwtRefreshDesc": "JWT 剩余不足 24 小时时，用该账号的 refresh_token 自动换一份新的。到点由后台调度器执行，应用启动时若还没续也会补一轮。只有网页登录的账号有 refresh_token；默认开启，关掉后只能到账号卡片菜单里手动「刷新 JWT」。",
+  "trae.page.settings.jwtRefreshDesc": "登录剩余不足 24 小时时自动续期，由后台调度器在下方时点执行，应用启动时也会补一轮。只有网页登录的账号可以自动续期；默认开启，关闭后登录过期需重新登录。",
   "trae.page.settings.jwtRefreshTimesLabel": "检查时间",
   "trae.page.settings.jwtRefreshTimesDesc": "每天在这些时点各检查一轮（时:分，可精确到分钟，可多个）。只对快过期的账号发请求，没到期的一律跳过。",
-  "trae.page.settings.jwtRefreshSaveFailed": "JWT 续期设置保存失败",
+  "trae.page.settings.jwtRefreshSaveFailed": "自动续期设置保存失败",
 
   // ---- 签到策略 ----
   "trae.page.settings.checkinGroup": "签到策略",
   "trae.page.settings.skipCheckedLabel": "跳过今日已签到账号",
   "trae.page.settings.skipCheckedDesc": "避免对同一账号重复请求 claim，减少配额浪费与风控暴露。",
   "trae.page.settings.skipExpiredLabel": "跳过 JWT 已过期账号",
-  "trae.page.settings.skipExpiredDesc": "失效凭据必然返回 401；跳过可避免把账号打入永久冷却。",
+  "trae.page.settings.skipExpiredDesc": "登录已失效的账号必然返回 401；跳过可避免把账号打入永久冷却。",
   "trae.page.settings.retryLabel": "网络失败重试次数",
   "trae.page.settings.retryDesc": "仅对网络层异常重试；业务失败（如额度限制）不会重试。",
   "trae.page.settings.logRetentionGroup": "日志保留",

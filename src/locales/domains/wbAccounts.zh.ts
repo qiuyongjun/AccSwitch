@@ -19,7 +19,7 @@ export const zh = {
   //   口径是**凭据类**（需重新登录 / 已过期）—— **不含**今日未签到与待领任务：
   //   那两类有一键按钮可以自动做完，不该变成页头上一个永远不归零的数字。
   //   这枚数字不点也不跳，判据必须挂在 `title` 上，否则用户只能猜「凭什么算需处理」。
-  "wbAccounts.page.accountsCountPendingHint": "「需处理」= 凭据需重新登录或已过期。今日未签到与待领任务可用上方一键按钮自动完成，不计入这里。",
+  "wbAccounts.page.accountsCountPendingHint": "「需处理」= 登录已失效或已过期。今日未签到与待领任务可用上方一键按钮自动完成，不计入这里。",
   "wbAccounts.page.regionSwitchAria": "切换国内版 / 国际版",
   "wbAccounts.page.subtitle": "分别管理国内版与国际版 {product} 账号、积分和签到状态，两版账号库互相隔离。",
   "wbAccounts.page.addTitle": "添加与迁移账号",
@@ -136,7 +136,7 @@ export const zh = {
   "wbAccounts.card.checkedInTip": "今日已签到",
   "wbAccounts.card.notCheckedInTip": "今日尚未签到",
   "wbAccounts.card.needRelogin": "需重新登录",
-  "wbAccounts.card.tokenExpired": "凭据已过期",
+  "wbAccounts.card.tokenExpired": "登录已过期",
   // 成长任务提示（每号基本只有一次机会，所以值得在卡片上占一枚 chip）。
   // 「可领」优先于「可自动」显示 —— 两者**互斥**，不会同时出现。
   // ★ 2026-10-23：新增「已领 x/y」「任务已完成」两态 —— 卡上没有标签时用户分不清
@@ -164,12 +164,8 @@ export const zh = {
   "wbAccounts.card.expiringTipLine": "{time} · {amount} 积分",
   "wbAccounts.card.expiringTipMore": "… 其余 {n} 批",
   // 指标行下面的凭据行（2026-10-26）：凭据 / 刷新令牌各自的到期时刻。
-  "wbAccounts.card.credentialExpiry": "凭据到期",
-  "wbAccounts.card.refreshTokenExpiry": "刷新令牌到期",
   // ★ 2026-10-26（用户反馈）：两项各补 tooltip —— 两个「到期」的后果不同：
   //   凭据到期只是续期，刷新令牌到期才必须重新登录；并列在卡片上时更需要分清。
-  "wbAccounts.card.credentialExpiryTip": "登录凭据的到期时间；到期后可凭刷新令牌续期",
-  "wbAccounts.card.refreshTokenExpiryTip": "刷新令牌用于续期登录凭据；到期后需要重新登录该账号",
   // 头部「当前登录」徽章（原型 `accountCard` :2502）：绑定任一程序位即为当前登录。
   "wbAccounts.card.currentLogin": "当前登录",
   // 卡片指标行（原型 `.acct-metrics` :2510）：`积分 1,240/2,000` · `今日 42.1K` · `2 分钟前`。
@@ -224,7 +220,6 @@ export const zh = {
   "wbAccounts.card.guideCliSetting": "未接入 CodeBuddy CLI，点击完成接入",
   // 可点标签的无障碍名（点击 = 打开详情抽屉的对应页签）。
   "wbAccounts.card.openCheckin": "查看 {name} 的签到详情",
-  "wbAccounts.card.openCredential": "查看 {name} 的凭据详情",
   "wbAccounts.card.openCredits": "查看 {name} 的积分详情",
   "wbAccounts.card.waitingCredits": "等待积分数据…",
   "wbAccounts.card.creditFailed": "积分查询失败",
@@ -250,13 +245,9 @@ export const zh = {
   "wbAccounts.detail.id": "账号 ID",
   // ★ 2026-10-23：原「Token 到期」改为「凭据到期」—— 凭据含义的 Token 一律改用中文，
   // 与用量额度的「今日 Token」区分（`shared.zh.ts` 同日条目同此约定）。
-  "wbAccounts.detail.tokenExpiry": "凭据到期",
-  "wbAccounts.detail.expired": "已过期",
   "wbAccounts.detail.checkedIn": "今日签到",
   /* ★ 2026-10-23：「凭据」页签改为展示凭据信息（状态 + 到期）⇒ 需要这两条。
      它们与上面的 `tokenExpiry` 同属于**凭据**，只是不在「概览」的账号信息里。 */
-  "wbAccounts.detail.refreshTokenExpiry": "刷新令牌到期",
-  "wbAccounts.detail.refreshedAt": "最近续期",
 
   // ---- 切换账号弹窗 ----
   "wbAccounts.dialog.switchTitle": "切换到「{name}」",
@@ -433,12 +424,8 @@ export const zh = {
   "wbAccounts.toast.checkedInToday": "今天已签到",
   "wbAccounts.toast.checkinFail": "签到失败",
   // ★ 2026-10-23：凭据含义的 Token 改用中文「凭据」；动作名已统一为「续期凭据」。
-  "wbAccounts.toast.tokenRefreshFail": "凭据续期失败",
-  "wbAccounts.toast.tokenRefreshed": "凭据已续期",
   // ★ 2026-12-05：当前登录账号的刷新权只归客户端（D57）。沿用「已续期」会把
   //   「什么都没做」报成成功，正是 12-04 那次误判的翻版。
-  "wbAccounts.toast.tokenClientOwnedAdopted": "当前登录账号由客户端保活，已同步客户端凭据",
-  "wbAccounts.toast.tokenClientOwnedNoChange": "当前登录账号由客户端保活，本次未联网刷新",
   "wbAccounts.toast.needRelogin": "需重新登录",
   "wbAccounts.toast.checkinBatchSuccess": "{n} 个签到成功",
   "wbAccounts.toast.checkinBatchAlready": "{n} 个已签到",
@@ -456,8 +443,8 @@ export const zh = {
   // ★ 2026-10-26（用户拍板）：范围 = **卡片上所有可见读数**（含凭据状态）。
   //   账号信息的刷新与顶栏 ⟳ 共用同一条命令，这是刻意的：卡片的「凭据到期」只有它能更新。
   //   今日 Token 不在范围内（卡片已不展示它）。
-  "wbAccounts.toast.quickRefreshScope": "已刷新 {n} 个账号：积分 · 旅行 · 签到状态 · 凭据状态 · 任务完成情况",
-  "wbAccounts.toast.quickRefreshScopeNoTasks": "已刷新 {n} 个账号：积分 · 旅行 · 签到状态 · 凭据状态",
+  "wbAccounts.toast.quickRefreshScope": "已刷新 {n} 个账号：积分 · 旅行 · 签到状态 · 任务完成情况",
+  "wbAccounts.toast.quickRefreshScopeNoTasks": "已刷新 {n} 个账号：积分 · 旅行 · 签到状态",
   "wbAccounts.toast.quickRefreshTasksFailed": "已刷新 {n} 个账号，但任务完成情况刷新失败",
   // ★ 2026-11-10：一键刷新按**层**判定，积分失败不再被报成「已完成」。
   "wbAccounts.toast.quickRefreshPartial": "已刷新 {n} 个账号，部分数据未更新",
@@ -465,7 +452,7 @@ export const zh = {
   "wbAccounts.toast.quickRefreshCreditsFailed": "{failed} 个账号积分读取失败",
   "wbAccounts.toast.quickRefreshTravelFailed": "{failed} 个账号旅行状态读取失败",
   "wbAccounts.toast.quickRefreshTasksPartFailed": "任务完成情况刷新失败",
-  "wbAccounts.toast.quickRefreshCredentialFailed": "凭据状态读取失败",
+  "wbAccounts.toast.quickRefreshMetaFailed": "账号信息读取失败",
   // ★ 2026-10-27：旅行层不再「读不到也报成功」。全部读不到时仍走这条（failed = n），
   //   已成功的项照常更新，提示语气降为 warning。
   "wbAccounts.toast.quickRefreshTravelPartial": "已刷新 {n} 个账号，但 {failed} 个旅行状态读取失败",
@@ -479,12 +466,6 @@ export const zh = {
   "wbAccounts.toast.batchGrowthDone": "成长任务状态已刷新",
   "wbAccounts.toast.batchGrowthFail": "成长任务状态刷新失败",
   "wbAccounts.toast.batchGrowthDesc": "已刷新 {n} 个所选账号，{failed} 个失败",
-  "wbAccounts.toast.batchTokenDone": "凭据续期完成",
-  "wbAccounts.toast.batchTokenFail": "凭据续期失败",
-  "wbAccounts.toast.batchTokenRenewed": "已续期 {n} 个",
-  "wbAccounts.toast.batchTokenClientOwned": "客户端保活 {n} 个",
-  "wbAccounts.toast.batchTokenRelogin": "需重新登录 {n} 个",
-  "wbAccounts.toast.batchTokenFailed": "续期失败 {n} 个",
   "wbAccounts.toast.completeSelectedNone": "所选账号都没有可完成的任务",
   "wbAccounts.toast.completeDone": "任务完成",
   "wbAccounts.toast.completeDoneFail": "任务完成失败",
@@ -525,7 +506,6 @@ export const zh = {
   // 壳的通用文案在 `shared.toolbar.*` / `shared.table.*`；这里只放 WB 的**选项与列头**。
   "wbAccounts.toolbar.sort.priority": "积分优先级",
   "wbAccounts.toolbar.sort.name": "名称",
-  "wbAccounts.toolbar.sort.expiry": "凭据到期",
   // 工具栏主操作（原型 `viewAccounts` :2428）：打开「添加账号」三选抽屉（原型 `drawerAdd()`）。
   "wbAccounts.toolbar.addAccount": "添加账号",
   "wbAccounts.toolbar.group.none": "不分组",
@@ -538,7 +518,7 @@ export const zh = {
   // 「按状态」分桶的状态集由本平台自备（决策 #8）。
   "wbAccounts.toolbar.statusBucket.normal": "正常",
   "wbAccounts.toolbar.statusBucket.notCheckedIn": "今日未签到",
-  "wbAccounts.toolbar.statusBucket.expired": "凭据已过期",
+  "wbAccounts.toolbar.statusBucket.expired": "登录已过期",
   "wbAccounts.toolbar.statusBucket.needsRelogin": "需重新登录",
   // 该账号未挂在任何程序位上时的桶名。
   "wbAccounts.toolbar.programBucket.unbound": "未登录任何程序位",
@@ -551,7 +531,6 @@ export const zh = {
   // ★ 2026-10-26：新增 `.credential` —— 卡片补了「凭据到期 · 刷新令牌到期」后，
   //   2026-10-23 删列的前提（卡片不显示凭据到期）不再成立，表格同批补回一列。
   //   列内两项文案复用卡片的 `card.credentialExpiry` / `card.refreshTokenExpiry`。
-  "wbAccounts.table.credential": "凭据",
   "wbAccounts.table.programs": "程序位",
 
   // =====================================================================

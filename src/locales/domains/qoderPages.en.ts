@@ -37,9 +37,9 @@ export const en = {
   "qoder.page.accounts.pat.cancel": "Cancel",
 
   // ---- Card / table / toolbar (slots of `accountCard` / `tableView` / `viewAccounts`) ----
-  "qoder.page.accounts.chip.ok": "Credential usable",
-  "qoder.page.accounts.chip.noCredential": "No usable credential",
-  "qoder.page.accounts.chip.unrecognized": "Credential unrecognized",
+  "qoder.page.accounts.chip.noCredential": "Not signed in",
+  "qoder.page.accounts.chip.unrecognized": "Sign-in state issue",
+  "qoder.page.accounts.chip.expired": "Sign-in expired",
   "qoder.page.accounts.chip.foreign": "Wrong realm",
   "qoder.page.accounts.chip.foreignTip":
     "This account's domain does not belong to the current realm (possibly imported by mistake)",
@@ -55,14 +55,14 @@ export const en = {
 
   "qoder.page.accounts.toolbar.sort.priority": "Credit priority",
   "qoder.page.accounts.toolbar.sort.name": "Name",
-  "qoder.page.accounts.toolbar.sort.expiry": "Credential expiry",
   "qoder.page.accounts.toolbar.group.none": "No grouping",
   "qoder.page.accounts.toolbar.group.status": "By status",
   "qoder.page.accounts.toolbar.statusBucket.normal": "Normal",
-  "qoder.page.accounts.toolbar.statusBucket.noCredential": "No usable credential",
-  "qoder.page.accounts.toolbar.statusBucket.unrecognized": "Credential unrecognized",
+  "qoder.page.accounts.toolbar.statusBucket.noCredential": "Not signed in",
+  "qoder.page.accounts.toolbar.statusBucket.unrecognized": "Sign-in state issue",
+  "qoder.page.accounts.toolbar.statusBucket.expired": "Sign-in expired",
   "qoder.page.accounts.quickRefreshDone": "Refreshed {n} account(s)",
-  "qoder.page.accounts.quickRefreshScope": "Credits · check-in status · credential status",
+  "qoder.page.accounts.quickRefreshScope": "Credits · check-in status",
   "qoder.page.accounts.quickRefreshPartial": "Refreshed {n} account(s); some data did not update",
   "qoder.page.accounts.quickRefreshFail": "Refresh failed",
 
@@ -70,7 +70,6 @@ export const en = {
   "qoder.page.accounts.table.status": "Status",
   // 2026-10-27 (T05): `expiresAt` is normalized to Unix ms by core, so the list gains a
   // Credential column (same header as WB / Trae; missing values render as "—").
-  "qoder.page.accounts.table.credential": "Credential",
   "qoder.page.accounts.table.programs": "Programs",
   // 2026-10-28: the Source and Remark columns are gone — source stays in the detail
   // drawer, and the remark now lives in the Account column's identity line.
@@ -87,13 +86,6 @@ export const en = {
   "qoder.page.accounts.drawer.source": "Source",
   "qoder.page.accounts.drawer.addedAt": "Added at",
   "qoder.page.accounts.drawer.updatedAt": "Last updated",
-  "qoder.page.accounts.drawer.credential": "Credential",
-  "qoder.page.accounts.drawer.accessToken": "Access token",
-  "qoder.page.accounts.drawer.refreshToken": "Refresh token",
-  "qoder.page.accounts.drawer.personalToken": "Personal token",
-  "qoder.page.accounts.drawer.present": "Present",
-  "qoder.page.accounts.drawer.absent": "Absent",
-  "qoder.page.accounts.drawer.expiresAt": "Credential expiry",
 
   // ---- Deletion (Qoder deletes **permanently**, no recycle bin ⇒ never claim "restorable") ----
   "qoder.page.accounts.removed": "Deleted {name}",
@@ -315,11 +307,6 @@ export const en = {
     "Upstream issued no check-in campaign (e.g. the account’s trial has ended); retrying will not help. Check the official client.",
   "qoder.page.accounts.checkin.resultOk": "{n} checked in",
   "qoder.page.accounts.checkin.resultFail": "{n} failed",
-  "qoder.page.accounts.refresh.done": "Token refreshed for {name}",
-  "qoder.page.accounts.refresh.batchDone": "Refreshed tokens for {n} accounts",
-  "qoder.page.accounts.refresh.syncFailed": "Renewal finished, but the UI sync failed",
-  "qoder.page.accounts.refresh.syncFailedDesc":
-    "The token was renewed, but the account list could not be re-read. Reload instead of renewing again.",
 
   "qoder.page.accounts.toolbar.group.source": "By source",
   "qoder.page.accounts.toolbar.group.checkin": "By check-in",
@@ -362,10 +349,9 @@ export const en = {
   "qoder.page.settings.schedule.checkinTimesLabel": "Check-in times",
   "qoder.page.settings.schedule.checkinTimesDesc":
     "One attempt at each time (local timezone); jitter is applied so it never lands on the same second as the official client.",
-  "qoder.page.settings.schedule.keepaliveGroup": "Token keep-alive",
-  "qoder.page.settings.schedule.keepaliveEnable": "Refresh the token automatically",
-  "qoder.page.settings.schedule.keepaliveDesc":
-    "Refreshes within 48 hours of expiry (on by default: a refresh token exists solely to be refreshed, and you handed it over at login). The window must be longer than the sweep interval (once a day by default); otherwise every sweep decides \"not yet\" and the account expires between sweeps.",
+  "qoder.page.settings.schedule.keepaliveGroup": "Session keep-alive",
+  "qoder.page.settings.schedule.keepaliveEnable": "Renew automatically",
+  "qoder.page.settings.schedule.keepaliveDesc": "Renews automatically within 48 hours before sign-in expires (on by default). The window must be longer than the sweep interval (once a day by default); otherwise every sweep decides \"not yet\" and the account expires between sweeps.",
   "qoder.page.settings.schedule.keepaliveTimesLabel": "Keep-alive times",
   "qoder.page.settings.schedule.keepaliveTimesDesc": "Checks once at each of these times whether the token is close to expiry.",
   "qoder.page.settings.schedule.saveFailed": "Failed to save scheduled tasks",

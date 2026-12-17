@@ -152,10 +152,6 @@ export interface AccountWorkbenchProps<T> {
     refreshKinds?: readonly AccountRefreshKind[];
     refreshingKinds?: readonly AccountRefreshKind[];
     doneKinds?: readonly AccountRefreshKind[];
-    /** 批量续期凭据（写 refresh_token），渲染在刷新下拉**外部**（与签到 / 完成任务同排）。 */
-    onRefreshToken?: () => void;
-    refreshingToken?: boolean;
-    doneToken?: boolean;
     /** 批量重扫任务摘要（仅 WorkBuddy 国内版传入）：下拉里的「刷新任务」，与单账号菜单同一项。 */
     onRefreshTasks?: () => void;
     /** 批量完成成长任务（仅 WorkBuddy 国内版传入）。 */
@@ -314,9 +310,6 @@ export function AccountWorkbench<T>({
           refreshKinds={batch.refreshKinds}
           refreshingKinds={batch.refreshingKinds}
           doneKinds={batch.doneKinds}
-          onRefreshToken={batch.onRefreshToken}
-          refreshingToken={batch.refreshingToken}
-          doneToken={batch.doneToken}
           onRefreshTasks={batch.onRefreshTasks}
           onCompleteTasks={batch.onCompleteTasks}
           onExport={batch.onExport}

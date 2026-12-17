@@ -16,8 +16,8 @@
  * | 块 | WB / Trae | Qoder（本文件） |
  * |:--|:--|:--|
  * | header | 头像 + 昵称 + 备注（身份行）+ 「当前登录」徽章 | 同形（「当前登录」= 任一程序位 `currentUid` 命中本账号） |
- * | chips | 状态（+ WB 的任务、旅行） | 状态槽（凭据可用 / 凭据未识别 / 无可用凭据）+ 归属异常 |
- * | body | 指标行（积分 · 临期）+ 凭据到期行 + 凭据明细 | 指标行（**套餐 · 刷新 · 资源包** · 优先）+ 凭据到期（逐包明细只在详情抽屉） |
+ * | chips | 状态（+ WB 的任务、旅行） | 状态槽（仅失效时：未登录 / 登录状态异常）+ 归属异常 |
+ * | body | 指标行（积分 · 临期） | 指标行（**套餐 · 刷新 · 资源包** · 优先） |
  * | footer | 程序位行 + 更多菜单 | 同形（程序位状态**未取到时不渲染整行**，不摆一排灰胶囊） |
  *
  * ⚠️ 2026-10-26：上表按**实现**重写。原表写「chips 含使用中 N 工具 / 临期 / 优先」
@@ -27,9 +27,8 @@
  *
  * ## 三个刻意的取舍（都有出处）
  *
- * 1. **状态槽恒有一枚**（`凭据可用` / `凭据未识别` / `无可用凭据`）—— 与另两平台的
- *    状态槽同义（WB 的「已签到」/ Trae 的默认成功徽章都是恒有一枚）；「归属异常」
- *    是**正交**的独立徽章（正常时不渲染 —— 与 `travelChip` 的「默认态不渲染」同源）。
+ * 1. **状态槽只在失效或有状态时渲染**（需重新登录 / 登录已过期 / 未登录 / 登录状态异常）；
+ *    正常账号不渲染任何凭据徽标（2026-12-17 D64）。「归属异常」是**正交**的独立徽章。
  * 2. **程序位行只在拿到状态时渲染**：没数据不摆一排「未检测到」的灰胶囊。
  * 3. ★ **凭据到期已可渲染**（2026-10-27）：core 的 `account_view` 通过
  *    `normalize_expiry_ms` 把秒 / 毫秒统一成 Unix 毫秒（无效 ⇒ null），因此卡片、列表与
@@ -43,7 +42,6 @@ import { Ellipsis, FolderTree, Globe, Info, PackageSearch, StickyNote, Trash2 } 
 
 import {
   AVATAR_TEXT_CLASS,
-  CredentialExpiryMeta,
   PROGRAM_SLOT_BUTTON_CLASS,
   PROGRAM_SLOT_UNAVAILABLE_CLASS,
   ProgramSlotChip,
@@ -76,6 +74,7 @@ import { demoModeEnabled } from "@/lib/demo-mode";
 import { displayText } from "@/lib/display-text";
 import { formatDate } from "@/lib/format";
 import { useT, type Translate } from "@/lib/i18n";
+import { qoderCredentialNeedsRelogin } from "@/lib/qoder-credential";
 import { CheckinIcon } from "@/lib/semantic-icons";
 import { cn } from "@/lib/utils";
 import type { TranslationKey } from "@/locales/zh";
@@ -142,6 +141,20 @@ export type QoderCheckinDisplay =
  * ⚠️ `checkin` 的六态必须区分（见 {@link QoderCheckinDisplay}）：`unknown` 落回
  * 「凭据可用」而不是硬报「今日未签」—— 后者是**把未知说成已知**。
  */
+/**
+ * Qoder 登录态是否已失效、需要重新登录（`expiresAt` 已由 core 归一成 Unix 毫秒，
+ * `null` = 未知）。
+ *
+ * ⚠️ 只判「过期且无自动续期材料（刷新令牌 / PAT）」：带续期材料的过期账号由后端在
+ * 签到 / 状态查询时自动续期，不预判为需重新登录（见 `src/lib/qoder-credential.ts`）。
+ */
+export function qoderCredentialExpired(
+  account: Pick<QoderAccountView, "expiresAt" | "hasRefreshToken" | "hasPersonalToken">,
+  now = Date.now(),
+): boolean {
+  return qoderCredentialNeedsRelogin(account, now);
+}
+
 export function QoderStatusChips({
   account,
   checkin = "unknown",
@@ -193,7 +206,7 @@ export function QoderStatusChips({
     variant: "destructive" | "warning" | "success" | "outline";
     content: ReactNode;
     tip?: string;
-    tab?: "credential" | "checkin";
+    tab?: "checkin";
   }) => {
     /* 先把「能点的话点是哪个页签」收进一个变量：`tab && onOpenTab` 在条件表达式里
        会把 `tab` 收窄到非 undefined，不必在下面各处重复判空。 */
@@ -225,18 +238,24 @@ export function QoderStatusChips({
 
   /* 凭据三态不给 tip（与 WB 同口径：`需重新登录` / `凭据已过期` 的下一步已在字面上）：
      「无可用凭据」自明，「凭据未识别」的细节（为什么识别不了）在抽屉「凭据」页签。 */
+  /* 登录态只在失效时给提示（不可点 —— 凭据页签已移除，没有对应目的页）。 */
   if (!account.hasCredential) {
     return chip({
       variant: "destructive",
       content: t("qoder.page.accounts.chip.noCredential"),
-      tab: "credential",
     });
   }
   if (account.credential.unrecognized) {
     return chip({
       variant: "warning",
       content: t("qoder.page.accounts.chip.unrecognized"),
-      tab: "credential",
+    });
+  }
+  /* 过期是「无法自动处理」的失效态：必须在签到状态之前给出提示，否则普通签到徽章会盖掉它。 */
+  if (qoderCredentialExpired(account)) {
+    return chip({
+      variant: "destructive",
+      content: t("qoder.page.accounts.chip.expired"),
     });
   }
   /* ★ Qoder 的签到是**六态**（见 {@link QoderCheckinDisplay}）：窗口未开放 / 活动刷新中 /
@@ -307,9 +326,8 @@ export function QoderStatusChips({
       tab: "checkin",
     });
   }
-  /* 「凭据可用」= 一切正常，但仍**可点** → 凭据页签（与 WB / Trae 的凭据徽章同一角色：
-     健康态也是关于凭据的信息，点进去看的是同一份明细）。 */
-  return chip({ variant: "success", content: t("qoder.page.accounts.chip.ok"), tab: "credential" });
+  /* 一切正常（含签到态未知）⇒ 不渲染任何凭据徽标：正常账号不需要展示凭据状态。 */
+  return null;
 }
 
 /** 「归属异常」徽章（与状态槽**正交**的独立一枚；正常时不渲染）。 */
@@ -801,19 +819,6 @@ export function QoderAccountCard({
             </Fragment>
           ))}
         </div>
-        {/* ★ 2026-10-27（T02 完成后与 WB / Trae 同批）：指标行下面单起一行给出**凭据到期**
-            —— `expiresAt` 已由 core 的 `normalize_expiry_ms` 归一成 Unix 毫秒（无效 ⇒ null），
-            因此可如实渲染；单元格复用 `CredentialExpiryMeta`（同一份日期格式与缺值分支）。
-            `showRefreshToken={false}` 与 Trae 同理由：Qoder 只有 `hasRefreshToken`，
-            没有刷新令牌的到期时间 —— 用「有」冒充「到期日」会答非所问。
-            ⚠️ 它是**账号凭据**的到期，与上方套餐刷新 / 资源包到期是三条不同的字段。 */}
-        <CredentialExpiryMeta
-          account={{ expiresAt: account.expiresAt }}
-          showRefreshToken={false}
-          className="text-[11.5px]"
-        />
-        {/* ★ 2026-10-28（用户要求）：凭据摘要（令牌种类）与访问令牌掩码**不再显示在卡上**
-            —— 它们属于「这个号的凭据长什么样」，详情抽屉的「凭据」页签已在讲同一件事。 */}
       </section>
 
       {/* footer：原型 `.acct-actions`（程序位行 + 更多菜单）。

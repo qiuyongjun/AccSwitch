@@ -117,8 +117,6 @@ export default function QoderApiServicePage() {
   const [riskOpen, setRiskOpen] = useState(false);
   /** 模型清单「重新识别」的进行中状态（只驱动按钮转圈，不参与快照）。 */
   const [refreshingModels, setRefreshingModels] = useState(false);
-  /** 正在「恢复」（刷新令牌）的 uid。 */
-  const [revivingUid, setRevivingUid] = useState<string | null>(null);
   /* ★ 子导航选中项：**初值从 URL 读**（`?sub=logs`），非法值 fail-closed 回 `overview`
      （与设置页 `?section=`、另两个网关页同一口径），点击时写回 URL（深链可刷新、可分享）。 */
   const [searchParams, setSearchParams] = useSearchParams();
@@ -325,14 +323,6 @@ export default function QoderApiServicePage() {
   }
 
   /**
-   * 解除某账号的「需干预」状态 —— Qoder 侧的出口是**刷新令牌**。
-   *
-   * 与 Trae 侧（清冷却记录）同理但动作不同：Qoder 池的 `disabled` 由
-   * 无凭据 / 凭据失效（401/403）派生，唯一的复原路径是刷新令牌
-   * （`qoder_refresh_account`；PAT 导入的账号没有刷新路由，会在 toast 里显示原因）。
-   * 刷新成功后池的下一次 `sync_for` 会带上新令牌 ⇒ `auth_dead` 自动清除。
-   */
-  /**
    * 排除 / 取消排除（Qoder 侧）。
    *
    * 与「恢复」的区别：恢复是修**故障**（清冷却记录），排除是记**用户意图**。
@@ -353,20 +343,6 @@ export default function QoderApiServicePage() {
       toast.error(t("shared.gateway.pool.excludeFail"), { description: api.asError(e) });
     } finally {
       setExcludingUid(null);
-    }
-  }
-
-  async function onRevive(uid: string) {
-    setRevivingUid(uid);
-    try {
-      await api.qoderRefreshAccount(scope, uid);
-      toast.success(t("shared.gateway.pool.reviveDone"));
-      // 池状态来自 `status` ⇒ 重新拉一次，否则界面还显示「需刷新」。
-      await loadAll();
-    } catch (e) {
-      toast.error(t("shared.gateway.pool.reviveFail"), { description: api.asError(e) });
-    } finally {
-      setRevivingUid(null);
     }
   }
 
@@ -637,10 +613,6 @@ export default function QoderApiServicePage() {
               preferredUid={config.preferredUid}
               onPreferredUidChange={(uid) => void persist({ preferredUid: uid })}
               saving={saving}
-              // 「恢复」出口：Qoder 的 `disabled` 派生自「无凭据 / 凭据失效」，
-              // 出口是刷新令牌（见 `onRevive`）。
-              onRevive={onRevive}
-              revivingUid={revivingUid}
               // 排除：与 WorkBuddy 同一语义（硬约束），只是 scope 换成 `qoder:<region>`。
               onExclude={(uid, excluded) => void onExclude(uid, excluded)}
               excludingUid={excludingUid}

@@ -182,8 +182,8 @@ export const zh = {
   "wbSettings.schedule.task.activity.label": "活跃地图",
   "wbSettings.schedule.task.activity.desc": "活跃地图上报，点亮连登",
   // ★ 2026-10-23：「token 保活」→「凭据保活」（凭据含义的 Token 改用中文「凭据」）。
-  "wbSettings.schedule.task.keepalive.label": "凭据保活",
-  "wbSettings.schedule.task.keepalive.desc": "刷新登录态，避免凭据过期",
+  "wbSettings.schedule.task.keepalive.label": "登录态保活",
+  "wbSettings.schedule.task.keepalive.desc": "自动刷新登录态，避免掉线",
   "wbSettings.schedule.task.school.label": "开学季",
   "wbSettings.schedule.task.school.desc": "开学季任务",
   "wbSettings.schedule.task.cat.label": "夜猫子",

@@ -107,7 +107,7 @@ export const en = {
   "firstRun.step.switch.title": "Switch a program slot",
   "firstRun.step.switch.desc": "Click an IDE / CLI / VS Code slot on an account card; desktop clients are closed and reopened.",
   "firstRun.step.daily.title": "Keep status fresh",
-  "firstRun.step.daily.desc": "Use \"{refresh}\" and \"{checkin}\" in the page header to update credits, check-ins and credentials.",
+  "firstRun.step.daily.desc": "Use \"{refresh}\" and \"{checkin}\" in the page header to update credits, check-ins and account info.",
   "firstRun.dismiss": "Got it",
 
   // ---- Undo toast (P6 T04 §1.4) ----
