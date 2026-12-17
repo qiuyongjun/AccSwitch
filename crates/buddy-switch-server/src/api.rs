@@ -3169,6 +3169,15 @@ async fn api_gateway_config() -> Response {
     }
 }
 
+/// 保存失败后回滚旧监听的结果：恢复旧监听也失败时必须把两段错误一起返回，
+/// 不能只报第一次保存失败而让调用方以为旧网关仍在运行。
+fn rollback_listener_error(error: String, rollback: Result<Option<String>, String>) -> String {
+    match rollback {
+        Ok(_) => error,
+        Err(rollback_error) => format!("{error}；恢复旧监听失败: {rollback_error}"),
+    }
+}
+
 async fn api_save_gateway_config(Json(body): Json<Value>) -> Response {
     if let Err(error) = require_capability(Product::Workbuddy, capability::Capability::Gateway) {
         return json_err(error, StatusCode::FORBIDDEN);
@@ -3178,6 +3187,8 @@ async fn api_save_gateway_config(Json(body): Json<Value>) -> Response {
         Ok(config) => config,
         Err(error) => return json_err(format!("配置格式错误: {error}"), StatusCode::BAD_REQUEST),
     };
+    // ★ 整段保存事务串行：读取旧配置 → 应用 → 落盘 / 回滚必须在同一把锁内完成。
+    let _save = crate::gateway_host::lock_save().await;
     let state = crate::gateway_host::shared_state();
     let previous = state.config.read().await.clone();
     // 只有监听相关字段变了才重新 apply（理由同桌面命令：纯策略改动不该因端口被占而失败）。
@@ -3200,8 +3211,11 @@ async fn api_save_gateway_config(Json(body): Json<Value>) -> Response {
             }
             Err(error) => {
                 *state.config.write().await = previous;
-                let _ = crate::gateway_host::apply().await;
-                return json_err(error, StatusCode::BAD_REQUEST);
+                let rollback = crate::gateway_host::apply().await;
+                return json_err(
+                    rollback_listener_error(error, rollback),
+                    StatusCode::BAD_REQUEST,
+                );
             }
         }
     } else {
@@ -4495,6 +4509,8 @@ async fn api_save_trae_gateway_config(Json(body): Json<Value>) -> Response {
                 return json_err(format!("配置格式错误: {error}"), StatusCode::BAD_REQUEST)
             }
         };
+    // ★ 整段保存事务串行：读取旧配置 → 应用 → 落盘 / 回滚必须在同一把锁内完成。
+    let _save = crate::trae_gateway_host::lock_save().await;
     let state = crate::trae_gateway_host::shared_state();
     let previous = state.config.read().await.clone();
     *state.config.write().await = config.clone();
@@ -4511,8 +4527,11 @@ async fn api_save_trae_gateway_config(Json(body): Json<Value>) -> Response {
         }
         Err(error) => {
             *state.config.write().await = previous;
-            let _ = crate::trae_gateway_host::apply().await;
-            return json_err(error, StatusCode::BAD_REQUEST);
+            let rollback = crate::trae_gateway_host::apply().await;
+            return json_err(
+                rollback_listener_error(error, rollback),
+                StatusCode::BAD_REQUEST,
+            );
         }
     };
     json_ok(json!({
@@ -6669,6 +6688,214 @@ mod tests {
         assert_eq!(body["running"], json!(false));
     }
 
+    /// 回滚旧监听也失败时，错误必须带上「恢复旧监听失败」，不能只报第一次失败。
+    #[tokio::test]
+    async fn gateway_save_config_reports_rollback_listener_failure() {
+        let _guard = test_guard();
+        isolated_home();
+        let state = crate::gateway_host::shared_state();
+        {
+            // 旧配置本身已无法应用（模拟旧地址 / 旧端口在失败保存后也恢复不了）。
+            let mut previous = state.config.write().await;
+            previous.enabled = true;
+            previous.bind_addr = "not-an-ip-old".to_string();
+            previous.port = 0;
+        }
+
+        // 新旧地址都非法：新配置应用失败，回滚旧配置时重新 apply 也失败。
+        let (status, body) = call_api(
+            Method::POST,
+            "/api/gateway/config",
+            Some(json!({
+                "enabled": true,
+                "bind_addr": "not-an-ip-new",
+                "port": 0,
+                "log_keep": 7
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        let error = body["error"].as_str().unwrap_or("");
+        assert!(error.contains("监听地址无效"), "error: {body}");
+        assert!(error.contains("恢复旧监听失败"), "error: {body}");
+        let current = state.config.read().await.clone();
+        assert_eq!(current.bind_addr, "not-an-ip-old", "共享配置应回到旧值");
+
+        // 清理：恢复禁用配置，避免影响其它用例。
+        let mut clean = state.config.write().await;
+        clean.enabled = false;
+        clean.bind_addr = "127.0.0.1".to_string();
+        clean.port = 0;
+    }
+
+    /// Trae 网关回滚旧监听也失败时，错误必须带上「恢复旧监听失败」。
+    #[tokio::test]
+    async fn trae_gateway_save_reports_rollback_listener_failure() {
+        let _guard = test_guard();
+        isolated_home();
+        let state = crate::trae_gateway_host::shared_state();
+        {
+            let mut previous = state.config.write().await;
+            previous.enabled = true;
+            previous.bind_addr = "not-an-ip-old".to_string();
+            previous.port = 0;
+        }
+        let (status, body) = call_api(
+            Method::POST,
+            "/api/trae/gateway/config",
+            Some(json!({
+                "enabled": true,
+                "bind_addr": "not-an-ip-new",
+                "port": 0
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        let error = body["error"].as_str().unwrap_or("");
+        assert!(error.contains("监听地址无效"), "error: {body}");
+        assert!(error.contains("恢复旧监听失败"), "error: {body}");
+
+        let mut clean = state.config.write().await;
+        clean.enabled = false;
+        clean.bind_addr = "127.0.0.1".to_string();
+        clean.port = 0;
+    }
+
+    /// Qoder 网关回滚旧监听也失败时，错误必须带上「恢复旧监听失败」。
+    #[tokio::test]
+    async fn qoder_gateway_save_reports_rollback_listener_failure() {
+        let _guard = test_guard();
+        isolated_home();
+        let state = crate::qoder_gateway_host::shared_state();
+        {
+            let mut previous = state.config.write().await;
+            previous.enabled = true;
+            previous.bind_addr = "not-an-ip-old".to_string();
+            previous.port = 0;
+        }
+        let (status, body) = call_api(
+            Method::POST,
+            "/api/qoder/gateway/config",
+            Some(json!({
+                "enabled": true,
+                "bind_addr": "not-an-ip-new",
+                "port": 0
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        let error = body["error"].as_str().unwrap_or("");
+        assert!(error.contains("监听地址无效"), "error: {body}");
+        assert!(error.contains("恢复旧监听失败"), "error: {body}");
+
+        let mut clean = state.config.write().await;
+        clean.enabled = false;
+        clean.bind_addr = "127.0.0.1".to_string();
+        clean.port = 0;
+    }
+
+    /// 统一网关回滚旧监听也失败时，错误必须带上「恢复旧监听失败」。
+    #[tokio::test]
+    async fn unified_gateway_save_reports_rollback_listener_failure() {
+        let _guard = test_guard();
+        isolated_home();
+        let state = crate::unified_gateway_host::shared_state();
+        let mut previous = state.config_snapshot().await;
+        previous.enabled = true;
+        previous.bind_addr = "not-an-ip-old".to_string();
+        previous.port = 0;
+        state.set_config(previous.clone()).await;
+
+        let (status, body) = call_api(
+            Method::POST,
+            "/api/unified-gateway/config",
+            Some(json!({
+                "enabled": true,
+                "bind_addr": "not-an-ip-new",
+                "port": 0
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        let error = body["error"].as_str().unwrap_or("");
+        assert!(error.contains("监听地址无效"), "error: {body}");
+        assert!(error.contains("恢复旧监听失败"), "error: {body}");
+
+        let mut clean = previous;
+        clean.enabled = false;
+        clean.bind_addr = "127.0.0.1".to_string();
+        clean.port = 0;
+        state.set_config(clean).await;
+    }
+
+    /// ★ 保存网关配置的整段事务必须串行（2026-12-17 评审 P2）。
+    ///
+    /// 锁被占用时，四个保存入口都必须等待（读到旧配置 → 应用 → 落盘 / 回滚不能被
+    /// 另一条保存插入）；释放后 `enabled=false` 的保存正常返回。
+    #[tokio::test]
+    async fn gateway_save_waits_while_save_lock_is_held() {
+        let _guard = test_guard();
+        isolated_home();
+        let body = json!({"enabled": false, "bind_addr": "127.0.0.1", "port": 0});
+
+        {
+            let save = crate::gateway_host::lock_save().await;
+            let raced = tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                call_api(Method::POST, "/api/gateway/config", Some(body.clone())),
+            )
+            .await;
+            assert!(raced.is_err(), "保存锁占用时 WB 网关保存不得完成");
+            drop(save);
+            let (status, resp) =
+                call_api(Method::POST, "/api/gateway/config", Some(body.clone())).await;
+            assert_eq!(status, StatusCode::OK, "WB body: {resp}");
+        }
+        {
+            let save = crate::trae_gateway_host::lock_save().await;
+            let raced = tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                call_api(Method::POST, "/api/trae/gateway/config", Some(body.clone())),
+            )
+            .await;
+            assert!(raced.is_err(), "保存锁占用时 Trae 网关保存不得完成");
+            drop(save);
+            let (status, resp) =
+                call_api(Method::POST, "/api/trae/gateway/config", Some(body.clone())).await;
+            assert_eq!(status, StatusCode::OK, "Trae body: {resp}");
+        }
+        {
+            let save = crate::qoder_gateway_host::lock_save().await;
+            let raced = tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                call_api(Method::POST, "/api/qoder/gateway/config", Some(body.clone())),
+            )
+            .await;
+            assert!(raced.is_err(), "保存锁占用时 Qoder 网关保存不得完成");
+            drop(save);
+            let (status, resp) =
+                call_api(Method::POST, "/api/qoder/gateway/config", Some(body.clone())).await;
+            assert_eq!(status, StatusCode::OK, "Qoder body: {resp}");
+        }
+        {
+            let save = crate::unified_gateway_host::lock_save().await;
+            let raced = tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                call_api(
+                    Method::POST,
+                    "/api/unified-gateway/config",
+                    Some(body.clone()),
+                ),
+            )
+            .await;
+            assert!(raced.is_err(), "保存锁占用时统一网关保存不得完成");
+            drop(save);
+            let (status, resp) =
+                call_api(Method::POST, "/api/unified-gateway/config", Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "Unified body: {resp}");
+        }
+    }
+
     #[test]
     fn web_checkin_status_keeps_account_identity() {
         let item = checkin_status_item(
@@ -7101,6 +7328,8 @@ async fn api_save_unified_gateway_config(Json(body): Json<Value>) -> Response {
     if let Err(error) = config.validate() {
         return json_err(error, StatusCode::BAD_REQUEST);
     }
+    // ★ 整段保存事务串行：读取旧配置 → 应用 → 落盘 / 回滚必须在同一把锁内完成。
+    let _save = crate::unified_gateway_host::lock_save().await;
     let state = crate::unified_gateway_host::shared_state();
     let previous = state.config_snapshot().await;
     state.set_config(config.clone()).await;
@@ -7118,8 +7347,11 @@ async fn api_save_unified_gateway_config(Json(body): Json<Value>) -> Response {
         })),
         Err(error) => {
             state.set_config(previous).await;
-            let _ = crate::unified_gateway_host::apply().await;
-            json_err(error, StatusCode::BAD_REQUEST)
+            let rollback = crate::unified_gateway_host::apply().await;
+            json_err(
+                rollback_listener_error(error, rollback),
+                StatusCode::BAD_REQUEST,
+            )
         }
     }
 }
@@ -7745,6 +7977,8 @@ async fn api_save_qoder_gateway_config(Json(body): Json<Value>) -> Response {
                 return json_err(format!("配置格式错误: {error}"), StatusCode::BAD_REQUEST)
             }
         };
+    // ★ 整段保存事务串行：读取旧配置 → 应用 → 落盘 / 回滚必须在同一把锁内完成。
+    let _save = crate::qoder_gateway_host::lock_save().await;
     let state = crate::qoder_gateway_host::shared_state();
     let previous = state.config.read().await.clone();
     *state.config.write().await = config.clone();
@@ -7761,8 +7995,11 @@ async fn api_save_qoder_gateway_config(Json(body): Json<Value>) -> Response {
         }
         Err(error) => {
             *state.config.write().await = previous;
-            let _ = crate::qoder_gateway_host::apply().await;
-            return json_err(error, StatusCode::BAD_REQUEST);
+            let rollback = crate::qoder_gateway_host::apply().await;
+            return json_err(
+                rollback_listener_error(error, rollback),
+                StatusCode::BAD_REQUEST,
+            );
         }
     };
     json_ok(json!({

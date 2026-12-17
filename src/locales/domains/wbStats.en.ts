@@ -23,6 +23,7 @@ export const en = {
 
   // ---- API gateway ----
   "wbStats.gateway.saveFail": "Save failed",
+  "wbStats.gateway.logSettingsTitle": "Request log settings",
   "wbStats.gateway.savedStarted": "Gateway saved and started",
   "wbStats.gateway.savedDisabled": "Gateway saved (listening disabled)",
   "wbStats.gateway.portRange": "Port must be an integer between 1 and 65535",

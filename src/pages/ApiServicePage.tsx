@@ -18,6 +18,7 @@ import { ModelProbeCard } from "@/components/gateway/model-probe-card";
 // P12 · 请求代理面板（**C 路：base URL 重定向**）—— 默认关，应用只记"用户已按引导设置"。
 // ⚠️ 只接 WB 侧：C 路本期不做 Trae（`proxy.rs` 的 `PROXY_GATEWAY_BASE` 只覆盖 WB 网关端口）。
 import { ProxyPanel } from "@/components/gateway/proxy-panel";
+import { GatewayLogSettings } from "@/components/gateway/log-settings";
 import { RequestLog } from "@/components/gateway/request-log";
 import { GatewayClientlessNotice } from "@/components/clientless-notice";
 import { GatewayShell } from "@/components/gateway/gateway-shell";
@@ -530,7 +531,12 @@ export default function ApiServicePage() {
 
           {/* ---- 请求日志 ---- */}
           {/* Key 表与请求日志**不做版本过滤**：它们是「跨版本的管理视图」，逐行带归属即可。 */}
-          {section === "logs" && <RequestLog />}
+          {section === "logs" && (
+            <>
+              <GatewayLogSettings />
+              <RequestLog />
+            </>
+          )}
           {/* ---- 统一网关（第二个**类型**，跨全部作用域）----
               四个分区各自渲染一段：`UnifiedGatewayView` 只认 `section`，不自己持有导航。 */}
           {section === "u-overview" && <UnifiedGatewayView section="overview" onGoSection={goUnified} />}

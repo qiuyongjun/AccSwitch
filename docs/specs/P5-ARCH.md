@@ -240,9 +240,27 @@ pub const TASKS: &[TaskSpec] = &[ /* … */ ];
 > 端口被占或地址非法后磁盘留存错误配置，旧监听也已停摆。现在两宿主（WB / Trae / Qoder /
 > 统一网关）在监听相关变更时都改为：写入共享状态 → `apply` 成功 → 落盘；任一步失败恢复
 > 旧配置并重新 `apply` 旧监听，错误配置不落盘（WB 纯策略改动不重启监听，直接落盘并同步
-> 共享状态）。前端 `useGatewayStore` 用 `configLoaded` 标记配置是否
+> 共享状态）。回滚旧监听本身也失败时，返回错误必须同时带出「恢复旧监听失败」及回滚原因
+> （`rollback_listener_error` 合并两段错误），**禁止 `let _ = apply()` 静默吞掉回滚错误**，
+> 否则调用方会以为旧网关仍在运行。前端 `useGatewayStore` 用 `configLoaded` 标记配置是否
 > 成功读取，读取失败时 `saveConfig` 拒绝保存、设置页与网关页配置控件禁用并可重试，
 > 避免用默认占位配置覆盖磁盘上的原配置。
+>
+> **★ 整段保存 / 回滚事务必须串行（2026-12-17 评审 P2）**：保存流程是「读旧配置 → 写共享
+> 状态 → apply → 落盘；失败则恢复旧配置并重新 apply」。只锁 `apply` 时，两条并发保存
+> 会各自读到旧配置：A 成功落盘后，B 的 apply 失败并回滚，会把 A 已写入的共享状态与磁盘
+> 配置一起改回旧值，造成磁盘配置与实际监听不一致。修复：桌面四个宿主（`GatewayRuntime` /
+> `TraeGatewayRuntime` / `QoderGatewayRuntime` / `UnifiedGatewayRuntime`）把已有的
+> `apply_lock` 扩为整段保存事务闸门，保存流程全程持锁并通过内部 `apply_locked` 调用
+> （`apply` 自身也取同一把锁，两段不能重入）；server 侧四个宿主模块各提供 `lock_save()`，
+> 四个 `api_save_*_gateway_config` handler 在解析完输入后持有至返回。四宿主回归用例
+> （`save_waits_while_the_apply_lock_is_held`）与 server `gateway_save_waits_while_save_lock_is_held`
+> 用「闸门被占时保存必须等待」钉住串行化。
+>
+> **★ 网关配置单一入口（2026-12-17）**：网关配置只在网关页提供可编辑控件 —— 监听开关 /
+> 地址 / 端口在「概览」，请求日志保留条数与记录正文开关在「请求日志」分区
+> （`GatewayLogSettings`）。设置页「网关」分区只剩说明与前往网关页的跳转出口，不再渲染
+> 第二套可写配置，避免同一份配置两处可改、后保存的一侧静默覆盖另一侧。
 
 ### 2.5 WB 三程序位表驱动
 

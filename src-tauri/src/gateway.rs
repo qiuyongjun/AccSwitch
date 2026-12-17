@@ -22,14 +22,31 @@ pub fn shared_state() -> GatewayState {
     <WbGateway as GatewayProduct>::shared_state()
 }
 
+/// 保存失败后回滚旧监听的结果：恢复旧监听也失败时必须把两段错误一起返回，
+/// 不能只报第一次保存失败而让调用方以为旧网关仍在运行。
+pub(crate) fn rollback_listener_error(
+    error: String,
+    rollback: Result<Option<String>, String>,
+) -> String {
+    match rollback {
+        Ok(_) => error,
+        Err(rollback_error) => format!("{error}；恢复旧监听失败: {rollback_error}"),
+    }
+}
+
 /// 保存配置并应用独立监听：监听相关字段变化时先应用、成功后再落盘；
 /// 任一步失败恢复旧配置并重新应用旧监听，磁盘不会留下错误配置。
 ///
 /// 纯策略改动（如 `max_context`）不重启监听，直接落盘并同步共享状态。
+///
+/// **整段串行**：从读取旧配置到应用、落盘或回滚的全程都持有 [`GatewayRuntime::apply_lock`]。
+/// 若只锁 `apply`，两条并发保存会各自读到同一份旧配置；失败方回滚时会把成功方刚写入的
+/// 共享状态与磁盘配置一并覆盖，导致磁盘配置与实际监听不一致。
 pub async fn save_config_and_apply(
     runtime: &GatewayRuntime,
     parsed: GatewayConfig,
 ) -> Result<Option<String>, String> {
+    let _save_serial = runtime.apply_lock.lock().await;
     let state = shared_state();
     let previous = state.config.read().await.clone();
     let listener_changed = previous.enabled != parsed.enabled
@@ -48,7 +65,7 @@ pub async fn save_config_and_apply(
     // `GatewayHost::start` 会先停旧监听再绑定新地址：绑定失败时旧网关已经被停掉，
     // 所以失败必须恢复旧配置并重新 apply，旧监听才会重新起来。
     *state.config.write().await = parsed.clone();
-    let applied = match runtime.apply().await {
+    let applied = match runtime.apply_locked().await {
         Ok(addr) => parsed.save().map(|()| addr),
         Err(error) => Err(error),
     };
@@ -60,8 +77,8 @@ pub async fn save_config_and_apply(
         }
         Err(error) => {
             *state.config.write().await = previous;
-            let _ = runtime.apply().await;
-            Err(error)
+            let rollback = runtime.apply_locked().await;
+            Err(rollback_listener_error(error, rollback))
         }
     }
 }
@@ -88,9 +105,17 @@ pub async fn save_config_and_apply(
 ///
 /// 于是「启动成功」的回执与实际状态不一致。用一把**异步**互斥把整段串行化：
 /// 第二个 `apply` 在第一段放回之后才开始「取 → 启动 → 放回」。
+///
+/// ## ★ 同一把锁还要罩住整段「保存配置」事务（2026-12-17 评审 P2）
+///
+/// 保存流程是「读旧配置 → 写共享状态 → `apply` → 落盘；失败则回滚旧配置并 `apply`」。
+/// 只在 `apply` 内加锁时，两条并发保存仍会各自读到旧配置：A 成功落盘后，B 的 `apply`
+/// 失败并回滚，会把 A 已写入的共享状态与磁盘配置一起改回旧值，造成「磁盘是一个版本、
+/// 监听是另一个版本」。因此 [`save_config_and_apply`] 全程持有本锁，并在锁内调用
+/// [`GatewayRuntime::apply_locked`]（不能调 `apply`，会重复加锁）。
 pub struct GatewayRuntime {
     host: Mutex<GatewayHost<WbGateway>>,
-    /// 串行化 `apply`（**必须跨 `await` 持有** ⇒ 用 `tokio::sync::Mutex`）。
+    /// 串行化 `apply` 与整段保存 / 回滚事务（**必须跨 `await` 持有** ⇒ 用 `tokio::sync::Mutex`）。
     apply_lock: tokio::sync::Mutex<()>,
 }
 
@@ -123,6 +148,13 @@ impl GatewayRuntime {
     /// **串行**：并发调用会排队（见 [`GatewayRuntime`] 的竞态说明），不会互相覆盖宿主。
     pub async fn apply(&self) -> Result<Option<String>, String> {
         let _serial = self.apply_lock.lock().await;
+        self.apply_locked().await
+    }
+
+    /// 与 [`GatewayRuntime::apply`] 相同，但要求调用方**已持有** `apply_lock`。
+    ///
+    /// 供 [`save_config_and_apply`] 在整段保存事务内复用；其他调用方请用 `apply`。
+    async fn apply_locked(&self) -> Result<Option<String>, String> {
         let mut host = self.take_host();
         let result = host.start().await;
         self.put_host(host);
@@ -175,6 +207,26 @@ mod tests {
         assert_apply_serialized(runtime.apply_lock(), || runtime.apply()).await;
     }
 
+    /// ★★ 整段保存事务必须在同一把锁后**串行**（2026-12-17 评审 P2）。
+    ///
+    /// 只锁 `apply` 时，两条并发保存会各自读到旧配置；失败方回滚覆盖成功方结果。
+    /// 这里沿用 [`assert_apply_serialized`] 的机械判据：闸门被占时保存不得完成，
+    /// 释放后 `enabled=false` 的保存应成功返回 `Ok(None)`。
+    #[tokio::test]
+    async fn save_waits_while_the_apply_lock_is_held() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _home = isolated_home("save-lock-wb");
+        let runtime = GatewayRuntime::new();
+        let disabled = GatewayConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        assert_apply_serialized(runtime.apply_lock(), || {
+            save_config_and_apply(&runtime, disabled.clone())
+        })
+        .await;
+    }
+
     /// 端口/监听应用失败时：错误配置不得落盘，旧配置与旧监听必须恢复。
     #[tokio::test]
     async fn save_config_rolls_back_state_and_listener_when_apply_fails() {
@@ -225,5 +277,42 @@ mod tests {
         save_config_and_apply(&runtime, stopped)
             .await
             .expect("清理监听");
+    }
+
+    /// 回滚旧监听也失败：错误必须包含「恢复旧监听失败」，不能吞掉回滚错误。
+    #[tokio::test]
+    async fn save_config_reports_rollback_listener_failure() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _home = isolated_home("save-rollback-error-wb");
+        let runtime = GatewayRuntime::new();
+        let state = shared_state();
+        {
+            // 旧配置本身已无法应用（模拟旧地址 / 旧端口在失败保存后也恢复不了）。
+            let mut previous = state.config.write().await;
+            previous.enabled = true;
+            previous.bind_addr = "not-an-ip-old".to_string();
+            previous.port = 0;
+        }
+
+        // 新旧地址都非法：新配置应用失败，回滚旧配置时重新 apply 也失败。
+        let broken = GatewayConfig {
+            enabled: true,
+            bind_addr: "not-an-ip-new".to_string(),
+            port: 0,
+            ..Default::default()
+        };
+        let error = save_config_and_apply(&runtime, broken)
+            .await
+            .expect_err("新旧地址都非法时必须失败");
+        assert!(error.contains("监听地址无效"), "error: {error}");
+        assert!(error.contains("恢复旧监听失败"), "error: {error}");
+        let current = state.config.read().await.clone();
+        assert_eq!(current.bind_addr, "not-an-ip-old", "共享配置应回滚到旧值");
+
+        // 清理：恢复禁用配置，避免影响其它用例。
+        let mut clean = state.config.write().await;
+        clean.enabled = false;
+        clean.bind_addr = "127.0.0.1".to_string();
+        clean.port = 0;
     }
 }

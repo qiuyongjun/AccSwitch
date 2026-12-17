@@ -23,6 +23,17 @@ use buddy_switch_gateway::{GatewayHost, GatewayProduct, GatewayState, WbGateway}
 
 static HOST: OnceLock<Mutex<GatewayHost<WbGateway>>> = OnceLock::new();
 
+/// 串行化整段「读取旧配置 → 应用监听 → 落盘 / 回滚」保存事务。
+///
+/// 仅靠 [`apply`] 内部对宿主的互斥不够：两条并发保存会各自读到同一份旧配置，
+/// 失败方的回滚会把成功方已写入的共享状态与磁盘配置覆盖掉。保存 handler 在解析完
+/// 输入后持有本锁直至返回（锁必须跨 `await`，故用 `tokio::sync::Mutex`）。
+static SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub async fn lock_save() -> tokio::sync::MutexGuard<'static, ()> {
+    SAVE_LOCK.get_or_init(|| Mutex::new(())).lock().await
+}
+
 /// 进程内共享的网关状态（惰性初始化，读一次配置）。
 ///
 /// 独立监听与 `api.rs` 的管理面复用**同一份**状态，因此监听 57891 上的真实请求日志与

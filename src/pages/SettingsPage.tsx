@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
+  ExternalLink,
   FolderOpen,
   Loader2,
   Play,
@@ -32,7 +33,6 @@ import { parseSettingsSubnav, SettingsSubnav, SETTINGS_SUBNAV, type SettingsSubn
 import { TimesEditor } from "@/components/schedule-times-editor";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import * as api from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
@@ -48,7 +48,6 @@ import type {
   CheckinLog,
   CodeBuddyCliStatus,
   CodeBuddyCnIdeStatus,
-  GatewayConfig,
   Region,
   RotateLog,
   RotateStatus,
@@ -1090,186 +1089,31 @@ function VersionAccountsCard() {
   );
 }
 
-/** API 网关：默认监听地址 / 端口 / 日志保留条数 / 正文记录 / 独立端口模式。 */
+/**
+ * 设置页「网关」分区：网关配置（监听开关 / 地址 / 端口 / 日志）统一由「网关」页承载。
+ *
+ * 这里此前还有一张完整的网关配置卡，与网关页概览的监听控件、请求日志分区的日志设置
+ * 形成两套可编辑入口（同一份配置两处可改，后保存的一侧会覆盖另一侧）。现在只保留
+ * 说明与跳转出口 —— 与「日志」分区的空态同一形态（说明原因 + 有出口）。
+ */
 function GatewaySettingsCard() {
   const t = useT();
-  const config = useGatewayStore((s) => s.config);
-  const configLoaded = useGatewayStore((s) => s.configLoaded);
-  const configError = useGatewayStore((s) => s.configError);
-  const loadConfig = useGatewayStore((s) => s.loadConfig);
-  const saveConfig = useGatewayStore((s) => s.saveConfig);
-  const [portDraft, setPortDraft] = useState(String(config.port));
-  const [keepDraft, setKeepDraft] = useState(String(config.log_keep));
-  const [saving, setSaving] = useState(false);
-  const [reloading, setReloading] = useState(false);
-
-  useEffect(() => {
-    void loadConfig();
-  }, [loadConfig]);
-
-  useEffect(() => setPortDraft(String(config.port)), [config.port]);
-  useEffect(() => setKeepDraft(String(config.log_keep)), [config.log_keep]);
-
-  async function reloadConfig() {
-    setReloading(true);
-    try {
-      await loadConfig();
-    } finally {
-      setReloading(false);
-    }
-  }
-
-  async function persist(next: Partial<GatewayConfig>) {
-    if (!configLoaded) return;
-    setSaving(true);
-    try {
-      await saveConfig({ ...config, ...next });
-      toast.success(t("wbSettings.gateway.saved"));
-    } catch (e) {
-      toast.error(t("wbSettings.common.saveFailed"), { description: api.asError(e) });
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  function commitPort() {
-    const parsed = Number.parseInt(portDraft, 10);
-    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 65535) {
-      toast.error(t("wbSettings.gateway.invalidPort"));
-      setPortDraft(String(config.port));
-      return;
-    }
-    if (parsed !== config.port) void persist({ port: parsed });
-  }
-
-  function commitKeep() {
-    const parsed = Number.parseInt(keepDraft, 10);
-    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10000) {
-      toast.error(t("wbSettings.gateway.invalidKeep"));
-      setKeepDraft(String(config.log_keep));
-      return;
-    }
-    if (parsed !== config.log_keep) void persist({ log_keep: parsed });
-  }
-
-  const controlsDisabled = saving || !configLoaded;
+  const navigate = useNavigate();
+  const [region] = useScope("workbuddy");
+  const scope = scopeOf("workbuddy", region);
 
   return (
     <SettingsGroup id="settings-gateway" title={t("wbSettings.gateway.groupTitle")}>
       <CardContent className="space-y-0 p-0">
-        {!configLoaded && (
-          <div className="border-b border-border px-4 py-3">
-            {configError ? (
-              <Alert variant="destructive">
-                <AlertDescription className="flex flex-wrap items-center gap-3">
-                  <span>{t("wbSettings.gateway.loadFailed")}</span>
-                  <span className="min-w-0 break-words text-xs">{configError}</span>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={reloading}
-                    onClick={() => void reloadConfig()}
-                  >
-                    {reloading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-                    {t("wbSettings.gateway.retry")}
-                  </Button>
-                </AlertDescription>
-              </Alert>
-            ) : (
-              <p className="text-sm text-muted-foreground">{t("wbSettings.common.loading")}</p>
-            )}
-          </div>
-        )}
-        <SettingsFieldRow
-          label={t("wbSettings.gateway.enabledLabel")}
-          description={t("wbSettings.gateway.enabledDesc")}
-          htmlFor="gw-enabled"
-          operational
-        >
-          <Switch
-            id="gw-enabled"
-            checked={config.enabled}
-            disabled={controlsDisabled}
-            onCheckedChange={(checked) => void persist({ enabled: checked })}
-            aria-label={t("wbSettings.gateway.enabledLabel")}
-          />
-        </SettingsFieldRow>
-
-        <SettingsFieldRow
-          label={t("wbSettings.gateway.bindLabel")}
-          description={t("wbSettings.gateway.bindDesc")}
-          htmlFor="gw-addr"
-          operational
-        >
-          <Select
-            value={config.bind_addr}
-            onValueChange={(value) => void persist({ bind_addr: value, allow_non_loopback: value !== "127.0.0.1" })}
-            disabled={controlsDisabled}
-          >
-            <SelectTrigger
-              id="gw-addr"
-              size="sm"
-              className="w-full sm:w-44"
-              aria-label={t("wbSettings.gateway.bindLabel")}
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="127.0.0.1">{t("wbSettings.gateway.bindLoopback")}</SelectItem>
-              <SelectItem value="0.0.0.0">{t("wbSettings.gateway.bindLan")}</SelectItem>
-            </SelectContent>
-          </Select>
-        </SettingsFieldRow>
-
-        <SettingsFieldRow
-          label={t("wbSettings.gateway.portLabel")}
-          description={t("wbSettings.gateway.portDesc")}
-          htmlFor="gw-port"
-          operational
-        >
-          <Input
-            id="gw-port"
-            className="w-full sm:w-44"
-            inputMode="numeric"
-            value={portDraft}
-            disabled={!configLoaded}
-            onChange={(event) => setPortDraft(event.target.value)}
-            onBlur={commitPort}
-          />
-        </SettingsFieldRow>
-
-        <SettingsFieldRow
-          label={t("wbSettings.gateway.keepLabel")}
-          description={t("wbSettings.gateway.keepDesc")}
-          htmlFor="gw-keep"
-          operational
-        >
-          <Input
-            id="gw-keep"
-            className="w-full sm:w-44"
-            inputMode="numeric"
-            value={keepDraft}
-            disabled={!configLoaded}
-            onChange={(event) => setKeepDraft(event.target.value)}
-            onBlur={commitKeep}
-          />
-        </SettingsFieldRow>
-
-        <SettingsFieldRow
-          className="border-b-0"
-          label={t("wbSettings.gateway.bodiesLabel")}
-          description={t("wbSettings.gateway.bodiesDesc")}
-          htmlFor="gw-bodies"
-          operational
-        >
-          <Switch
-            id="gw-bodies"
-            checked={config.log_bodies}
-            disabled={controlsDisabled}
-            onCheckedChange={(checked) => void persist({ log_bodies: checked })}
-            aria-label={t("wbSettings.gateway.bodiesLabel")}
-          />
-        </SettingsFieldRow>
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-5">
+          <p className="min-w-0 flex-1 text-sm text-muted-foreground">
+            {t("wbSettings.gateway.movedDesc")}
+          </p>
+          <Button size="sm" variant="outline" onClick={() => navigate(`/s/${scope}/gateway`)}>
+            <ExternalLink />
+            {t("wbSettings.gateway.openGateway")}
+          </Button>
+        </div>
       </CardContent>
     </SettingsGroup>
   );
@@ -1567,7 +1411,7 @@ function ScheduleCard() {
  * |:---|:---|
  * | 账号与登录 | 版本与账号库路径、切换行为 |
  * | 签到与积分 | 自动签到 + 日志 |
- * | 网关 | 网关配置 |
+ * | 网关 | 说明 + 前往网关页的入口（网关配置只在网关页维护） |
  * | 计划任务 | 六类定时任务排程 |
  * | 客户端 | CodeBuddy CLI 自动轮换 |
  * | 权限与诊断 | 认证文件写权限自检 |

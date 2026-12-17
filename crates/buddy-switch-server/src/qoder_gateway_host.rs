@@ -25,6 +25,13 @@ use buddy_switch_gateway::{GatewayHost, GatewayProduct};
 
 static HOST: OnceLock<Mutex<GatewayHost<QoderGateway>>> = OnceLock::new();
 
+/// 串行化整段保存 / 回滚事务（见 [`crate::gateway_host::lock_save`] 的说明）。
+static SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub async fn lock_save() -> tokio::sync::MutexGuard<'static, ()> {
+    SAVE_LOCK.get_or_init(|| Mutex::new(())).lock().await
+}
+
 /// 进程内共享的 Qoder 网关状态（惰性初始化，读一次配置）。
 pub fn shared_state() -> QoderGatewayState {
     <QoderGateway as GatewayProduct>::shared_state()

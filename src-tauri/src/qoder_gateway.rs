@@ -30,14 +30,18 @@ pub fn shared_state() -> QoderGatewayState {
 }
 
 /// 保存配置并应用独立监听：先应用成功再落盘；失败恢复旧配置与旧监听。
+///
+/// **整段串行**：全程持有 [`QoderGatewayRuntime::apply_lock`]（见 `gateway.rs` 同名说明）。
+/// 只锁 `apply` 时，并发保存中失败方的回滚会覆盖成功方已写入的结果。
 pub async fn save_config_and_apply(
     runtime: &QoderGatewayRuntime,
     parsed: QoderGatewayConfig,
 ) -> Result<Option<String>, String> {
+    let _save_serial = runtime.apply_lock.lock().await;
     let state = shared_state();
     let previous = state.config.read().await.clone();
     *state.config.write().await = parsed.clone();
-    let applied = match runtime.apply().await {
+    let applied = match runtime.apply_locked().await {
         Ok(addr) => parsed.save().map(|()| addr),
         Err(error) => Err(error),
     };
@@ -49,8 +53,8 @@ pub async fn save_config_and_apply(
         }
         Err(error) => {
             *state.config.write().await = previous;
-            let _ = runtime.apply().await;
-            Err(error)
+            let rollback = runtime.apply_locked().await;
+            Err(crate::gateway::rollback_listener_error(error, rollback))
         }
     }
 }
@@ -75,6 +79,9 @@ pub struct QoderGatewayRuntime {
     ///
     /// 于是「启动成功」的回执与实际状态不一致。用一把**异步**互斥把整段串行化
     /// （与 [`crate::gateway::GatewayRuntime`] 同一套修法，2026-12-05 安全审计 P2）。
+    ///
+    /// 同一把锁还罩住整段保存 / 回滚事务（2026-12-17 评审 P2）：只锁 `apply` 会让
+    /// 并发保存各自读到旧配置，失败方的回滚覆盖成功方已落盘的结果。
     apply_lock: tokio::sync::Mutex<()>,
 }
 
@@ -103,6 +110,11 @@ impl QoderGatewayRuntime {
     pub async fn apply(&self) -> Result<Option<String>, String> {
         // ★ 并发调用会排队（见 `apply_lock`），不会互相覆盖宿主。
         let _serial = self.apply_lock.lock().await;
+        self.apply_locked().await
+    }
+
+    /// 要求调用方已持有 `apply_lock` 的 `apply`（供整段保存事务复用）。
+    async fn apply_locked(&self) -> Result<Option<String>, String> {
         let mut host = self.take_host();
         let result = host.start().await;
         self.put_host(host);
@@ -153,5 +165,53 @@ mod tests {
 
         let runtime = QoderGatewayRuntime::new();
         assert_apply_serialized(runtime.apply_lock(), || runtime.apply()).await;
+    }
+
+    /// ★★ 整段保存事务必须在同一把锁后**串行**（2026-12-17 评审 P2）。
+    #[tokio::test]
+    async fn save_waits_while_the_apply_lock_is_held() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _home = isolated_home("save-lock-qoder");
+        let runtime = QoderGatewayRuntime::new();
+        let disabled = QoderGatewayConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        assert_apply_serialized(runtime.apply_lock(), || {
+            save_config_and_apply(&runtime, disabled.clone())
+        })
+        .await;
+    }
+
+    /// 回滚旧监听也失败：错误必须包含「恢复旧监听失败」，不能吞掉回滚错误。
+    #[tokio::test]
+    async fn save_config_reports_rollback_listener_failure() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _home = isolated_home("save-rollback-error-qoder");
+        let runtime = QoderGatewayRuntime::new();
+        let state = shared_state();
+        {
+            let mut previous = state.config.write().await;
+            previous.enabled = true;
+            previous.bind_addr = "not-an-ip-old".to_string();
+            previous.port = 0;
+        }
+        let broken = QoderGatewayConfig {
+            enabled: true,
+            bind_addr: "not-an-ip-new".to_string(),
+            port: 0,
+            ..Default::default()
+        };
+        let error = save_config_and_apply(&runtime, broken)
+            .await
+            .expect_err("新旧地址都非法时必须失败");
+        assert!(error.contains("监听地址无效"), "error: {error}");
+        assert!(error.contains("恢复旧监听失败"), "error: {error}");
+        let current = state.config.read().await.clone();
+        assert_eq!(current.bind_addr, "not-an-ip-old", "共享配置应回滚到旧值");
+        let mut clean = state.config.write().await;
+        clean.enabled = false;
+        clean.bind_addr = "127.0.0.1".to_string();
+        clean.port = 0;
     }
 }

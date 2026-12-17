@@ -153,6 +153,8 @@ export const zh = {
 
   // ---- API 网关 ----
   "wbSettings.gateway.groupTitle": "API 网关",
+  "wbSettings.gateway.movedDesc": "网关的监听开关、地址、端口与请求日志设置统一在「网关」页维护，这里不再提供重复的配置入口。",
+  "wbSettings.gateway.openGateway": "前往网关页",
   "wbSettings.gateway.saved": "网关配置已保存",
   "wbSettings.gateway.bindLabel": "网关默认监听地址",
   "wbSettings.gateway.bindDesc": "默认仅监听回环地址；0.0.0.0 表示允许局域网访问",

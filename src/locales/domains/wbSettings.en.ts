@@ -148,6 +148,8 @@ export const en = {
 
   // ---- API gateway ----
   "wbSettings.gateway.groupTitle": "API gateway",
+  "wbSettings.gateway.movedDesc": "Gateway listener and request log settings are managed on the Gateway page; this page no longer provides a duplicate editor.",
+  "wbSettings.gateway.openGateway": "Open Gateway page",
   "wbSettings.gateway.saved": "Gateway settings saved",
   "wbSettings.gateway.bindLabel": "Default gateway listen address",
   "wbSettings.gateway.bindDesc": "Listens on the loopback address by default; 0.0.0.0 allows LAN access",

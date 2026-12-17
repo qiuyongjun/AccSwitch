@@ -28,6 +28,7 @@ export const zh = {
 
   // ---- API 网关 ----
   "wbStats.gateway.saveFail": "保存失败",
+  "wbStats.gateway.logSettingsTitle": "请求日志设置",
   /* 与 Trae 侧 `trae.stats.api.toast.savedStarted` / `savedDisabled` **逐字同文案**：
      两平台的「保存网关配置」是同一种操作，反馈方式（静默 vs toast）此前不一致。 */
   "wbStats.gateway.savedStarted": "网关已保存并启动",
