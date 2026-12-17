@@ -1,7 +1,7 @@
 {
   "name": "buddy-switch-rust",
   "private": true,
-  "version": "2026.12.111744",
+  "version": "2026.12.171745",
   "type": "module",
   "scripts": {
     "dev": "vite",
