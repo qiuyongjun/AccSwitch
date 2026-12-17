@@ -18,7 +18,7 @@
 
 use std::sync::Mutex;
 
-use buddy_switch_gateway::qoder::{QoderGateway, QoderGatewayState};
+use buddy_switch_gateway::qoder::{QoderGateway, QoderGatewayConfig, QoderGatewayState};
 use buddy_switch_gateway::{GatewayHost, GatewayProduct};
 
 /// 进程内共享的 Qoder 网关状态（惰性初始化，读一次配置）。
@@ -27,6 +27,32 @@ use buddy_switch_gateway::{GatewayHost, GatewayProduct};
 /// 账号池与真实打进来的请求完全一致。
 pub fn shared_state() -> QoderGatewayState {
     <QoderGateway as GatewayProduct>::shared_state()
+}
+
+/// 保存配置并应用独立监听：先应用成功再落盘；失败恢复旧配置与旧监听。
+pub async fn save_config_and_apply(
+    runtime: &QoderGatewayRuntime,
+    parsed: QoderGatewayConfig,
+) -> Result<Option<String>, String> {
+    let state = shared_state();
+    let previous = state.config.read().await.clone();
+    *state.config.write().await = parsed.clone();
+    let applied = match runtime.apply().await {
+        Ok(addr) => parsed.save().map(|()| addr),
+        Err(error) => Err(error),
+    };
+    match applied {
+        Ok(addr) => {
+            state.log.set_keep(parsed.log_keep);
+            state.log.set_log_bodies(parsed.log_bodies);
+            Ok(addr)
+        }
+        Err(error) => {
+            *state.config.write().await = previous;
+            let _ = runtime.apply().await;
+            Err(error)
+        }
+    }
 }
 
 /// 独立监听生命周期（Tauri managed state）。

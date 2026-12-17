@@ -129,17 +129,20 @@ const USAGE_PAGES: Record<
     credits: ComponentType<UsageViewProps>;
     /** 该平台的数据源能否**跨区域合并**（决定参数条要不要渲染合并态控件）。 */
     mergeScopes: boolean;
+    creditControls: { headerRefresh: boolean; dateFilter: boolean };
   }
 > = {
   workbuddy: {
     tokens: TokenStatsPage,
     credits: CreditStatsPage,
     mergeScopes: true,
+    creditControls: { headerRefresh: false, dateFilter: true },
   },
   trae: {
     tokens: TraeTokenStatsPage,
     credits: TraeCreditsPage,
     mergeScopes: true,
+    creditControls: { headerRefresh: true, dateFilter: true },
   },
   /* Qoder：**单位是 credits，不是 Token**（客户端按 credits 计费、token 计数恒为 0，
      三处取证见 `QoderUsagePage` 文件头）。
@@ -152,6 +155,7 @@ const USAGE_PAGES: Record<
     tokens: QoderUsagePage,
     credits: QoderCreditsPage,
     mergeScopes: false,
+    creditControls: { headerRefresh: false, dateFilter: false },
   },
 };
 
@@ -189,7 +193,7 @@ export default function UsagePage({ defaultTab = "trend" }: { defaultTab?: Usage
     writePreferredCombineAll(next);
   }
 
-  const { tokens: TokenPage, credits: CreditPage, mergeScopes } = USAGE_PAGES[product];
+  const { tokens: TokenPage, credits: CreditPage, mergeScopes, creditControls } = USAGE_PAGES[product];
   /* 页头刷新：只重挂**当前视图**（`key` 变化 ⇒ 子页面重新取数）。
      ⚠️ 不做「全局刷新信号」：四个视图数据源不同，重挂当前视图是唯一不会
      让「另一个视图的空请求」也一起打的方案。 */
@@ -205,7 +209,6 @@ export default function UsagePage({ defaultTab = "trend" }: { defaultTab?: Usage
        但全局持久化偏好仍可能为 true —— 原样透传会让「密钥」视图在看另一区域的日志。 */
     combineAll: combineAll && mergeScopes,
     onViewWindowChange: setViewWindow,
-    refreshToken: reloadKey,
   };
 
   return (
@@ -221,16 +224,18 @@ export default function UsagePage({ defaultTab = "trend" }: { defaultTab?: Usage
           </p>
         </div>
         <div className="grow" />
-        <Button
-          className="shrink-0"
-          variant="outline"
-          size="default"
-          disabled={busy}
-          onClick={() => void run(() => setReloadKey((value) => value + 1))}
-        >
-          {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-          {t("wbStats.token.refresh")}
-        </Button>
+        {(active !== "credits" || creditControls.headerRefresh) && (
+          <Button
+            className="shrink-0"
+            variant="outline"
+            size="default"
+            disabled={busy}
+            onClick={() => void run(() => setReloadKey((value) => value + 1))}
+          >
+            {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+            {t("wbStats.token.refresh")}
+          </Button>
+        )}
       </header>
 
       {/* 子 Tab 条：原型 `.seg` 自带 `margin-bottom:16px`（`demo.js:993`）⇒ `mb-4`。
@@ -248,13 +253,15 @@ export default function UsagePage({ defaultTab = "trend" }: { defaultTab?: Usage
       {/* ★ 视图参数条：**整页唯一一条**，三个平台共用（WB / Trae / Qoder）。
           合并态控件由 `USAGE_PAGES[product].mergeScopes` 决定是否渲染 ——
           Qoder 只有单区域数据源，渲染它等于给一个死开关。 */}
-      <ViewParamBar
-        viewWindow={viewWindow}
-        onViewWindowChange={setViewWindow}
-        combineAll={combineAll}
-        onCombineAllChange={handleCombineAllChange}
-        canMergeScopes={mergeScopes}
-      />
+      {(active !== "credits" || creditControls.dateFilter) && (
+        <ViewParamBar
+          viewWindow={viewWindow}
+          onViewWindowChange={setViewWindow}
+          combineAll={combineAll}
+          onCombineAllChange={handleCombineAllChange}
+          canMergeScopes={mergeScopes}
+        />
+      )}
 
       {/* ⚠️ 不在这里加 `overflow-auto`：子页面**各自有滚动容器**，再套一层会出双滚动条。 */}
       <div className="min-h-0 flex-1">

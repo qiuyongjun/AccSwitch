@@ -97,6 +97,12 @@ export const en = {
   "backup.auto.loadFailed": "Load failed",
   "backup.auto.restored": "Restored from backup",
   "backup.auto.restoreFailed": "Restore failed",
+  "backup.auto.restoreResultTitle": "Restore result",
+  "backup.auto.restorePartial": "{count} sections failed to restore",
+  "backup.auto.restoreRetryDone": "Failed sections were retried",
+  "backup.auto.restoreRetryPartial": "{count} sections still failed to restore",
+  "backup.auto.restoreSnapshot":
+    "A snapshot of the pre-restore state was taken; roll back from “Restore from auto backup”.",
   "backup.auto.refresh": "Refresh",
 
   // ---- Cloud sync (WebDAV, manual upload / download) ----

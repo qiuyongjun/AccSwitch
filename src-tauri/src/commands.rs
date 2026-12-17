@@ -1266,9 +1266,14 @@ pub fn export_diagnostic() -> Result<Value, String> {
 }
 
 /// P7 T02：从自动备份 / 导入前快照**恢复**（覆盖策略；恢复本身也可撤销）。
+///
+/// `only_scopes` 非空 ⇒ 只恢复这些 scope（「重试失败项」），与 `import_backup` 同口径。
 #[tauri::command(rename_all = "camelCase")]
-pub fn restore_auto_backup(file_name: String) -> Result<Value, String> {
-    backup::restore_auto_backup(&file_name)
+pub fn restore_auto_backup(
+    file_name: String,
+    only_scopes: Option<Vec<String>>,
+) -> Result<Value, String> {
+    backup::restore_auto_backup_for(&file_name, &only_scopes.unwrap_or_default())
 }
 
 /// P7 T02：读取自动备份配置（**默认开**，可在设置里关掉，§7 #7）。
@@ -2595,27 +2600,8 @@ pub async fn save_gateway_config(app: tauri::AppHandle, config: Value) -> Result
     let submitted = config.get("config").cloned().unwrap_or(config);
     let parsed: GatewayConfig =
         serde_json::from_value(submitted).map_err(|error| format!("配置格式错误: {error}"))?;
-    parsed.save()?;
-
-    let state = gateway::shared_state();
-    let previous = state.config.read().await.clone();
-    *state.config.write().await = parsed.clone();
-    state.log.set_keep(parsed.log_keep);
-    state.log.set_log_bodies(parsed.log_bodies);
-
-    // ★ 只有「监听相关」字段变了才重新 apply。
-    //   纯策略改动（如 `max_context`）重启监听毫无意义，而在多实例 / 端口被占时
-    //   重启会失败并让整次保存报错 —— 前端就会把开关回滚，表现为「点了没反应」。
-    let listener_changed = previous.enabled != parsed.enabled
-        || previous.bind_addr != parsed.bind_addr
-        || previous.port != parsed.port
-        || previous.allow_non_loopback != parsed.allow_non_loopback;
     let runtime = app.state::<gateway::GatewayRuntime>();
-    let addr = if listener_changed {
-        runtime.apply().await?
-    } else {
-        runtime.addr()
-    };
+    let addr = gateway::save_config_and_apply(&runtime, parsed.clone()).await?;
     Ok(json!({
         "ok": true,
         "config": parsed,
@@ -3775,15 +3761,8 @@ pub async fn save_trae_gateway_config(
     let submitted = config.get("config").cloned().unwrap_or(config);
     let parsed: buddy_switch_gateway::trae::TraeGatewayConfig =
         serde_json::from_value(submitted).map_err(|error| format!("配置格式错误: {error}"))?;
-    parsed.save()?;
-
-    let state = trae_gateway::shared_state();
-    *state.config.write().await = parsed.clone();
-    state.log.set_keep(parsed.log_keep);
-    state.log.set_log_bodies(parsed.log_bodies);
-
     let runtime = app.state::<trae_gateway::TraeGatewayRuntime>();
-    let addr = runtime.apply().await?;
+    let addr = trae_gateway::save_config_and_apply(&runtime, parsed.clone()).await?;
     Ok(json!({
         "ok": true,
         "config": parsed,
@@ -4254,13 +4233,8 @@ pub async fn save_unified_gateway_config(
     // ★ 不在册的命名空间 / 非法的默认命名空间 ⇒ **明确报错**（不静默丢弃用户填的值，
     //   否则用户会看到「明明加了却没生效」）
     parsed.validate()?;
-    parsed.save()?;
-
-    let state = unified_gateway::shared_state();
-    state.set_config(parsed.clone()).await;
-
     let runtime = app.state::<unified_gateway::UnifiedGatewayRuntime>();
-    let addr = runtime.apply().await?;
+    let addr = unified_gateway::save_config_and_apply(&runtime, parsed.clone()).await?;
     Ok(json!({ "ok": true, "config": parsed, "running": addr.is_some(), "addr": addr }))
 }
 
@@ -4782,15 +4756,8 @@ pub async fn save_qoder_gateway_config(
     let submitted = config.get("config").cloned().unwrap_or(config);
     let parsed: buddy_switch_gateway::qoder::QoderGatewayConfig =
         serde_json::from_value(submitted).map_err(|error| format!("配置格式错误: {error}"))?;
-    parsed.save()?;
-
-    let state = qoder_gateway::shared_state();
-    *state.config.write().await = parsed.clone();
-    state.log.set_keep(parsed.log_keep);
-    state.log.set_log_bodies(parsed.log_bodies);
-
     let runtime = app.state::<qoder_gateway::QoderGatewayRuntime>();
-    let addr = runtime.apply().await?;
+    let addr = qoder_gateway::save_config_and_apply(&runtime, parsed.clone()).await?;
     Ok(json!({
         "ok": true,
         "config": parsed,

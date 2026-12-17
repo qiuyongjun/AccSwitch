@@ -314,6 +314,16 @@ fn strip_local_state(envelope: &mut Value) {
     }
 }
 
+/// 快照 / 导出组装时读取账号分区的策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountReadMode {
+    /// 账号库不可读 ⇒ 整份 envelope 构建失败（导出与自动备份用：绝不产出「账号为空」的文件）。
+    Strict,
+    /// 账号库不可读 ⇒ 跳过该作用域的 `accounts` 分区（导入 / 恢复前的补偿快照用：
+    /// 不因本机损坏阻断恢复，也不写空数组，避免回滚时用空账号覆盖已恢复的数据）。
+    SkipUnreadable,
+}
+
 /// 组装 envelope（**不剥离**凭据）：导出与本地快照共用同一组装逻辑。
 ///
 /// - **按 scope 分组**（不是按平台）：加平台 / 区域时备份**自动覆盖，代码零改动**（§1.11）；
@@ -323,6 +333,14 @@ fn strip_local_state(envelope: &mut Value) {
 fn build_envelope(
     selection: &BackupSelection,
     includes_credentials: bool,
+) -> Result<Value, String> {
+    build_envelope_with_accounts(selection, includes_credentials, AccountReadMode::Strict)
+}
+
+fn build_envelope_with_accounts(
+    selection: &BackupSelection,
+    includes_credentials: bool,
+    account_mode: AccountReadMode,
 ) -> Result<Value, String> {
     let mut scopes = serde_json::Map::new();
     for scope in Scope::all() {
@@ -337,7 +355,14 @@ fn build_envelope(
             if !wanted {
                 continue;
             }
-            let value = (spec.read)(scope)?;
+            let value = match (spec.read)(scope) {
+                Ok(value) => value,
+                // 只有补偿快照走这里：跳过不可读账号分区（不写空数组），让恢复 / 导入继续。
+                Err(_) if account_mode == AccountReadMode::SkipUnreadable && spec.id == "accounts" => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             scope_object.insert(spec.id.to_string(), value);
         }
         scopes.insert(scope.as_str().to_string(), Value::Object(scope_object));
@@ -710,8 +735,17 @@ fn import_backup_inner(
 ///
 /// 快照**全量保真**（含凭据与加密信封）：它是「撤销导入」的依据，且只落在本机 —— 与
 /// 「导出给他人」（剥离凭据）不同。写入后按 [`config::AUTO_BACKUP_KEEP`] 清理最旧备份。
+///
+/// ★ **补偿快照跳过不可读账号分区**：走 [`AccountReadMode::SkipUnreadable`] —— 某作用域
+/// 账号库损坏 / 为空白时省略该作用域的 `accounts` 分区（**不写空数组**），让导入 / 恢复
+/// 在损坏场景下仍能进行（否则备份安全网的恢复入口会被整体阻断，且回滚空快照会覆盖已恢复
+/// 的账号）。自动备份仍走严格读，读取失败即中止，绝不产生「账号为空」的备份。
 pub fn snapshot_before_import() -> Result<String, String> {
-    let envelope = build_envelope(&full_selection(), true)?;
+    let envelope = build_envelope_with_accounts(
+        &full_selection(),
+        true,
+        AccountReadMode::SkipUnreadable,
+    )?;
     // ★ 先**占名**再写内容：`exists()` 探测与写入之间还有一个窗口，两个进程
     //   （桌面端 + WebUI）同时导入时都会探到「这个名字空着」，后写者覆盖先写者 ——
     //   最初那个恢复点（唯一能撤销第一次导入的依据）永久消失。
@@ -785,13 +819,34 @@ fn claim_snapshot_path(dir: &std::path::Path, stamp: &str) -> Result<std::path::
 /// **幂等**：当日文件已存在 ⇒ 直接返回（不重复产生、不重复读全量）。
 /// **是否启用由宿主决定**（`config::is_auto_backup_enabled()`：默认开、可在设置里关掉，
 /// §7 #7）—— 本函数只负责「产生一份全量快照」。
+///
+/// ★ **读取失败即中止**：`build_envelope` 里的账号分区是严格读；账号库损坏 / 读取失败
+/// 会在**写盘前**返回 `Err`，绝不产生一份「账号为空」的自动备份（否则之后恢复它会
+/// 清空原本正常的账号库）。
 pub fn auto_backup() -> Result<String, String> {
     let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let path = config::backup_dir().join(config::auto_backup_file_name(&date));
     if path.exists() {
         return Ok(path.to_string_lossy().into_owned());
     }
+    // 实际尝试备份时才记操作日志（幂等命中不产生噪声）；失败写入 ERROR，
+    // 让诊断包 recentErrors / 运行日志能看到「自动备份为何中止」。
+    let op = crate::modules::operation_log::Operation::start("backup-auto", "global");
+    let result = auto_backup_inner(path, &op);
+    match &result {
+        Ok(_) => op.finish("ok"),
+        Err(error) => op.fail("failed", error),
+    }
+    result
+}
+
+fn auto_backup_inner(
+    path: std::path::PathBuf,
+    op: &crate::modules::operation_log::Operation,
+) -> Result<String, String> {
+    op.stage("build_envelope");
     let envelope = build_envelope(&full_selection(), true)?;
+    op.stage("write_snapshot");
     write_envelope_file(&path, &envelope)?;
     config::prune_managed_backups(config::AUTO_BACKUP_KEEP);
     Ok(path.to_string_lossy().into_owned())
@@ -812,10 +867,18 @@ pub fn list_auto_backups() -> Result<Value, String> {
 /// 恢复本身也**先快照**（见 [`restore_backup_text`]）⇒ 恢复动作可撤销；且只有**受管**备份
 /// （自动备份 / 导入前快照，且是裸文件名）可被恢复 —— 恢复入口不得被用来读任意文件。
 pub fn restore_auto_backup(file_name: &str) -> Result<Value, String> {
+    restore_auto_backup_for(file_name, &[])
+}
+
+/// 从受管备份恢复，`only_scopes` 非空时**只恢复列出的作用域**（「重试失败项」）。
+///
+/// 与 [`import_backup`] 的 `only_scopes` 同一口径：重试不能回退到别的文件，也不能把
+/// 已成功的 scope 再跑一遍。
+pub fn restore_auto_backup_for(file_name: &str, only_scopes: &[String]) -> Result<Value, String> {
     let path = resolve_managed_backup_path(file_name)?;
     let text =
         std::fs::read_to_string(&path).map_err(|error| format!("读取备份文件失败：{error}"))?;
-    restore_backup_text(&text)
+    restore_backup_text_for(&text, only_scopes)
 }
 
 /// ★ 恢复：**把备份里有的分区整份替换成本地现状**（不是合并）。
@@ -842,6 +905,14 @@ pub fn restore_auto_backup(file_name: &str) -> Result<Value, String> {
 /// 整份替换没有「新增 / 跳过」：写入的条目一律计入 `overwritten`（配置 / 网关按顶层键数）。
 /// 返回体带 `"mode": "replace"`，前端可据此区分「撤销」与「合并导入」。
 pub fn restore_backup_text(text: &str) -> Result<Value, String> {
+    restore_backup_text_for(text, &[])
+}
+
+/// [`restore_backup_text`] 的 `only_scopes` 版本（「只重试失败项」）。
+///
+/// 与 [`import_backup`] 同一条过滤：不在名单里的 scope **整段跳过**（连读都不读），
+/// 因此重试不会重新处理已成功的分区，也不会因为别处损坏再次失败。
+pub fn restore_backup_text_for(text: &str, only_scopes: &[String]) -> Result<Value, String> {
     let envelope = parse_envelope(text)?;
 
     // ★ 恢复前强制快照（与导入同一条铁律）：恢复本身也要可撤销。
@@ -853,6 +924,9 @@ pub fn restore_backup_text(text: &str) -> Result<Value, String> {
     let mut failed = 0usize;
 
     for (scope_key, scope_value) in envelope_scopes(&envelope) {
+        if !only_scopes.is_empty() && !only_scopes.iter().any(|key| key == &scope_key) {
+            continue;
+        }
         // 未知 scope ⇒ 该分区整体拒绝并报错（其余照常，§1.6），与导入同一口径。
         let scope = match resolve_scope_key(&scope_key) {
             Ok(scope) => scope,
@@ -2255,6 +2329,133 @@ mod tests {
         assert!(
             config::managed_backup_files().is_empty(),
             "损坏文件不得产生快照"
+        );
+
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★ 2026-12-15 回归：恢复部分失败后「只重试失败项」必须只处理列出 scope。
+    ///
+    /// 可证伪：去掉 `restore_backup_text_for` 的 `only_scopes` 过滤 ⇒ 重试会再次整份
+    /// 恢复 `wb-cn`，把期间新写入的 C 覆盖回备份里的 B。
+    #[test]
+    fn restore_retry_only_touches_listed_scopes() {
+        let home = isolated_home("restore-retry-scopes");
+        let _guard = crate::modules::config::HomeOverrideGuard::set(&home);
+        let region = crate::modules::region::Region::Cn;
+
+        crate::modules::account::save_accounts_for(
+            region,
+            &[json!({ "id": "a", "uid": "u-a", "nickname": "A" })],
+        )
+        .expect("seed A");
+
+        let envelope = json!({
+            "kind": BACKUP_KIND,
+            "formatVersion": SUPPORTED_FORMAT_VERSION,
+            "includesCredentials": true,
+            "scopes": {
+                "wb-cn": { "accounts": [{ "id": "b", "uid": "u-b", "nickname": "B" }] },
+                "qoder-cn": { "config": { "theme": "dark" } },
+            }
+        });
+        let file_name = config::auto_backup_file_name("2026-01-01");
+        let backup_path = config::backup_dir().join(&file_name);
+        write_envelope_file(&backup_path, &envelope).expect("写备份");
+
+        // 让 qoder 配置目录暂时不可写：该分区恢复失败，wb-cn 成功，形成部分失败态。
+        let qoder_dir = crate::modules::qoder::paths::settings_file()
+            .parent()
+            .expect("qoder 配置父目录")
+            .to_path_buf();
+        std::fs::write(&qoder_dir, "blocked").expect("占住 qoder 目录路径");
+
+        let summary = restore_auto_backup(&file_name).expect("恢复编排应返回部分失败汇总");
+        assert_eq!(summary["failed"], json!(1), "{summary}");
+        assert_eq!(
+            summary["retryableScopes"],
+            json!(["qoder-cn"]),
+            "只有失败的 qoder-cn 可重试：{summary}"
+        );
+        // wb-cn 已成功恢复为 B。
+        let accounts = crate::modules::account::load_accounts_for(region);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0]["uid"], json!("u-b"), "wb-cn 应已恢复为 B");
+
+        // 修好 qoder 目录；期间 wb-cn 被改成 C。
+        std::fs::remove_file(&qoder_dir).expect("移除占位文件");
+        crate::modules::account::save_accounts_for(
+            region,
+            &[json!({ "id": "c", "uid": "u-c", "nickname": "C" })],
+        )
+        .expect("写 C");
+
+        let retried =
+            restore_auto_backup_for(&file_name, &["qoder-cn".to_string()]).expect("重试恢复应成功");
+        assert_eq!(retried["failed"], json!(0), "{retried}");
+        let rows = retried["perScope"].as_array().expect("perScope");
+        assert_eq!(rows.len(), 1, "重试只应处理 qoder-cn：{retried}");
+        assert_eq!(rows[0]["scope"], json!("qoder-cn"));
+        assert_eq!(
+            crate::modules::account::load_accounts_for(region)[0]["uid"],
+            json!("u-c"),
+            "重试不得重新恢复已成功的 wb-cn（C 不能被覆盖回 B）"
+        );
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(crate::modules::qoder::paths::settings_file())
+                .expect("读回 Qoder 设置"),
+        )
+        .expect("解析 Qoder 设置");
+        assert_eq!(settings["theme"], json!("dark"), "失败的 qoder-cn 应被恢复");
+
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★ 2026-12-16 回归：本机账号库为空白文件时，恢复仍可进行并写回备份里的账号。
+    ///
+    /// 可证伪：补偿快照改回严格读 ⇒ `restore_auto_backup` 在写回任何分区前报错；
+    /// 补偿快照把不可读账号库写成空数组 ⇒ 回滚快照会留下空账号分区（本用例断言被跳过）。
+    #[test]
+    fn restore_recovers_blank_accounts_library() {
+        let home = isolated_home("restore-blank-accounts");
+        let _guard = crate::modules::config::HomeOverrideGuard::set(&home);
+        let region = crate::modules::trae::region::TraeRegion::Cn;
+        let accounts_path = crate::modules::trae::paths::accounts_file_for_region(region);
+        std::fs::create_dir_all(accounts_path.parent().expect("父目录")).expect("建目录");
+        std::fs::write(&accounts_path, "  \n").expect("写空白账号库");
+
+        let envelope = json!({
+            "kind": BACKUP_KIND,
+            "formatVersion": SUPPORTED_FORMAT_VERSION,
+            "includesCredentials": true,
+            "scopes": {
+                "trae-cn": {
+                    "accounts": {
+                        "accounts": [{ "UserID": "u-trae", "name": "u-trae", "jwt": "jwt-new" }],
+                        "deviceBindings": null
+                    }
+                }
+            }
+        });
+        let file_name = config::auto_backup_file_name("2026-01-02");
+        let backup_path = config::backup_dir().join(&file_name);
+        write_envelope_file(&backup_path, &envelope).expect("写备份");
+
+        let summary = restore_auto_backup(&file_name).expect("空白账号库不得阻断恢复");
+        assert_eq!(summary["failed"], json!(0), "{summary}");
+        let accounts = crate::modules::trae::account::load_accounts_for_region(region);
+        assert_eq!(accounts.accounts.len(), 1, "备份里的账号应写回空白库");
+        assert_eq!(accounts.accounts[0].user_id.as_deref(), Some("u-trae"));
+
+        let snapshot_path = summary["snapshotPath"].as_str().expect("snapshotPath");
+        let snapshot: Value =
+            serde_json::from_str(&std::fs::read_to_string(snapshot_path).expect("读回补偿快照"))
+                .expect("解析补偿快照");
+        assert!(
+            snapshot["scopes"]["trae-cn"].get("accounts").is_none(),
+            "不可读账号分区必须被跳过，而不是写成空数组：{snapshot}"
         );
 
         drop(_guard);

@@ -94,6 +94,13 @@ import type { CheckinStatusEntry } from "@/lib/api";
 import { accountSearchText } from "@/lib/account-search";
 import { lastSevenDays, localDateKey } from "@/lib/checkin-history";
 import {
+  captureCheckinSeq,
+  filterFreshCheckinEntries,
+  isCheckinResponseFresh,
+  recordCheckinWrite,
+  type CheckinSeqMap,
+} from "@/lib/checkin-write-seq";
+import {
   filterAccounts,
   groupAccounts,
   hasActiveFilter,
@@ -1449,6 +1456,16 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   const updateCheckinMap = useTraeCheckinStatusStore((state) => state.update);
 
   /**
+   * 逐账号签到读数的**写入代次**（`uid → 单调递增序号`）：
+   * 手动刷新成功 / 签到成功 / 接受一次有效补取结果算「写入」，在途旧查询的响应据此作废 ——
+   * 签到成功后晚到的「未签到」旧读数不得覆盖刚写入的事实。
+   * 失败读数只合并展示「读不到」，不推进代次（否则会把并发的成功刷新判过期丢弃）。
+   */
+  const checkinWriteSeq = useRef<CheckinSeqMap>({});
+  /** 首屏补取每批发出时的代次快照（`accept` 据此逐条验收）。 */
+  const checkinFillSeq = useRef<CheckinSeqMap>({});
+
+  /**
    * 把「本轮签到**确实成功**」的账号在 `checkinMap` 里就地置为已签到。
    *
    * ## 为什么必须就地改，而不是等下一次「刷新签到状态」
@@ -1469,6 +1486,9 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
    */
   function markCheckinMapChecked(userIds: string[]) {
     if (userIds.length === 0) return;
+    /* ★ 先推进写入代次（即使该账号当前没有上游条目）：在途的自动补取 / 手动刷新
+       响应晚到时会被判为过期并丢弃，不能把「已签到」覆盖回「未签到」。 */
+    for (const userId of userIds) recordCheckinWrite(checkinWriteSeq.current, userId);
     updateCheckinMap(checkinMapKey, (prev) => {
       let changed = false;
       const next = { ...prev };
@@ -1508,11 +1528,18 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
             if (!synced.ok) throw synced.error;
           } else if (kind === "checkin") {
             /* 只问这一个账号（批量接口传 1 个 id 即可，不新增「单账号」变体）。 */
+            const seqAtStart = captureCheckinSeq(checkinWriteSeq.current, [account.userId]);
             const map = await api.getTraeCheckinStatusMap(variant, [account.userId]);
-            mergeCheckinMap(checkinMapKey, map);
             const current = map[account.userId];
-            /* ★ 缺条目 = 没取得数据（账号已删 / 后端未回）⇒ 读取失败，不亮「已更新」。 */
+            /* 响应回来前已有更新的写入（例如手动签到成功）⇒ 这份旧读数作废。 */
+            if (!isCheckinResponseFresh(checkinWriteSeq.current, seqAtStart, account.userId)) {
+              throw new SupersededRefreshError();
+            }
+            mergeCheckinMap(checkinMapKey, map);
+            /* ★ 缺条目 = 没取得数据（账号已删 / 后端未回）⇒ 读取失败，不亮「已更新」。
+               失败读数不推进写入代次 —— 否则会把并发到达的成功刷新判成过期。 */
             if (!current || !current.ok) throw new Error(current?.error ?? t("shared.refreshPart.fail"));
+            recordCheckinWrite(checkinWriteSeq.current, account.userId);
           } else {
             /* 凭据状态 = 重取账号元数据（JWT 有效期 / 需重登标记都在列表载荷里）。
                同样把快照读取失败抛给刷新状态管理层。 */
@@ -1745,19 +1772,34 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     }
   }
 
-  /** 批量「刷新签到状态」：一次调用问全部勾选账号（只读端点，不触发领取）。 */
+  /** 批量「刷新签到状态」：分批调用只读端点（每批 ≤50），不触发领取。 */
   async function batchRefreshCheckin() {
     if (batchBusy) return;
     const targets = accounts.filter((account) => selectedKeys.has(selectionKey(account.userId)));
     if (targets.length === 0) return;
     setBatchBusy(true);
     try {
-      const map = await api.getTraeCheckinStatusMap(variant, targets.map((account) => account.userId));
-      mergeCheckinMap(checkinMapKey, map);
-      const failed = targets.filter((account) => !map[account.userId]?.ok).length;
+      const ids = targets.map((account) => account.userId);
+      const seqAtStart = captureCheckinSeq(checkinWriteSeq.current, ids);
+      const map = await api.getTraeCheckinStatusMap(variant, ids);
+      /* 只合并仍属当前写入代次的条目：期间手动签到成功的账号以新写入为准。 */
+      const freshIds = ids.filter((uid) =>
+        isCheckinResponseFresh(checkinWriteSeq.current, seqAtStart, uid),
+      );
+      const fresh = filterFreshCheckinEntries(checkinWriteSeq.current, seqAtStart, map);
+      const failed = freshIds.filter((uid) => !fresh[uid]?.ok).length;
+      for (const [uid, entry] of Object.entries(fresh)) {
+        if (entry.ok) recordCheckinWrite(checkinWriteSeq.current, uid);
+      }
+      mergeCheckinMap(checkinMapKey, fresh);
       if (!aliveRef.current) return;
-      if (failed === 0) toast.success(t("trae.page.accounts.quickRefreshDone", { n: targets.length }));
-      else toast.warning(t("trae.page.accounts.quickRefreshPartial", { n: failed }));
+      /* 被更新的写入取代的账号不计入本轮刷新；提示按实际仍属当前代次的账号数报。 */
+      if (freshIds.length === 0) return;
+      if (failed === 0) {
+        toast.success(t("trae.page.accounts.quickRefreshDone", { n: freshIds.length }));
+      } else {
+        toast.warning(t("trae.page.accounts.quickRefreshPartial", { n: failed }));
+      }
     } catch (e) {
       if (aliveRef.current) toast.error(t("shared.refreshPart.fail"), { description: api.asError(e) });
     } finally {
@@ -1933,17 +1975,33 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     setQuickActionBusy("refresh");
     try {
       const ids = accounts.map((account) => account.userId);
-      /* 积分（批量端点）与签到状态（一次批量查询）互不依赖 ⇒ 并行。 */
+      const checkinSeqAtStart = captureCheckinSeq(checkinWriteSeq.current, ids);
+      /* 积分（批量端点）与签到状态（API 层按每批 ≤50 分批）互不依赖 ⇒ 并行。 */
       const [credits, checkin] = await Promise.allSettled([
         /* 不传 userId = 该产品线全部（后端有批量端点，不必逐账号）。 */
         api.traeRefreshCredits(undefined, variant),
         api.getTraeCheckinStatusMap(variant, ids),
       ]);
-      if (checkin.status === "fulfilled") {
-        mergeCheckinMap(checkinMapKey, checkin.value);
-      }
       /* 必须在积分落盘**之后**读快照；积分请求失败也要回读（部分成功的账号已更新）。 */
       const snapshotResult = await loadAllWithResult();
+      /* 被更新的写入取代的账号不算「缺失」：它已有更新的确定事实（签到成功等）。
+         必须在推进写入代次**之前**判定，否则刚接受的条目会被误判成「已被取代」。 */
+      let freshCheckinIds: string[] = [];
+      let freshCheckinEntries: Record<string, CheckinStatusEntry> = {};
+      if (checkin.status === "fulfilled") {
+        freshCheckinIds = ids.filter((uid) =>
+          isCheckinResponseFresh(checkinWriteSeq.current, checkinSeqAtStart, uid),
+        );
+        freshCheckinEntries = filterFreshCheckinEntries(
+          checkinWriteSeq.current,
+          checkinSeqAtStart,
+          checkin.value,
+        );
+        for (const [uid, entry] of Object.entries(freshCheckinEntries)) {
+          if (entry.ok) recordCheckinWrite(checkinWriteSeq.current, uid);
+        }
+        mergeCheckinMap(checkinMapKey, freshCheckinEntries);
+      }
 
       /* 失败原因一并带出：只报「刷新失败」时用户看不出下一步（凭据失效要重新登录）。 */
       const creditsFailureReason =
@@ -1964,17 +2022,20 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
                 ? "fail"
                 : "partial";
 
-      const checkinEntries = checkin.status === "fulfilled" ? Object.values(checkin.value) : [];
+      const checkinMapValues = freshCheckinEntries;
+      const checkinEntries = Object.values(checkinMapValues);
       const checkinFailed = checkinEntries.filter((entry) => !entry.ok).length;
-      const checkinMissing = Math.max(0, ids.length - checkinEntries.length);
+      const checkinMissing = Math.max(0, freshCheckinIds.length - checkinEntries.length);
       const checkinOutcome: RefreshLayerOutcome =
         checkin.status === "rejected"
           ? "fail"
-          : checkinFailed === 0 && checkinMissing === 0
+          : freshCheckinIds.length === 0
             ? "ok"
-            : checkinFailed + checkinMissing >= ids.length
-              ? "fail"
-              : "partial";
+            : checkinFailed === 0 && checkinMissing === 0
+              ? "ok"
+              : checkinFailed + checkinMissing >= freshCheckinIds.length
+                ? "fail"
+                : "partial";
 
       /* 快照被后发请求取代时，既不是成功也不是失败：本轮结论不可得，按「部分失败」处理，
          避免把过期结果说成「已刷新」。 */
@@ -2172,7 +2233,17 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
       return account ? checkinDisplayStateOf(account) !== "checked" : false;
     },
     fetchMap: (ids) => api.getTraeCheckinStatusMap(variant, ids),
-    onEntries: (entries) => mergeCheckinMap(checkinMapKey, entries),
+    onFetchStart: (ids) => {
+      Object.assign(checkinFillSeq.current, captureCheckinSeq(checkinWriteSeq.current, ids));
+    },
+    /* 响应落地前若该账号已有手动签到 / 手动刷新写入，这份旧读数丢弃。 */
+    accept: (uid) =>
+      isCheckinResponseFresh(checkinWriteSeq.current, checkinFillSeq.current, uid),
+    /* 补取落地不推进写入代次：它只是把已知读数补全，不是新的写入事实。
+       若在这里推进代次，先发出、后落地的补取会把后发出的手动刷新整批作废。 */
+    onEntries: (entries) => {
+      mergeCheckinMap(checkinMapKey, entries);
+    },
     isStale: () => !aliveRef.current,
   });
 

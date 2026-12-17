@@ -274,6 +274,9 @@ function QoderAccountsPanel({
     checkinResult,
     setCheckinResult,
     markCheckinWrite,
+    captureCheckinWriteSeq,
+    isCheckinWriteFresh,
+    filterFreshCheckinWriteSeq,
     applySnapshot,
     markAttempted,
   } = useQoderCheckinModel({
@@ -1153,16 +1156,24 @@ function QoderAccountsPanel({
           toast.success(t("qoder.page.accounts.quickRefreshDone", { n: ids.length }));
         }
       } else if (kind === "checkin") {
+        const seqAtStart = captureCheckinWriteSeq(ids);
         const map = await api.qoderCheckinStatusMap(scope, ids);
-        for (const uid of Object.keys(map)) markCheckinWrite(uid);
-        setCheckinMap((prev) => ({ ...prev, ...map }));
+        /* 只合并仍属当前写入代次的条目：期间签到成功 / 手动刷新的账号以新写入为准。 */
+        const freshIds = ids.filter((uid) => isCheckinWriteFresh(seqAtStart, uid));
+        const failed = freshIds.filter((uid) => !map[uid]?.ok).length;
+        const fresh = filterFreshCheckinWriteSeq(seqAtStart, map);
+        for (const [uid, entry] of Object.entries(fresh)) {
+          if (entry.ok) markCheckinWrite(uid);
+        }
+        setCheckinMap((prev) => ({ ...prev, ...fresh }));
         invalidateEnrichmentFreshness();
-        const failed = ids.filter((uid) => !map[uid]?.ok);
         if (!aliveRef.current) return;
-        if (failed.length > 0) {
-          toast.error(t("qoder.page.accounts.quickRefreshPartial", { n: failed.length }));
+        /* 被更新的写入取代的账号不计入本轮刷新；提示按实际仍属当前代次的账号数报。 */
+        if (freshIds.length === 0) return;
+        if (failed > 0) {
+          toast.error(t("qoder.page.accounts.quickRefreshPartial", { n: failed }));
         } else {
-          toast.success(t("qoder.page.accounts.quickRefreshDone", { n: ids.length }));
+          toast.success(t("qoder.page.accounts.quickRefreshDone", { n: freshIds.length }));
         }
       } else if (!(await reload())) {
         if (aliveRef.current) toast.error(t("shared.refreshPart.fail"));
@@ -1184,6 +1195,7 @@ function QoderAccountsPanel({
     setQuickBusy("refresh");
     try {
       const ids = rows.map((row) => row.uid);
+      const checkinSeqAtStart = captureCheckinWriteSeq(ids);
       /* ⚠️ 局部名用 `checkinTask` 而不是 `checkinResult`：后者现在是签到域 hook 的
          结果条 state（见 `useQoderCheckinModel`），同名会把「结果条」误读成「本轮快照」。 */
       const [creditsResult, checkinTask, accountsResult] = await Promise.allSettled([
@@ -1195,9 +1207,16 @@ function QoderAccountsPanel({
         setCredits(Object.fromEntries(creditsResult.value.accounts.map((row) => [row.uid, row])));
         rememberCredits(creditsResult.value.accounts);
       }
+      /* 只合并仍属当前写入代次的条目：期间签到成功 / 手动刷新的账号以新写入为准。 */
+      const freshCheckin =
+        checkinTask.status === "fulfilled"
+          ? filterFreshCheckinWriteSeq(checkinSeqAtStart, checkinTask.value)
+          : {};
       if (checkinTask.status === "fulfilled") {
-        for (const uid of Object.keys(checkinTask.value)) markCheckinWrite(uid);
-        setCheckinMap((prev) => ({ ...prev, ...checkinTask.value }));
+        for (const [uid, entry] of Object.entries(freshCheckin)) {
+          if (entry.ok) markCheckinWrite(uid);
+        }
+        setCheckinMap((prev) => ({ ...prev, ...freshCheckin }));
       }
       if (creditsResult.status === "fulfilled" || checkinTask.status === "fulfilled") {
         invalidateEnrichmentFreshness();
@@ -1208,7 +1227,7 @@ function QoderAccountsPanel({
         Number(checkinTask.status === "rejected") +
         Number(
           checkinTask.status === "fulfilled" &&
-            Object.values(checkinTask.value).some((entry) => !entry.ok),
+            Object.values(freshCheckin).some((entry) => !entry.ok),
         ) +
         Number(accountsResult.status === "rejected" || !accountsResult.value);
       if (!aliveRef.current) return true;

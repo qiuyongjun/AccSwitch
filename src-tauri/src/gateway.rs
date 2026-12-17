@@ -15,11 +15,55 @@
 
 use std::sync::Mutex;
 
-use buddy_switch_gateway::{GatewayHost, GatewayProduct, GatewayState, WbGateway};
+use buddy_switch_gateway::{GatewayConfig, GatewayHost, GatewayProduct, GatewayState, WbGateway};
 
 /// 进程内共享的网关状态（惰性初始化，读一次配置）。
 pub fn shared_state() -> GatewayState {
     <WbGateway as GatewayProduct>::shared_state()
+}
+
+/// 保存配置并应用独立监听：监听相关字段变化时先应用、成功后再落盘；
+/// 任一步失败恢复旧配置并重新应用旧监听，磁盘不会留下错误配置。
+///
+/// 纯策略改动（如 `max_context`）不重启监听，直接落盘并同步共享状态。
+pub async fn save_config_and_apply(
+    runtime: &GatewayRuntime,
+    parsed: GatewayConfig,
+) -> Result<Option<String>, String> {
+    let state = shared_state();
+    let previous = state.config.read().await.clone();
+    let listener_changed = previous.enabled != parsed.enabled
+        || previous.bind_addr != parsed.bind_addr
+        || previous.port != parsed.port
+        || previous.allow_non_loopback != parsed.allow_non_loopback;
+
+    if !listener_changed {
+        parsed.save()?;
+        *state.config.write().await = parsed.clone();
+        state.log.set_keep(parsed.log_keep);
+        state.log.set_log_bodies(parsed.log_bodies);
+        return Ok(runtime.addr());
+    }
+
+    // `GatewayHost::start` 会先停旧监听再绑定新地址：绑定失败时旧网关已经被停掉，
+    // 所以失败必须恢复旧配置并重新 apply，旧监听才会重新起来。
+    *state.config.write().await = parsed.clone();
+    let applied = match runtime.apply().await {
+        Ok(addr) => parsed.save().map(|()| addr),
+        Err(error) => Err(error),
+    };
+    match applied {
+        Ok(addr) => {
+            state.log.set_keep(parsed.log_keep);
+            state.log.set_log_bodies(parsed.log_bodies);
+            Ok(addr)
+        }
+        Err(error) => {
+            *state.config.write().await = previous;
+            let _ = runtime.apply().await;
+            Err(error)
+        }
+    }
 }
 
 /// 独立监听生命周期（Tauri managed state）。
@@ -129,5 +173,57 @@ mod tests {
 
         let runtime = GatewayRuntime::new();
         assert_apply_serialized(runtime.apply_lock(), || runtime.apply()).await;
+    }
+
+    /// 端口/监听应用失败时：错误配置不得落盘，旧配置与旧监听必须恢复。
+    #[tokio::test]
+    async fn save_config_rolls_back_state_and_listener_when_apply_fails() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let home = isolated_home("save-rollback-wb");
+        let config_file = home.join(".buddy-switch").join("gateway_config.json");
+        let runtime = GatewayRuntime::new();
+
+        // port=0 由系统分配空闲端口；先让网关真实跑起来。
+        let running = GatewayConfig {
+            enabled: true,
+            bind_addr: "127.0.0.1".to_string(),
+            port: 0,
+            ..Default::default()
+        };
+        assert!(save_config_and_apply(&runtime, running.clone())
+            .await
+            .expect("启动旧监听")
+            .is_some());
+        assert!(runtime.is_running());
+        let before = std::fs::read_to_string(&config_file).expect("读配置");
+
+        // 非法监听地址 ⇒ apply 失败。
+        let broken = GatewayConfig {
+            bind_addr: "not-an-ip".to_string(),
+            ..running
+        };
+        let error = save_config_and_apply(&runtime, broken)
+            .await
+            .expect_err("非法地址必须失败");
+        assert!(error.contains("监听地址无效"), "error: {error}");
+
+        assert_eq!(
+            std::fs::read_to_string(&config_file).expect("读配置"),
+            before,
+            "失败保存不得改写磁盘配置"
+        );
+        let current = shared_state().config.read().await.clone();
+        assert!(current.enabled, "共享配置应回滚到旧值");
+        assert_eq!(current.bind_addr, "127.0.0.1");
+        assert_eq!(current.port, 0);
+        assert!(runtime.is_running(), "回滚后旧监听应重新启动");
+
+        let stopped = GatewayConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        save_config_and_apply(&runtime, stopped)
+            .await
+            .expect("清理监听");
     }
 }

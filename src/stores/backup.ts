@@ -18,6 +18,7 @@
 import { create } from "zustand";
 
 import { readAppSettingsSnapshot } from "@/lib/app-settings-snapshot";
+import type { BackupOperationOrigin } from "@/lib/backup-retry";
 import {
   buildSelectionState,
   defaultBackupSelection,
@@ -50,6 +51,13 @@ interface BackupState {
   preview: ImportPreview | null;
   /** 导入结果（`null` = 尚未导入）。 */
   result: ImportSummary | null;
+  /**
+   * `result` 对应的**操作来源**（导入的文件文本 / 恢复的备份文件名）。
+   *
+   * 「重试失败项」必须回到本次操作实际使用的文件；不能拿导入面板里残留的
+   * `fileTextRef` 猜来源（先选 A 预览、再恢复 B 失败时会误把 A 重新导入）。
+   */
+  resultOrigin: BackupOperationOrigin | null;
   /** 导出 / 导入进行中（按钮内 `<Loader2>`，**不是**区块加载态）。 */
   pending: boolean;
   /** 自动备份配置（`null` = 尚未读取）。 */
@@ -63,6 +71,7 @@ interface BackupState {
   setConflict: (policy: BackupConflictPolicy) => void;
   setPreview: (preview: ImportPreview | null) => void;
   setResult: (result: ImportSummary | null) => void;
+  setResultOrigin: (origin: BackupOperationOrigin | null) => void;
   setPending: (pending: boolean) => void;
   setAutoConfig: (config: AutoBackupConfig | null) => void;
   setAutoBackups: (list: AutoBackupEntry[]) => void;
@@ -89,6 +98,7 @@ export const useBackupStore = create<BackupState>((set, get) => ({
   conflict: DEFAULT_CONFLICT_POLICY,
   preview: null,
   result: null,
+  resultOrigin: null,
   pending: false,
   autoConfig: null,
   autoBackups: [],
@@ -100,11 +110,13 @@ export const useBackupStore = create<BackupState>((set, get) => ({
   setConflict: (conflict) => set({ conflict }),
   setPreview: (preview) => set({ preview }),
   setResult: (result) => set({ result }),
+  setResultOrigin: (resultOrigin) => set({ resultOrigin }),
   setPending: (pending) => set({ pending }),
   setAutoConfig: (autoConfig) => set({ autoConfig }),
   setAutoBackups: (autoBackups) => set({ autoBackups }),
 
-  resetImport: () => set({ preview: null, result: null, pending: false }),
+  resetImport: () =>
+    set({ preview: null, result: null, resultOrigin: null, pending: false }),
 
   reset: () =>
     set({
@@ -113,6 +125,7 @@ export const useBackupStore = create<BackupState>((set, get) => ({
       conflict: DEFAULT_CONFLICT_POLICY,
       preview: null,
       result: null,
+      resultOrigin: null,
       pending: false,
     }),
 

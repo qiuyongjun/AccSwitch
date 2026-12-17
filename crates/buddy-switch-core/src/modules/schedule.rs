@@ -20,6 +20,8 @@
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use tokio::sync::watch;
 
 use crate::modules::config::{atomic_write, store_dir};
 use crate::modules::cst;
@@ -600,7 +602,14 @@ pub fn save_schedule_config(input: &Value) -> Result<ScheduleConfig, String> {
     std::fs::create_dir_all(store_dir()).map_err(|e| e.to_string())?;
     let content = serde_json::to_string_pretty(&schedule_to_value(&cfg)).unwrap_or_default();
     atomic_write(&schedule_config_file(), &content).map_err(|e| e.to_string())?;
+    schedule_changes().send_replace(());
     Ok(cfg)
+}
+
+/// 只在写盘成功后唤醒本进程的全部排程，订阅者以磁盘为准重算。
+pub(super) fn schedule_changes() -> &'static watch::Sender<()> {
+    static CHANGES: OnceLock<watch::Sender<()>> = OnceLock::new();
+    CHANGES.get_or_init(|| watch::channel(()).0)
 }
 
 /// 在给定时点表里挑「**现在之后**最近的时点」的毫秒时间戳（**不带抖动**）。

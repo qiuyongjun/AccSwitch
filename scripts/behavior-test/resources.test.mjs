@@ -118,6 +118,32 @@ suite.scenario("freshMs 窗口内不发请求，force 仍然照发", async () =>
   assert.equal(calls, 2, "force 必须绕过新鲜窗口");
 });
 
+suite.scenario("freshMs 命中有效快照时清掉上次刷新失败的错误", async () => {
+  const store = await freshStore();
+  await store.getState().load("scope:f", async () => ({ remaining: 42 }), { freshMs: 60_000 });
+  await store
+    .getState()
+    .load(
+      "scope:f",
+      async () => {
+        throw new Error("upstream 502");
+      },
+      { force: true },
+    );
+  assert.ok(store.getState().entries["scope:f"].error instanceof Error, "失败应暂存错误");
+
+  const result = await store.getState().load(
+    "scope:f",
+    async () => {
+      throw new Error("窗口内不应发请求");
+    },
+    { freshMs: 60_000 },
+  );
+  assert.equal(result.ok, true, "窗口内复用缓存应回报成功");
+  assert.equal(store.getState().entries["scope:f"].error, null, "旧错误必须清除，页面才能显示缓存");
+  assert.deepEqual(store.getState().entries["scope:f"].value, { remaining: 42 });
+});
+
 suite.scenario("patch 只改值，不改校验时刻；undefined 不改动", async () => {
   const store = await freshStore();
   await store.getState().load("scope:e", async () => ({ count: 1 }));

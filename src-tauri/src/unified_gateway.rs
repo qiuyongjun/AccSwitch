@@ -23,7 +23,9 @@
 
 use std::sync::Mutex;
 
-use buddy_switch_gateway::unified::{UnifiedGateway, UnifiedGatewayState};
+use buddy_switch_gateway::unified::{
+    UnifiedGateway, UnifiedGatewayConfig, UnifiedGatewayState,
+};
 use buddy_switch_gateway::{GatewayHost, GatewayProduct};
 
 /// 进程内共享的统一网关状态（惰性初始化，读一次配置）。
@@ -31,6 +33,28 @@ use buddy_switch_gateway::{GatewayHost, GatewayProduct};
 /// 独立监听与管理面复用**同一份**状态 ⇒ 监听 57892 上的真实请求与配置改动互相可见。
 pub fn shared_state() -> UnifiedGatewayState {
     <UnifiedGateway as GatewayProduct>::shared_state()
+}
+
+/// 保存配置并应用独立监听：先应用成功再落盘；失败恢复旧配置与旧监听。
+pub async fn save_config_and_apply(
+    runtime: &UnifiedGatewayRuntime,
+    parsed: UnifiedGatewayConfig,
+) -> Result<Option<String>, String> {
+    let state = shared_state();
+    let previous = state.config_snapshot().await;
+    state.set_config(parsed.clone()).await;
+    let applied = match runtime.apply().await {
+        Ok(addr) => parsed.save().map(|()| addr),
+        Err(error) => Err(error),
+    };
+    match applied {
+        Ok(addr) => Ok(addr),
+        Err(error) => {
+            state.set_config(previous).await;
+            let _ = runtime.apply().await;
+            Err(error)
+        }
+    }
 }
 
 /// 独立监听生命周期（Tauri managed state）。

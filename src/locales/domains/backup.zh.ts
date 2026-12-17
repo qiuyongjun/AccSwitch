@@ -96,6 +96,11 @@ export const zh = {
   "backup.auto.loadFailed": "加载失败",
   "backup.auto.restored": "已从备份恢复",
   "backup.auto.restoreFailed": "恢复失败",
+  "backup.auto.restoreResultTitle": "恢复结果",
+  "backup.auto.restorePartial": "{count} 个分区恢复失败",
+  "backup.auto.restoreRetryDone": "失败分区已重试恢复",
+  "backup.auto.restoreRetryPartial": "仍有 {count} 个分区恢复失败",
+  "backup.auto.restoreSnapshot": "已自动快照恢复前状态，可在「从自动备份恢复」中回退。",
   "backup.auto.refresh": "刷新",
 
   // ---- 云同步（WebDAV，手动上传 / 下载）----

@@ -100,6 +100,7 @@ export default function ApiServicePage() {
   const keys = useGatewayStore((s) => s.keys);
   const loading = useGatewayStore((s) => s.loading);
   const error = useGatewayStore((s) => s.error);
+  const configLoaded = useGatewayStore((s) => s.configLoaded);
   const loadAll = useGatewayStore((s) => s.loadAll);
   const saveConfig = useGatewayStore((s) => s.saveConfig);
 
@@ -151,6 +152,7 @@ export default function ApiServicePage() {
   }, [config.port]);
 
   async function persist(next: Partial<GatewayConfig>) {
+    if (!configLoaded) return;
     const merged = { ...config, ...next };
     setSaving(true);
     try {
@@ -337,7 +339,7 @@ export default function ApiServicePage() {
                     <DemoAction>
                       <Switch
                         checked={config.enabled}
-                        disabled={saving}
+                        disabled={saving || !configLoaded}
                         onCheckedChange={(enabled) => void persist({ enabled })}
                         aria-label={t("wbStats.gateway.enableAria")}
                       />
@@ -360,7 +362,7 @@ export default function ApiServicePage() {
                 <div className="flex flex-wrap items-center gap-x-6 gap-y-3 px-5 py-4">
                   <div className="flex items-center gap-2">
                     <span className="text-xs text-muted-foreground">{t("wbStats.gateway.bindAddr")}</span>
-                    <Select value={config.bind_addr} onValueChange={onBindAddrChange} disabled={saving}>
+                    <Select value={config.bind_addr} onValueChange={onBindAddrChange} disabled={saving || !configLoaded}>
                       <SelectTrigger size="sm" className="w-52" aria-label={t("wbStats.gateway.bindAddrAria")}>
                         <SelectValue />
                       </SelectTrigger>
@@ -377,6 +379,7 @@ export default function ApiServicePage() {
                         className="h-8 w-28"
                         inputMode="numeric"
                         value={portDraft}
+                        disabled={!configLoaded}
                         /* 与 Trae 页同一做法：输入期就滤掉非数字（而不是等提交时报错重置）。 */
                         onChange={(event) => setPortDraft(event.target.value.replace(/[^\d]/g, ""))}
                         onBlur={commitPort}

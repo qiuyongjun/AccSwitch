@@ -49,7 +49,8 @@ pub struct SectionCounts {
 
 /// 一个可备份分区：id / 怎么读 / 怎么合并 / 怎么回写。
 ///
-/// - `read`：导出时按作用域读出该分区的 JSON（缺失 / 损坏时给安全空值，**不报错**）；
+/// - `read`：导出 / 快照时按作用域读出该分区的 JSON；**账号分区严格读**（库损坏 /
+///   读取失败 ⇒ `Err`，中止备份），配置 / 网关子文件缺失给安全空值（不报错）；
 /// - `merge`：导入时把导入文件里的该分区合并进本地（策略由 [`ConflictPolicy`] 决定）；
 /// - `write`：把合并后的结果**回写**本地存储（T02 导入需要；导出不调用它）。
 ///
@@ -153,22 +154,62 @@ pub fn section_by_id(id: &str) -> Option<&'static BackupSectionSpec> {
 ///   见 [`trae_payload`]。
 ///
 /// 记录字段**必须**是持久化形态（不是线上 camelCase），否则导入端按 uid 去重会取不到键。
+///
+/// ★ **严格读（fail-closed）**：账号库损坏 / 读取失败一律 `Err`，不得回落成空数组。
+/// 导出与自动备份走严格读（`build_envelope`）：若这里容错返回空数组，一份「账号为空」的
+/// 备份就会被写盘，之后恢复它会把原本正常的账号库清空。
+/// 导入 / 恢复前的补偿快照走 `AccountReadMode::SkipUnreadable`：读取失败时省略该账号分区
+/// （不写空数组），既不阻断损坏场景下的恢复，也避免回滚时用空账号覆盖已恢复的数据。
+/// 文件不存在（首次使用 / 新机器）仍由各 `*_checked_*` 视为空库，不报错。
+/// 账号库文件**存在但为空**（或读取失败）⇒ `Err`；文件不存在（首次使用 / 新机器）
+/// 仍返回 `Ok`，由后续 `*_checked_*` 读处理为空库。
+///
+/// 为什么单独检查：Trae / Qoder 的 `read_text_checked` 把「文件存在但内容为空白」
+/// 视作 `Ok(None)`（等价于文件不存在）⇒ 空文件会被读成空库；若快照照此写盘，之后恢复
+/// 同样会清空账号。备份是安全网，宁可拒绝也不能把截断文件当成「没有账号」。
+fn ensure_accounts_file_not_blank(label: &str, path: &std::path::Path) -> Result<(), String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => Err(format!(
+            "读取 {label} 账号库失败，已中止备份：账号库文件为空（{}）",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "读取 {label} 账号库失败，已中止备份（{}）：{error}",
+            path.display()
+        )),
+    }
+}
+
 fn read_accounts(scope: Scope) -> Result<Value, String> {
     match scope.product() {
         Product::Workbuddy => {
             let region = require_wb_region(scope)?;
-            Ok(serde_json::to_value(account::load_accounts_for(region))
-                .unwrap_or_else(|_| Value::Array(vec![])))
+            ensure_accounts_file_not_blank(
+                "WorkBuddy",
+                &crate::modules::region::accounts_file_for(region),
+            )?;
+            let accounts = account::load_accounts_checked_for(region)
+                .map_err(|error| format!("读取 WorkBuddy 账号库失败，已中止备份：{error}"))?;
+            serde_json::to_value(accounts)
+                .map_err(|error| format!("序列化 WorkBuddy 账号记录失败：{error}"))
         }
         Product::Trae => {
             let region = require_trae_region(scope)?;
-            let file = trae::account::load_accounts_for_region(region);
+            ensure_accounts_file_not_blank("Trae", &trae::paths::accounts_file_for_region(region))?;
+            let file = trae::account::load_accounts_checked_for_region(region)
+                .map_err(|error| format!("读取 Trae 账号库失败，已中止备份：{error}"))?;
             Ok(trae_payload(&file))
         }
         Product::Qoder => {
             let region = require_qoder_region(scope)?;
-            let accounts = qoder::account::load_accounts_for(region).accounts;
-            Ok(serde_json::to_value(accounts).unwrap_or_else(|_| Value::Array(vec![])))
+            ensure_accounts_file_not_blank("Qoder", &qoder::paths::accounts_file_for(region))?;
+            let accounts = qoder::account::load_accounts_checked_for(region)
+                .map_err(|error| format!("读取 Qoder 账号库失败，已中止备份：{error}"))?
+                .accounts;
+            serde_json::to_value(accounts)
+                .map_err(|error| format!("序列化 Qoder 账号记录失败：{error}"))
         }
     }
 }
@@ -744,8 +785,10 @@ fn write_accounts(scope: Scope, merged: &Value) -> Result<(), String> {
     match scope.product() {
         Product::Workbuddy => {
             let region = require_wb_region(scope)?;
-            let items = merged.as_array().cloned().unwrap_or_default();
-            account::save_accounts_for(region, &items)
+            let Some(items) = merged.as_array() else {
+                return Err("WorkBuddy 账号分区应为数组，已拒绝写入".to_string());
+            };
+            account::save_accounts_for(region, items)
                 .map_err(|error| accounts_txn::io_error_message(error, "保存账号库失败"))
         }
         Product::Trae => {
@@ -769,12 +812,14 @@ fn write_accounts(scope: Scope, merged: &Value) -> Result<(), String> {
         }
         Product::Qoder => {
             let region = require_qoder_region(scope)?;
-            let items = merged.as_array().cloned().unwrap_or_default();
+            let Some(items) = merged.as_array() else {
+                return Err("Qoder 账号分区应为数组，已拒绝写入".to_string());
+            };
             // ⚠️ 与 Trae 同款：**先读回容器、只替换 `accounts` 字段**，不字面重建
             // （将来容器上加字段时不会被清空）。且用**不登记读基准**的那一版 ——
             // 否则事务里第一次读到的原文被刷新，跨进程冲突检测失效。
             let mut file = qoder::account::load_accounts_container_for(region)?;
-            file.accounts = serde_json::from_value(Value::Array(items))
+            file.accounts = serde_json::from_value(Value::Array(items.clone()))
                 .map_err(|error| format!("导入的账号记录形状不合法：{error}"))?;
             qoder::account::save_accounts_for(region, &file)
         }
@@ -1843,5 +1888,97 @@ mod tests {
             device_bindings: HashMap::new(),
         };
         assert_eq!(trae_payload(&file)["deviceBindings"], Value::Null);
+    }
+
+    /// ★ 2026-12-15 回归：账号库损坏 / 读取失败时，分区读必须报错，**绝不回落空数组**。
+    ///
+    /// 可证伪：把 `read_accounts` 改回容错读 ⇒ 返回 `Ok(空数组)`，本用例变红；
+    /// 随后自动备份 / 导入前快照就会把「空账号库」写进备份，恢复时清空原本正常的账号。
+    #[test]
+    fn read_accounts_is_strict_and_refuses_corrupt_libraries() {
+        let (_dir, _guard) = isolated_home("strict-accounts-read");
+        let paths = [
+            crate::modules::region::accounts_file_for(crate::modules::region::Region::Cn),
+            trae::paths::accounts_file_for_region(trae::region::TraeRegion::Cn),
+            qoder::paths::accounts_file_for(qoder::region::QoderRegion::Cn),
+        ];
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().expect("父目录")).expect("建目录");
+            std::fs::write(path, "{ this is not json").expect("写坏库");
+        }
+
+        for (scope, label) in [
+            (Scope::WbCn, "WorkBuddy"),
+            (Scope::TraeCn, "Trae"),
+            (Scope::QoderCn, "Qoder"),
+        ] {
+            let error = read_accounts(scope).expect_err(&format!("{label} 损坏库必须报错"));
+            assert!(
+                error.contains(label)
+                    && (error.contains("失败") || error.contains("损坏") || error.contains("解析")),
+                "{label} 的错误应说明读取失败，而非静默空库：{error}"
+            );
+        }
+
+        // 文件存在但为空 / 只有空白：Trae/Qoder 的通用读会把空白当「文件不存在」，
+        // 备份读必须额外拒绝 —— 否则截断后的空文件仍会变成「账号为空」的备份。
+        for path in &paths {
+            std::fs::write(path, "   \n").expect("写空白库");
+        }
+        for (scope, label) in [
+            (Scope::WbCn, "WorkBuddy"),
+            (Scope::TraeCn, "Trae"),
+            (Scope::QoderCn, "Qoder"),
+        ] {
+            let error = read_accounts(scope).expect_err(&format!("{label} 空白库必须报错"));
+            assert!(
+                error.contains(label) && error.contains("为空"),
+                "{label} 的错误应指明账号库为空：{error}"
+            );
+        }
+    }
+
+    /// ★ 2026-12-15 回归：自动备份遇损坏账号库中止；导入 / 恢复前的补偿快照
+    /// 则跳过不可读的账号分区（不写空数组），让恢复入口不被本机损坏阻断。
+    ///
+    /// 可证伪：`read_accounts` 退回容错读 ⇒ `auto_backup` 会成功写出账号为空的备份文件；
+    /// 补偿快照改回严格读 ⇒ `snapshot_before_import` 报错，恢复被整体阻断。
+    #[test]
+    fn auto_backup_aborts_while_pre_import_snapshot_skips_unreadable_accounts() {
+        let (_dir, _guard) = isolated_home("strict-snapshot");
+        let path = crate::modules::region::accounts_file_for(crate::modules::region::Region::Cn);
+        std::fs::create_dir_all(path.parent().expect("父目录")).expect("建目录");
+        std::fs::write(&path, "[] trailing garbage").expect("写坏库");
+
+        let backup_error =
+            crate::modules::backup::auto_backup().expect_err("损坏账号库必须中止自动备份");
+        assert!(
+            backup_error.contains("WorkBuddy") && backup_error.contains("失败"),
+            "错误应指明账号库不可读：{backup_error}"
+        );
+        assert!(
+            crate::modules::config::managed_backup_files().is_empty(),
+            "中止时不得留下自动备份文件"
+        );
+
+        let snapshot_path = crate::modules::backup::snapshot_before_import()
+            .expect("损坏账号库不得阻断导入 / 恢复前的补偿快照");
+        let snapshot: Value = serde_json::from_str(
+            &std::fs::read_to_string(&snapshot_path).expect("读回补偿快照"),
+        )
+        .expect("解析补偿快照");
+        assert!(
+            snapshot["scopes"]["wb-cn"].get("accounts").is_none(),
+            "不可读账号分区必须被跳过而不是写成空数组：{snapshot}"
+        );
+        assert!(
+            snapshot["scopes"]["wb-cn"].get("config").is_some(),
+            "同作用域的其它分区仍应进入补偿快照：{snapshot}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("读回"),
+            "[] trailing garbage",
+            "读取失败时不得改动原账号库"
+        );
     }
 }

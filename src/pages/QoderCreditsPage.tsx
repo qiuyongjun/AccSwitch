@@ -20,7 +20,7 @@
  * 不画一条贴地的 0 线冒充趋势。
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { AlertTriangle, Coins, Hash, RefreshCw, Users } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -31,7 +31,6 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ChartFrame } from "@/components/usage/chart-frame";
 import { StatTiles, type StatTile } from "@/components/usage/stat-tiles";
-import type { UsageViewProps } from "@/components/usage/view-param-bar";
 import * as api from "@/lib/api";
 import { formatCredits } from "@/components/usage/format";
 import { formatDate } from "@/lib/format";
@@ -42,6 +41,7 @@ import { scopeOf } from "@/lib/scope";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useScope } from "@/lib/use-scope";
 import { useRefreshAction } from "@/lib/use-refresh-action";
+import { useCachedResource } from "@/lib/use-cached-resource";
 
 /** 文案里的「每 N 分钟」从间隔常量推导（与账号卡、WB / Trae 积分页同一个来源）。 */
 const REFRESH_INTERVAL_MINUTES = Math.round(CREDIT_REFRESH_INTERVAL_MS / 60_000);
@@ -53,24 +53,9 @@ const REFRESH_INTERVAL_MINUTES = Math.round(CREDIT_REFRESH_INTERVAL_MS / 60_000)
  * 但切一次 Tab 就打一轮上游（逐账号 401/超时都可能发生）显然更糟。
  */
 const CREDITS_CACHE_TTL_MS = 60_000;
-const creditsCache = new Map<string, { data: api.QoderCreditsView; at: number }>();
 
-/**
- * 每个 scope 已处理过的页头刷新令牌。
- *
- * 页头刷新会重挂本页（`UsagePage` 的 `key`），但重挂本身无法区分「切 Tab 回来」与
- * 「用户点刷新」；仅凭重挂就强刷会让 TTL 缓存形同虚设，仅凭 TTL 又会让刷新按钮空转。
- * ⇒ 令牌**递增**才代表用户刷新，且按 scope 记住已处理值（重挂后仍有效）。
- */
-const handledRefreshTokens = new Map<string, number>();
-
-/**
- * 余额视图。
- *
- * `UsageViewProps` 里的窗口 / 合并态在这里**用不到**（余额是「此刻」的事实，与回看窗口无关），
- * 但仍按契约接收 —— 视图页的 props 形状统一，`UsagePage` 才能用同一段代码渲染所有子页。
- */
-export default function QoderCreditsPage({ refreshToken = 0 }: UsageViewProps) {
+/** 余额只按区域缓存，手动查询绕过短期缓存。 */
+export default function QoderCreditsPage() {
   const t = useT();
   const navigate = useNavigate();
   const location = useLocation();
@@ -78,59 +63,24 @@ export default function QoderCreditsPage({ refreshToken = 0 }: UsageViewProps) {
   const [region] = useScope(product);
   const scope = scopeOf(product, region);
 
-  const initial = creditsCache.get(scope);
-  const [data, setData] = useState<api.QoderCreditsView | null>(initial?.data ?? null);
-  const [error, setError] = useState("");
-  /** 「上次刷新」的墙钟（issue #133）：只表达「这份余额是什么时候读到的」，不派生状态。 */
-  const [lastRefreshAt, setLastRefreshAt] = useState(initial?.at ?? 0);
-  const { busy, run } = useRefreshAction();
-
-  const load = useCallback(
-    async (force = false) => {
-      setError("");
-      const cached = creditsCache.get(scope);
-      /* TTL 内直接复用；`force` 只给「重试 / 用户刷新」用 —— 它们必须打上游。 */
-      if (!force && cached && Date.now() - cached.at < CREDITS_CACHE_TTL_MS) {
-        setData(cached.data);
-        setLastRefreshAt(cached.at);
-        return;
-      }
-      try {
-        const next = await api.qoderCredits(scope);
-        const at = Date.now();
-        creditsCache.set(scope, { data: next, at });
-        setData(next);
-        setLastRefreshAt(at);
-      } catch (e) {
-        setError(api.asError(e));
-      }
-    },
-    [scope],
+  const { data: snapshot, error, pending, refresh, revalidate } = useCachedResource<{
+    data: api.QoderCreditsView;
+    at: number;
+  }>(
+    `qoder:usage-credits:${scope}`,
+    async () => ({ data: await api.qoderCredits(scope), at: Date.now() }),
+    { freshMs: CREDITS_CACHE_TTL_MS },
   );
-
-  /* 切区域时先落定该区域自己的快照（有缓存秒开，没有则骨架），再取数。
-     ★ 页头刷新令牌**递增**时才强制打上游；普通重挂（切 Tab）仍走 TTL 缓存。 */
-  useEffect(() => {
-    const cached = creditsCache.get(scope);
-    setData(cached?.data ?? null);
-    setLastRefreshAt(cached?.at ?? 0);
-    const handled = handledRefreshTokens.get(scope);
-    if (handled === undefined) {
-      /* 首次见到该 scope：令牌可能来自别的页，按常规取数（可命中缓存）。 */
-      handledRefreshTokens.set(scope, refreshToken);
-      void load();
-      return;
-    }
-    if (refreshToken > handled) {
-      handledRefreshTokens.set(scope, refreshToken);
-      void load(true);
-      return;
-    }
-    void load();
-  }, [load, scope, refreshToken]);
-
-  /** ★ 每 10 分钟自动重读一轮（issue #133）：`qoderCredits` 本身就是逐账号取上游，读到的即当下余额。 */
-  useAutoRefreshWhenVisible(lastRefreshAt, load);
+  const data = snapshot?.data;
+  const lastRefreshAt = snapshot?.at ?? 0;
+  const { busy, run } = useRefreshAction();
+  useAutoRefreshWhenVisible(lastRefreshAt, revalidate);
+  const refreshButton = (
+    <Button size="sm" variant="outline" disabled={busy || pending} onClick={() => void run(refresh)}>
+      <RefreshCw className={busy || pending ? "animate-spin" : undefined} />
+      {t("qoder.page.usage.creditsView.reload")}
+    </Button>
+  );
 
   const tiles = useMemo<StatTile[]>(() => {
     if (!data) return [];
@@ -167,12 +117,7 @@ export default function QoderCreditsPage({ refreshToken = 0 }: UsageViewProps) {
         <AlertTitle>{t("qoder.page.usage.creditsView.loadFailed")}</AlertTitle>
         <AlertDescription>
           <span>{error}</span>
-          <div className="mt-2">
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => load(true))}>
-              {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
-              {t("qoder.page.usage.creditsView.reload")}
-            </Button>
-          </div>
+          <div className="mt-2">{refreshButton}</div>
         </AlertDescription>
       </Alert>
     );
@@ -188,9 +133,12 @@ export default function QoderCreditsPage({ refreshToken = 0 }: UsageViewProps) {
           title={t("qoder.page.usage.creditsView.empty")}
           description={t("qoder.page.usage.creditsView.note")}
           action={
-            <Button size="sm" variant="outline" onClick={() => navigate(`/s/${scope}/accounts`)}>
-              {t("qoder.page.pending.action")}
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" onClick={() => navigate(`/s/${scope}/accounts`)}>
+                {t("qoder.page.pending.action")}
+              </Button>
+              {refreshButton}
+            </div>
           }
         />
       </Card>
@@ -206,6 +154,7 @@ export default function QoderCreditsPage({ refreshToken = 0 }: UsageViewProps) {
             {t("shared.credit.lastRefresh", { time: formatDate(lastRefreshAt) })}
           </span>
         )}
+        <div className="ml-auto">{refreshButton}</div>
       </div>
 
       <StatTiles tiles={tiles} />

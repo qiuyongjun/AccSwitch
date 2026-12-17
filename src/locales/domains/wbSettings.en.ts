@@ -163,6 +163,9 @@ export const en = {
   "wbSettings.gateway.invalidKeep": "Entries kept must be an integer between 0 and 10000",
   "wbSettings.gateway.enabledLabel": "Enable local gateway",
   "wbSettings.gateway.enabledDesc": "Serve OpenAI / Anthropic compatible endpoints on 127.0.0.1",
+  "wbSettings.gateway.loadFailed": "Failed to load gateway settings; editing is disabled to avoid overwriting the saved configuration",
+  "wbSettings.gateway.notLoaded": "Gateway settings are not loaded yet; save was blocked to avoid overwriting the saved configuration",
+  "wbSettings.gateway.retry": "Retry",
 
   // ---- Scheduled tasks ----
   "wbSettings.schedule.groupTitle": "Scheduled tasks",

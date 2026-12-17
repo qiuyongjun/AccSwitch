@@ -21,9 +21,8 @@
 //! - **重扫有界**：客户端扫描带 **TTL 闸门**（[`CLIENT_SCAN_TTL_MS`]，`force` 可强制重扫），
 //!   且**两道代价控制**：**mtime 预筛**（只有「当天动过」的文件才可能含当天记录）
 //!   + **尾部窗口读取**（当天记录只可能在文件尾部）。见 [`scan_client_rows`]。
-//!     ★ 驱动它的**两个调用点缺一不可**：账号页命令（主动看时立刻刷新）+ 后台周期任务
-//!     （`modules::background` 的 `ClientUsageRecord`，每 2 分钟）—— 后者是 2026-10-15
-//!     用户报障「client 数字不动」的修法（此前只有账号页一个调用点）。
+//!     ★ 唯一调用点是账号页命令（主动看时立刻刷新）；客户端用量按需补算，没有后台
+//!     周期任务 —— 卡片只在打开账号页时展示，TTL 闸门挡住短时间内重复扫描。
 //!
 //!   ⚠️ 闸门**曾经**是「当天扫过一次就不再扫」，那是**错的**（2026-10-12 实测）：
 //!   当天第一次扫描通常发生在**任何用量产生之前**，于是当日值被冻结成空，
@@ -99,11 +98,9 @@ const DEFAULT_GATEWAY_LOG_KEEP: usize = 200;
 /// （用户切到账号页基本都能看到当前值），又足够长（一次页面停留不会反复重扫）。
 /// 真正的代价控制在 [`scan_client_rows`]：mtime 预筛 + 尾部窗口 + 并行。
 ///
-/// ★ 2026-10-15：本闸门同时是**后台周期任务**（`modules::background` 的
-/// `ClientUsageRecord`）的节流阀 —— 那条任务每 2 分钟调一次
-/// [`record_client_today`]`(region, false)`，与本值同值 ⇒ 闸门挡掉的只是「刚被账号页
-/// 扫过」的重复轮次，不挡新鲜度。**周期任务的存在理由**：此前唯一调用点是账号页命令，
-/// 不进账号页卡片 client 列就一直不动（用户报障）。
+/// ★ 客户端用量按需补算（只在账号页命令里触发），没有后台周期任务。本闸门挡住的是
+/// 账号页短时间内重复调用 [`record_client_today`]`(region, false)` 的重复扫描（例如
+/// 页面停留期间的重复拉取）；`force = true` 绕过闸门强制重扫。
 pub const CLIENT_SCAN_TTL_MS: i64 = 2 * 60 * 1000;
 
 /// mtime 预筛的**回退余量**（毫秒）：允许文件在本地日界之前一点点被写入。
@@ -978,9 +975,9 @@ fn client_scan_is_fresh(force: bool, scanned_at_ms: Option<i64>, now: i64, day: 
 /// ⚠️ 闸门**不是**「当天扫过就不再扫」（那会把当日值冻结在当天首次扫描那一刻，
 /// 见 [`CLIENT_SCAN_TTL_MS`]）。重扫的代价由 [`scan_client_rows`] 的 mtime 预筛兜住。
 ///
-/// ★ 调用点（两处，都必须存在）：① 账号页命令（用户主动看时立刻刷新）；
-/// ② 后台周期任务 `modules::background` 的 `ClientUsageRecord`（每 2 分钟，`force = false`）
-/// —— 缺了 ②，不进账号页卡片上的 client 列就一直不动（2026-10-15 用户报障）。
+/// ★ 调用点只有账号页命令（用户主动看时立刻刷新）；客户端用量不再有后台周期任务，
+/// 不进账号页时卡片上的 client 列保持上次读数。`force = false` 时由
+/// [`CLIENT_SCAN_TTL_MS`] 闸门挡住短时间内重复扫描。
 pub fn record_client_today(region: Region, force: bool) -> Value {
     let at = now_ms();
     let day = local_date_string(at).unwrap_or_default();

@@ -2117,13 +2117,27 @@ async fn api_list_auto_backups() -> Response {
 }
 
 /// POST /api/backup/auto/restore —— 从自动备份 / 导入前快照恢复（覆盖策略）。
+///
+/// 请求体 `{ fileName, onlyScopes? }`；`onlyScopes` 非空时只恢复列出的 scope
+/// （「重试失败项」），与 `/api/backup/import` 同口径。
 async fn api_restore_auto_backup(Json(body): Json<Value>) -> Response {
     let file_name = body
         .get("fileName")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    match backup::restore_auto_backup(&file_name) {
+    let only_scopes: Vec<String> = body
+        .get("onlyScopes")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    match backup::restore_auto_backup_for(&file_name, &only_scopes) {
         Ok(value) => json_ok(value),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }
@@ -3164,28 +3178,44 @@ async fn api_save_gateway_config(Json(body): Json<Value>) -> Response {
         Ok(config) => config,
         Err(error) => return json_err(format!("配置格式错误: {error}"), StatusCode::BAD_REQUEST),
     };
-    if let Err(error) = config.save() {
-        return json_err(error, StatusCode::BAD_REQUEST);
-    }
     let state = crate::gateway_host::shared_state();
     let previous = state.config.read().await.clone();
-    *state.config.write().await = config.clone();
-    state.log.set_keep(config.log_keep);
-    state.log.set_log_bodies(config.log_bodies);
     // 只有监听相关字段变了才重新 apply（理由同桌面命令：纯策略改动不该因端口被占而失败）。
     let listener_changed = previous.enabled != config.enabled
         || previous.bind_addr != config.bind_addr
         || previous.port != config.port
         || previous.allow_non_loopback != config.allow_non_loopback;
     let addr = if listener_changed {
-        match crate::gateway_host::apply().await {
-            Ok(addr) => addr,
-            Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+        // 先应用新监听再落盘：`start` 会先停旧监听，失败时需恢复旧配置并重新 apply 旧监听。
+        *state.config.write().await = config.clone();
+        let applied = match crate::gateway_host::apply().await {
+            Ok(addr) => config.save().map(|()| addr),
+            Err(error) => Err(error),
+        };
+        match applied {
+            Ok(addr) => {
+                state.log.set_keep(config.log_keep);
+                state.log.set_log_bodies(config.log_bodies);
+                addr
+            }
+            Err(error) => {
+                *state.config.write().await = previous;
+                let _ = crate::gateway_host::apply().await;
+                return json_err(error, StatusCode::BAD_REQUEST);
+            }
         }
-    } else if config.enabled {
-        Some(format!("{}:{}", config.bind_addr, config.port))
     } else {
-        None
+        if let Err(error) = config.save() {
+            return json_err(error, StatusCode::BAD_REQUEST);
+        }
+        *state.config.write().await = config.clone();
+        state.log.set_keep(config.log_keep);
+        state.log.set_log_bodies(config.log_bodies);
+        if config.enabled {
+            Some(format!("{}:{}", config.bind_addr, config.port))
+        } else {
+            None
+        }
     };
     json_ok(json!({
         "ok": true,
@@ -4465,16 +4495,25 @@ async fn api_save_trae_gateway_config(Json(body): Json<Value>) -> Response {
                 return json_err(format!("配置格式错误: {error}"), StatusCode::BAD_REQUEST)
             }
         };
-    if let Err(error) = config.save() {
-        return json_err(error, StatusCode::BAD_REQUEST);
-    }
     let state = crate::trae_gateway_host::shared_state();
+    let previous = state.config.read().await.clone();
     *state.config.write().await = config.clone();
-    state.log.set_keep(config.log_keep);
-    state.log.set_log_bodies(config.log_bodies);
-    let addr = match crate::trae_gateway_host::apply().await {
-        Ok(addr) => addr,
-        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    // 先应用新监听再落盘：失败恢复旧配置并重新 apply 旧监听。
+    let applied = match crate::trae_gateway_host::apply().await {
+        Ok(addr) => config.save().map(|()| addr),
+        Err(error) => Err(error),
+    };
+    let addr = match applied {
+        Ok(addr) => {
+            state.log.set_keep(config.log_keep);
+            state.log.set_log_bodies(config.log_bodies);
+            addr
+        }
+        Err(error) => {
+            *state.config.write().await = previous;
+            let _ = crate::trae_gateway_host::apply().await;
+            return json_err(error, StatusCode::BAD_REQUEST);
+        }
     };
     json_ok(json!({
         "ok": true,
@@ -6552,6 +6591,84 @@ mod tests {
         assert_eq!(saved["log_keep"], json!(50));
     }
 
+    /// 监听应用失败时不得落盘错误配置，且旧网关恢复运行。
+    #[tokio::test]
+    async fn gateway_save_config_rolls_back_when_listen_fails() {
+        let _guard = test_guard();
+        isolated_home();
+        let config_file = isolated_home()
+            .join(".buddy-switch")
+            .join("gateway_config.json");
+
+        // port=0 由系统分配空闲端口；先让旧网关真实运行起来。
+        let (status, body) = call_api(
+            Method::POST,
+            "/api/gateway/config",
+            Some(json!({
+                "enabled": true,
+                "bind_addr": "127.0.0.1",
+                "port": 0,
+                "allow_non_loopback": false,
+                "log_keep": 200,
+                "log_bodies": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["running"], json!(true));
+        let before = std::fs::read_to_string(&config_file).expect("读配置");
+
+        // 非法监听地址 ⇒ 应用失败。
+        let (status, body) = call_api(
+            Method::POST,
+            "/api/gateway/config",
+            Some(json!({
+                "enabled": true,
+                "bind_addr": "not-an-ip",
+                "port": 0,
+                "log_keep": 7
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("监听地址无效"),
+            "error: {body}"
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&config_file).expect("读配置"),
+            before,
+            "失败保存不得改写磁盘配置"
+        );
+        let (_, config) = call_api(Method::GET, "/api/gateway/config", None).await;
+        assert_eq!(config["enabled"], json!(true), "共享配置应回滚到旧值");
+        assert_eq!(config["bind_addr"], json!("127.0.0.1"));
+        assert_eq!(config["log_keep"], json!(200), "日志设置不应被失败保存改写");
+        let (running, _) = crate::gateway_host::status().await;
+        assert!(running, "回滚后旧监听应重新启动");
+
+        // 清理：停掉测试启动的监听，避免影响其它用例。
+        let (status, body) = call_api(
+            Method::POST,
+            "/api/gateway/config",
+            Some(json!({
+                "enabled": false,
+                "bind_addr": "127.0.0.1",
+                "port": 0,
+                "allow_non_loopback": false,
+                "log_keep": 200,
+                "log_bodies": false
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["running"], json!(false));
+    }
+
     #[test]
     fn web_checkin_status_keeps_account_identity() {
         let item = checkin_status_item(
@@ -6984,19 +7101,26 @@ async fn api_save_unified_gateway_config(Json(body): Json<Value>) -> Response {
     if let Err(error) = config.validate() {
         return json_err(error, StatusCode::BAD_REQUEST);
     }
-    if let Err(error) = config.save() {
-        return json_err(error, StatusCode::BAD_REQUEST);
-    }
     let state = crate::unified_gateway_host::shared_state();
+    let previous = state.config_snapshot().await;
     state.set_config(config.clone()).await;
-    match crate::unified_gateway_host::apply().await {
+    // 先应用新监听再落盘：失败恢复旧配置并重新 apply 旧监听。
+    let applied = match crate::unified_gateway_host::apply().await {
+        Ok(addr) => config.save().map(|()| addr),
+        Err(error) => Err(error),
+    };
+    match applied {
         Ok(addr) => json_ok(json!({
             "ok": true,
             "config": config,
             "running": addr.is_some(),
             "addr": addr,
         })),
-        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => {
+            state.set_config(previous).await;
+            let _ = crate::unified_gateway_host::apply().await;
+            json_err(error, StatusCode::BAD_REQUEST)
+        }
     }
 }
 
@@ -7621,16 +7745,25 @@ async fn api_save_qoder_gateway_config(Json(body): Json<Value>) -> Response {
                 return json_err(format!("配置格式错误: {error}"), StatusCode::BAD_REQUEST)
             }
         };
-    if let Err(error) = config.save() {
-        return json_err(error, StatusCode::BAD_REQUEST);
-    }
     let state = crate::qoder_gateway_host::shared_state();
+    let previous = state.config.read().await.clone();
     *state.config.write().await = config.clone();
-    state.log.set_keep(config.log_keep);
-    state.log.set_log_bodies(config.log_bodies);
-    let addr = match crate::qoder_gateway_host::apply().await {
-        Ok(addr) => addr,
-        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    // 先应用新监听再落盘：失败恢复旧配置并重新 apply 旧监听。
+    let applied = match crate::qoder_gateway_host::apply().await {
+        Ok(addr) => config.save().map(|()| addr),
+        Err(error) => Err(error),
+    };
+    let addr = match applied {
+        Ok(addr) => {
+            state.log.set_keep(config.log_keep);
+            state.log.set_log_bodies(config.log_bodies);
+            addr
+        }
+        Err(error) => {
+            *state.config.write().await = previous;
+            let _ = crate::qoder_gateway_host::apply().await;
+            return json_err(error, StatusCode::BAD_REQUEST);
+        }
     };
     json_ok(json!({
         "ok": true,

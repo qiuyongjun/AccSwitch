@@ -40,6 +40,13 @@ import type { MutableRefObject } from "react";
 import type { AccountCheckinState } from "@/components/account-more-menu";
 import type { QoderCheckinDisplay } from "@/components/qoder/qoder-account-card";
 import { useCheckinStatusFill } from "@/lib/use-checkin-status-fill";
+import {
+  captureCheckinSeq,
+  filterFreshCheckinEntries,
+  isCheckinResponseFresh,
+  recordCheckinWrite,
+  type CheckinSeqMap,
+} from "@/lib/checkin-write-seq";
 import * as api from "@/lib/api";
 import type {
   CheckinStatusEntry,
@@ -152,9 +159,24 @@ export function useQoderCheckinModel({
    * 每个账号签到读数的**写入序号**：手动刷新 / 签到成功都算「已有更新的事实」，
    * 让仍在途的自动补取作废 —— 旧响应晚到不得把「已签到」覆盖回「未签到」。
    */
-  const checkinWriteSeq = useRef<Record<string, number>>({});
+  const checkinWriteSeq = useRef<CheckinSeqMap>({});
   function markCheckinWrite(uid: string) {
-    checkinWriteSeq.current[uid] = (checkinWriteSeq.current[uid] ?? 0) + 1;
+    recordCheckinWrite(checkinWriteSeq.current, uid);
+  }
+  /** 请求前拍下写入代次快照，供页面在合并前过滤被更新写入取代的旧读数。 */
+  function captureCheckinWriteSeq(ids: readonly string[]): CheckinSeqMap {
+    return captureCheckinSeq(checkinWriteSeq.current, ids);
+  }
+  /** 该账号的响应是否仍属当前写入代次（未被签到成功 / 手动刷新等更新写入取代）。 */
+  function isCheckinWriteFresh(snapshot: CheckinSeqMap, uid: string): boolean {
+    return isCheckinResponseFresh(checkinWriteSeq.current, snapshot, uid);
+  }
+  /** 过滤掉已被更新写入取代的旧读数条目。 */
+  function filterFreshCheckinWriteSeq(
+    snapshot: CheckinSeqMap,
+    entries: Record<string, CheckinStatusEntry>,
+  ): Record<string, CheckinStatusEntry> {
+    return filterFreshCheckinEntries(checkinWriteSeq.current, snapshot, entries);
   }
   /**
    * 区域快照落地（成功路径）：三份读数一起收，`checkinLoaded` 同时置位。
@@ -390,7 +412,7 @@ export function useQoderCheckinModel({
         const row = map[uid];
         if (!aliveRef.current || !row?.ok) return;
         checkinAutoFetched.current.add(uid);
-        if ((checkinWriteSeq.current[uid] ?? 0) !== seq) return;
+        if (!isCheckinResponseFresh(checkinWriteSeq.current, { [uid]: seq }, uid)) return;
         setCheckinMap((prev) => ({ ...prev, [uid]: row }));
       })
       .catch(() => {
@@ -438,7 +460,7 @@ export function useQoderCheckinModel({
         checkinFillSeq.current[uid] = checkinWriteSeq.current[uid] ?? 0;
       }
     },
-    accept: (uid) => (checkinWriteSeq.current[uid] ?? 0) === (checkinFillSeq.current[uid] ?? 0),
+    accept: (uid) => isCheckinResponseFresh(checkinWriteSeq.current, checkinFillSeq.current, uid),
     onEntries: (entries) => {
       for (const uid of Object.keys(entries)) checkinAutoFetched.current.add(uid);
       setCheckinMap((prev) => ({ ...prev, ...entries }));
@@ -463,6 +485,9 @@ export function useQoderCheckinModel({
     checkinResult,
     setCheckinResult,
     markCheckinWrite,
+    captureCheckinWriteSeq,
+    isCheckinWriteFresh,
+    filterFreshCheckinWriteSeq,
     applySnapshot,
     markAttempted,
     /* 区域快照的现值（详情抽屉 / 一键判据要看） */

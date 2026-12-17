@@ -71,6 +71,7 @@ export function ModelList({ region, className }: { region: Region; className?: s
   const loadDisabled = useGatewayStore((s) => s.loadDisabled);
   const setModelDisabled = useGatewayStore((s) => s.setModelDisabled);
   const config = useGatewayStore((s) => s.config);
+  const configLoaded = useGatewayStore((s) => s.configLoaded);
   const saveConfig = useGatewayStore((s) => s.saveConfig);
   const loadModels = useGatewayStore((s) => s.loadModels);
   /**
@@ -271,6 +272,7 @@ export function ModelList({ region, className }: { region: Region; className?: s
           版本也不在这里显示 / 切换：页头切换器是唯一入口。 */}
       <ContextSourceCard
         checked={maxContextDraft ?? config.max_context}
+        disabled={!configLoaded}
         onChange={(checked) => {
           setMaxContextDraft(checked);
           void (async () => {
@@ -278,6 +280,8 @@ export function ModelList({ region, className }: { region: Region; className?: s
               await saveConfig({ ...config, max_context: checked });
               // 清单数字按开关选档 ⇒ 保存后浅读一次（不强制打上游）。
               await loadModels(region);
+            } catch (e) {
+              toast.error(t("shared.gateway.models.toggleFail"), { description: api.asError(e) });
             } finally {
               setMaxContextDraft(null);
             }

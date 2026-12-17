@@ -8,6 +8,7 @@ import {
   normalizeGatewayStatus,
   poolOf,
 } from "@/lib/gateway";
+import { t } from "@/lib/i18n";
 import type {
   AccountStrategy,
   AccountStrategyView,
@@ -135,6 +136,15 @@ interface GatewayState {
   saving: boolean;
   error: string | null;
   lastLoadedAt: number;
+  /**
+   * 配置是否已从后端成功读取（`false` 时 `config` 仍是占位默认值）。
+   *
+   * 读取失败后若仍允许保存，`persist` 会拿默认值拼出新配置写回，覆盖磁盘上的真实配置。
+   * `saveConfig` 据此拒绝保存。
+   */
+  configLoaded: boolean;
+  /** 最近一次 `loadConfig` 的失败原因（成功读取后清空）。 */
+  configError: string | null;
 
   loadConfig: () => Promise<void>;
   saveConfig: (config: GatewayConfig) => Promise<void>;
@@ -192,21 +202,32 @@ export const useGatewayStore = create<GatewayState>((set, get) => ({
   saving: false,
   error: null,
   lastLoadedAt: 0,
+  configLoaded: false,
+  configError: null,
 
   async loadConfig() {
     try {
       const config = await api.getGatewayConfig();
-      set({ config: normalizeGatewayConfig(config) });
+      set({ config: normalizeGatewayConfig(config), configLoaded: true, configError: null });
     } catch (e) {
-      set({ error: api.asError(e) });
+      const message = api.asError(e);
+      set({ error: message, configLoaded: false, configError: message });
     }
   },
 
   async saveConfig(config) {
+    if (!get().configLoaded) {
+      throw new Error(t("wbSettings.gateway.notLoaded"));
+    }
     set({ saving: true });
     try {
       const saved = await api.saveGatewayConfig(config);
-      set({ config: normalizeGatewayConfig(saved), error: null });
+      set({
+        config: normalizeGatewayConfig(saved),
+        configLoaded: true,
+        configError: null,
+        error: null,
+      });
       await get().refreshStatus();
     } finally {
       set({ saving: false });

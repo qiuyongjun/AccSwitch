@@ -49,6 +49,8 @@ export const en = {
   "trae.stats.credits.syncing": "Syncing",
   "trae.stats.credits.refreshDone": "Credits refreshed",
   "trae.stats.credits.refreshFailed": "Failed to refresh",
+  "trae.stats.credits.refreshPartial": "{ok} succeeded, {failed} failed",
+  "trae.stats.credits.refreshPartialRejected": "{ok} succeeded, {failed} failed, {regions} region request(s) failed",
   "trae.stats.credits.loadFailed": "Cannot read Trae credits",
   "trae.stats.credits.overviewAria": "Credits overview",
 

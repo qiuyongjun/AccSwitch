@@ -1,14 +1,12 @@
 import { useEffect, useRef } from "react";
 
 import type { CheckinStatusEntry } from "@/lib/api";
+import {
+  CHECKIN_STATUS_BATCH_SIZE,
+  chunkCheckinIds,
+} from "@/lib/checkin-status-batch";
 
-/**
- * 单批账号数上限（与后端各平台的 `STATUS_MAP_MAX_ACCOUNTS` 一致）。
- *
- * 后端对超出部分**静默截断**（不报错），所以「一次传 80 个」会有一半账号拿不到
- * 读数且没有任何提示 —— 切片只能由调用方做。
- */
-export const CHECKIN_STATUS_BATCH_SIZE = 50;
+export { CHECKIN_STATUS_BATCH_SIZE };
 
 export interface CheckinStatusFillOptions {
   /** 是否允许发起请求（账号未就绪 / 该区域未开放签到时为 `false`）。 */
@@ -74,8 +72,7 @@ export function useCheckinStatusFill(options: CheckinStatusFillOptions): void {
     if (pending.length === 0) return;
     for (const id of pending) attempted.current.add(`${scope}:${id}`);
 
-    for (let start = 0; start < pending.length; start += CHECKIN_STATUS_BATCH_SIZE) {
-      const batch = pending.slice(start, start + CHECKIN_STATUS_BATCH_SIZE);
+    for (const batch of chunkCheckinIds(pending)) {
       current.onFetchStart?.(batch);
       void current
         .fetchMap(batch)

@@ -152,6 +152,15 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
     if (!force) {
       const entry = get().entries[key];
       if (entry?.value !== undefined && freshMs > 0 && Date.now() - entry.at < freshMs) {
+        /* 窗口内直接复用有效快照时，不能把上一次刷新失败的错误继续留在条目里：
+           调用方按 error 优先渲染会隐藏仍有效的缓存值（重挂载后仍是一整页失败态）。 */
+        if (entry.error != null) {
+          set((s) => {
+            const current = s.entries[key];
+            if (!current || current.error == null) return s;
+            return { entries: { ...s.entries, [key]: { ...current, error: null } } };
+          });
+        }
         return { ok: true, superseded: false, error: null };
       }
       const existing = inFlight.get(key);

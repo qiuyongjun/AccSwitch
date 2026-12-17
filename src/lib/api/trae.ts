@@ -3,6 +3,7 @@
  */
 import { t } from "../i18n";
 import { scopeOf } from "../scope";
+import { fetchCheckinStatusMapInBatches } from "../checkin-status-batch";
 import { traeRegionOf } from "../trae-types";
 import { call } from "./core";
 import type { TraeAccount, TraeAccountsOverview, TraeCapabilities, TraeCheckinReport, TraeCheckinStatus, TraeCreditsOverview, TraeDeviceResetReport, TraeEnvStatus, TraeExportRecord, TraeGroup, TraeImportPreview, TraeLegacyMergeReport, TraeLogQuery, TraeLogsResponse, TraeOAuthPollResult, TraeOAuthStartResult, TraeProfilesOverview, TraeSettings, TraeSwitchOutcome, TraeSwitchPreflight, TraeTokenScope, TraeTokenStatistics, TraeVariantId, TraeVariantsStatus } from "../trae-types";
@@ -139,10 +140,13 @@ export function getTraeCheckinStatusMap(
   accountIds: string[],
 ): Promise<Record<string, CheckinStatusEntry>> {
   if (accountIds.length === 0) return Promise.resolve({});
-  return call("get_trae_checkin_status_map", {
-    scope: scopeOf("trae", traeRegionOf(variant ?? "cn")),
-    accountIds: accountIds.join(","),
-  });
+  // 后端单次最多 50 个、超出部分静默截断 ⇒ 这里统一分批，调用方无需自己切。
+  return fetchCheckinStatusMapInBatches(accountIds, (batch) =>
+    call<Record<string, CheckinStatusEntry>>("get_trae_checkin_status_map", {
+      scope: scopeOf("trae", traeRegionOf(variant ?? "cn")),
+      accountIds: batch.join(","),
+    }),
+  );
 }
 
 /**

@@ -273,9 +273,16 @@ export function openRuntimeLogsDir(): Promise<{ ok: boolean; path: string }> {
   return call("open_runtime_logs_dir");
 }
 
-/** P7 T02：从自动备份 / 导入前快照**恢复**（覆盖策略；恢复本身也可撤销）。 */
-export function restoreAutoBackup(fileName: string): Promise<ImportSummary> {
-  return call<ImportSummary>("restore_auto_backup", { fileName });
+/** P7 T02：从自动备份 / 导入前快照**恢复**（覆盖策略；恢复本身也可撤销）。
+ *
+ * `onlyScopes` 非空 ⇒ 只恢复列出的 scope（「重试失败项」），与 {@link importBackup}
+ * 同口径；重试必须仍指向**本次恢复的那份备份文件**。
+ */
+export function restoreAutoBackup(
+  fileName: string,
+  onlyScopes: readonly string[] = [],
+): Promise<ImportSummary> {
+  return call<ImportSummary>("restore_auto_backup", { fileName, onlyScopes: [...onlyScopes] });
 }
 
 /** P7 T02：读取自动备份配置（**默认开**、可在设置里关掉，§7 #7）。 */

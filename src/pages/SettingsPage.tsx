@@ -1094,11 +1094,14 @@ function VersionAccountsCard() {
 function GatewaySettingsCard() {
   const t = useT();
   const config = useGatewayStore((s) => s.config);
+  const configLoaded = useGatewayStore((s) => s.configLoaded);
+  const configError = useGatewayStore((s) => s.configError);
   const loadConfig = useGatewayStore((s) => s.loadConfig);
   const saveConfig = useGatewayStore((s) => s.saveConfig);
   const [portDraft, setPortDraft] = useState(String(config.port));
   const [keepDraft, setKeepDraft] = useState(String(config.log_keep));
   const [saving, setSaving] = useState(false);
+  const [reloading, setReloading] = useState(false);
 
   useEffect(() => {
     void loadConfig();
@@ -1107,7 +1110,17 @@ function GatewaySettingsCard() {
   useEffect(() => setPortDraft(String(config.port)), [config.port]);
   useEffect(() => setKeepDraft(String(config.log_keep)), [config.log_keep]);
 
+  async function reloadConfig() {
+    setReloading(true);
+    try {
+      await loadConfig();
+    } finally {
+      setReloading(false);
+    }
+  }
+
   async function persist(next: Partial<GatewayConfig>) {
+    if (!configLoaded) return;
     setSaving(true);
     try {
       await saveConfig({ ...config, ...next });
@@ -1139,9 +1152,34 @@ function GatewaySettingsCard() {
     if (parsed !== config.log_keep) void persist({ log_keep: parsed });
   }
 
+  const controlsDisabled = saving || !configLoaded;
+
   return (
     <SettingsGroup id="settings-gateway" title={t("wbSettings.gateway.groupTitle")}>
       <CardContent className="space-y-0 p-0">
+        {!configLoaded && (
+          <div className="border-b border-border px-4 py-3">
+            {configError ? (
+              <Alert variant="destructive">
+                <AlertDescription className="flex flex-wrap items-center gap-3">
+                  <span>{t("wbSettings.gateway.loadFailed")}</span>
+                  <span className="min-w-0 break-words text-xs">{configError}</span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={reloading}
+                    onClick={() => void reloadConfig()}
+                  >
+                    {reloading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                    {t("wbSettings.gateway.retry")}
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            ) : (
+              <p className="text-sm text-muted-foreground">{t("wbSettings.common.loading")}</p>
+            )}
+          </div>
+        )}
         <SettingsFieldRow
           label={t("wbSettings.gateway.enabledLabel")}
           description={t("wbSettings.gateway.enabledDesc")}
@@ -1151,7 +1189,7 @@ function GatewaySettingsCard() {
           <Switch
             id="gw-enabled"
             checked={config.enabled}
-            disabled={saving}
+            disabled={controlsDisabled}
             onCheckedChange={(checked) => void persist({ enabled: checked })}
             aria-label={t("wbSettings.gateway.enabledLabel")}
           />
@@ -1166,7 +1204,7 @@ function GatewaySettingsCard() {
           <Select
             value={config.bind_addr}
             onValueChange={(value) => void persist({ bind_addr: value, allow_non_loopback: value !== "127.0.0.1" })}
-            disabled={saving}
+            disabled={controlsDisabled}
           >
             <SelectTrigger
               id="gw-addr"
@@ -1194,6 +1232,7 @@ function GatewaySettingsCard() {
             className="w-full sm:w-44"
             inputMode="numeric"
             value={portDraft}
+            disabled={!configLoaded}
             onChange={(event) => setPortDraft(event.target.value)}
             onBlur={commitPort}
           />
@@ -1210,6 +1249,7 @@ function GatewaySettingsCard() {
             className="w-full sm:w-44"
             inputMode="numeric"
             value={keepDraft}
+            disabled={!configLoaded}
             onChange={(event) => setKeepDraft(event.target.value)}
             onBlur={commitKeep}
           />
@@ -1225,7 +1265,7 @@ function GatewaySettingsCard() {
           <Switch
             id="gw-bodies"
             checked={config.log_bodies}
-            disabled={saving}
+            disabled={controlsDisabled}
             onCheckedChange={(checked) => void persist({ log_bodies: checked })}
             aria-label={t("wbSettings.gateway.bodiesLabel")}
           />

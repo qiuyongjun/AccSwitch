@@ -168,6 +168,9 @@ export const zh = {
   "wbSettings.gateway.invalidKeep": "保留条数需为 0-10000 之间的整数",
   "wbSettings.gateway.enabledLabel": "启用本地网关",
   "wbSettings.gateway.enabledDesc": "在 127.0.0.1 上提供 OpenAI / Anthropic 兼容接口",
+  "wbSettings.gateway.loadFailed": "网关配置读取失败，已禁用编辑以避免覆盖原配置",
+  "wbSettings.gateway.notLoaded": "网关配置尚未加载，已阻止保存以避免覆盖原配置",
+  "wbSettings.gateway.retry": "重试",
 
   // ---- 定时任务排程 ----
   "wbSettings.schedule.groupTitle": "定时任务排程",

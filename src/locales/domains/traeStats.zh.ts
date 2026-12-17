@@ -58,6 +58,8 @@ export const zh = {
   "trae.stats.credits.syncing": "同步中",
   "trae.stats.credits.refreshDone": "积分数据已刷新",
   "trae.stats.credits.refreshFailed": "刷新失败",
+  "trae.stats.credits.refreshPartial": "{ok} 个账号成功，{failed} 个失败",
+  "trae.stats.credits.refreshPartialRejected": "{ok} 个账号成功，{failed} 个失败，{regions} 个区域请求失败",
   "trae.stats.credits.loadFailed": "无法读取 Trae 积分数据",
   "trae.stats.credits.overviewAria": "积分总览",
 

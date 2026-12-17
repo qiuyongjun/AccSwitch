@@ -61,6 +61,10 @@ import { displayText } from "@/lib/display-text";
 import { useT } from "@/lib/i18n";
 import { mergeTraeCredits, type TraeRegionSlice } from "@/lib/trae-credits-merge";
 import {
+  summarizeTraeCreditRefresh,
+  type TraeCreditRefreshRegionResult,
+} from "@/lib/trae-credit-refresh";
+import {
   traeAccountSlices,
   traeCreditBars,
   traeCreditExpiry,
@@ -221,9 +225,39 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
     try {
       /* 合并态 ⇒ 两区都同步；否则只同步当前区域（**不**给没在看的那一区发请求）。 */
       const regions: TraeRegionId[] = combineAll ? ["cn", "global"] : [region];
-      await Promise.all(regions.map((target) => api.traeRefreshCredits(undefined, target)));
-      await loadAll();
-      toast.success(t("trae.stats.credits.refreshDone"));
+      /* 批量刷新接口失败时仍是正常返回（`refreshed=0, failed=N`）⇒ 必须看计数，
+         不能只看 Promise 有没有 reject。 */
+      const settled = await Promise.allSettled(
+        regions.map((target) => api.traeRefreshCredits(undefined, target)),
+      );
+      const results: TraeCreditRefreshRegionResult[] = settled.map((entry) =>
+        entry.status === "fulfilled"
+          ? { ok: true, report: entry.value }
+          : { ok: false, error: api.asError(entry.reason) },
+      );
+      const outcome = summarizeTraeCreditRefresh(results);
+      if (settled.some((entry) => entry.status === "fulfilled")) await loadAll();
+      if (outcome.level === "ok") {
+        toast.success(t("trae.stats.credits.refreshDone"));
+      } else if (outcome.level === "fail") {
+        toast.error(t("trae.stats.credits.refreshFailed"), {
+          description: outcome.error,
+        });
+      } else {
+        toast.warning(
+          t(
+            outcome.rejected > 0
+              ? "trae.stats.credits.refreshPartialRejected"
+              : "trae.stats.credits.refreshPartial",
+            {
+              ok: String(outcome.ok),
+              failed: String(outcome.failed),
+              regions: String(outcome.rejected),
+            },
+          ),
+          { description: outcome.error },
+        );
+      }
     } catch (e) {
       toast.error(t("trae.stats.credits.refreshFailed"), { description: api.asError(e) });
     } finally {

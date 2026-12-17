@@ -23,7 +23,7 @@
  * 对象当 React 子节点会卸载整棵树（issue #2）。
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { CalendarDays, CircleAlert, Coins, Loader2, RefreshCw, TrendingDown, TrendingUp } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 
@@ -43,15 +43,28 @@ import * as api from "@/lib/api";
 import { balanceCaption, singleSideCaption } from "@/lib/chart-caption";
 import { displayText } from "@/lib/display-text";
 import { useT } from "@/lib/i18n";
-import type { CreditExpiry, CreditResource, CreditStatistics, RegionFilter } from "@/lib/types";
+import type { CreditExpiry, CreditResource, RegionFilter } from "@/lib/types";
+import { useCachedResource } from "@/lib/use-cached-resource";
+import { creditRegions, creditResourcesByAccount } from "@/lib/usage-credit-resources";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { useScope } from "@/lib/use-scope";
 import { balanceCurve, creditDailyBars, expiryBuckets } from "@/lib/usage-charts";
 import { dateKey, usageWindowEndsToday, usageWindowKeys } from "@/lib/usage-window";
-import { useAccountsStore } from "@/stores/accounts";
+import { selectRegionSlice, useAccountsStore } from "@/stores/accounts";
+import { useResourceStore } from "@/stores/resources";
 
-/** 会话级缓存：切走再切回不重取。 */
-const statisticsCache: Partial<Record<RegionFilter, CreditStatistics>> = {};
+/** 手动刷新先更新资源包，再读入新余额快照；普通访问只补缺失项。 */
+async function loadCreditStats(region: RegionFilter, force: boolean) {
+  const store = useAccountsStore.getState();
+  await Promise.all(creditRegions(region).map(async (target) => {
+    await store.reconcileAccounts(target);
+    const slice = selectRegionSlice(useAccountsStore.getState(), target);
+    const ids = slice.accounts.map((account) => account.id);
+    if (force) await store.refreshCredits(ids, { region: target });
+    else void store.ensureCredits(ids, target).catch(() => {});
+  }));
+  return api.getCreditStatistics(force, region);
+}
 
 /** 资源包名回落链 —— **必须**过 `displayText`（对象当 React 子节点 ⇒ 白屏，issue #2）。 */
 function resourceName(resource: CreditResource): string | null {
@@ -68,6 +81,7 @@ function formatDateTime(timestamp: number | null | undefined): string {
   });
 }
 
+/** 当前区域与合并视图各自持有统计快照。 */
 export default function CreditStatsPage({
   viewWindow,
   combineAll,
@@ -77,62 +91,37 @@ export default function CreditStatsPage({
   const windowLabel = useUsageWindowLabel();
   const [scopeRegion] = useScope("workbuddy");
   const region: RegionFilter = combineAll ? "all" : scopeRegion;
-  const [stats, setStats] = useState<CreditStatistics | null>(() => statisticsCache[region] ?? null);
-  const [loading, setLoading] = useState(() => !statisticsCache[region]);
-  const [error, setError] = useState<string | null>(null);
-  /* 三处「刷新积分」出口（错误重试 / 空态 / 顶部条）共用同一个 `load(region, true)`。 */
+  const key = `wb:usage-credits:${region}`;
+  const { data: stats, loading, pending, error } = useCachedResource(key, () => loadCreditStats(region, false));
   const { busy, run } = useRefreshAction();
 
-  /* ★ 必须带 selector（本页含图表，store 的高频刷新不该牵动整页重渲染）。 */
-  const { creditMap, globalCreditMap, fetchAllRegions } = useAccountsStore(
+  /** 手动刷新需要同时绕过前端快照和统计接口自身的缓存。 */
+  function refreshCredits() {
+    return useResourceStore.getState().load(key, () => loadCreditStats(region, true), { force: true });
+  }
+
+  const refreshButton = (
+    <Button
+      size="sm"
+      variant="outline"
+      disabled={busy || pending}
+      onClick={() => void run(refreshCredits)}
+    >
+      {busy || pending ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+      {t(error ? "wbStats.credit.retry" : "wbStats.credit.refreshCredits")}
+    </Button>
+  );
+
+  const { creditMap, globalCreditMap } = useAccountsStore(
     useShallow((state) => ({
-      creditMap: state.creditMap,
-      globalCreditMap: state.global.creditMap,
-      fetchAllRegions: state.fetchAllRegions,
+      creditMap: region === "global" ? undefined : state.creditMap,
+      globalCreditMap: region === "cn" ? undefined : state.global.creditMap,
     })),
   );
-  /**
-   * 两个区域的读数合起来看：`region === "all"` 时下面的到期分布 / 资源明细会按
-   * 后端返回的账号逐条取数，只读 CN 表会让国际版账号恒显示「—」。
-   * 账号 id 是上游 uid，跨区不重名；万一重名，CN 覆盖 global（先展开 global）。
-   */
   const creditByAccount = useMemo(
-    () => ({ ...globalCreditMap, ...creditMap }),
-    [globalCreditMap, creditMap],
+    () => creditResourcesByAccount(region, stats?.accounts ?? [], creditMap ?? {}, globalCreditMap ?? {}),
+    [region, stats, creditMap, globalCreditMap],
   );
-
-  const load = useCallback(
-    async (target: RegionFilter, refresh = false) => {
-      if (!refresh && statisticsCache[target]) {
-        setStats(statisticsCache[target]!);
-        setLoading(false);
-        setError(null);
-        return;
-      }
-      setLoading(true);
-      setError(null);
-      /* ★ 切到一个**没有缓存**的区域时先清空旧区域的 stats：页头 `ScopeChip` 已经显示
-         新作用域，继续挂着旧区域的图表等于用新标签展示旧数据（失败时更甚）。
-         同区域手动刷新（`refresh=true`）不清 —— 那是「原地刷」，保留旧值避免闪白。 */
-      if (!refresh && !statisticsCache[target]) setStats(null);
-      try {
-        // 资源包（到期分布数据源）来自 store；统计来自后端。
-        await fetchAllRegions();
-        const next = await api.getCreditStatistics(refresh, target);
-        statisticsCache[target] = next;
-        setStats(next);
-      } catch (cause) {
-        setError(api.asError(cause));
-      } finally {
-        setLoading(false);
-      }
-    },
-    [fetchAllRegions],
-  );
-
-  useEffect(() => {
-    void load(region);
-  }, [load, region]);
 
   /* ★ 窗口直接进 `creditDailyBars`（**按日历日对齐、缺失日补 0**）。
      改造前是 `bars.slice(-range)` —— 那是「最后 N 个**有数据的**日子」，不是
@@ -149,35 +138,16 @@ export default function CreditStatsPage({
     [bars, stats],
   );
 
-  /**
-   * 资源包数据源：本页三块（到期分布 / 临期积分 / 资源明细）都读 `creditByAccount`，
-   * 而 `fetchAllRegions` **只拉状态与账号**，不发积分请求。
-   *
-   * ★ 2026-11-10：此前这两块靠 App 层「30 分钟静默刷新」兜着；那个定时器已按 spec §12.6
-   * 取消 ⇒ 从不进账号页的用户会看到空分布。这里按区域补一次 `ensureCredits`
-   * （只补未取到 / 上次失败的条目，走积分单航班与 3 路有界并发，不会重复打上游）。
-   * 用 id 串订阅而不是账号数组：`reconcileAccounts` 每次都换新数组，依赖数组会重放。
-   */
-  const cnAccountIds = useAccountsStore((s) => s.accounts.map((account) => account.id).join(","));
-  const globalAccountIds = useAccountsStore((s) =>
-    s.global.accounts.map((account) => account.id).join(","),
-  );
-  useEffect(() => {
-    const state = useAccountsStore.getState();
-    /* 不阻塞主路径：统计与图表先渲染，积分回来后 `creditByAccount` 触发一次重算。 */
-    if (cnAccountIds) void state.ensureCredits(cnAccountIds.split(","), "cn").catch(() => {});
-    if (globalAccountIds) {
-      void state.ensureCredits(globalAccountIds.split(","), "global").catch(() => {});
-    }
-  }, [cnAccountIds, globalAccountIds]);
-
   /** 到期分布数据源：把各账号的资源包并成一份（`CreditExpiry` 形状）。 */
-  const mergedExpiry = useMemo<CreditExpiry>(() => {
+  const { mergedExpiry, failedAccounts } = useMemo(() => {
     const resources: CreditResource[] = [];
-    for (const entry of Object.values(creditByAccount)) {
-      if (entry?.resources) resources.push(...entry.resources);
+    let failedAccounts = 0;
+    for (const entry of creditByAccount.values()) {
+      if (!entry.ok) failedAccounts += 1;
+      else if (entry.resources) resources.push(...entry.resources);
     }
-    return { ok: true, resources };
+    const mergedExpiry: CreditExpiry = { ok: true, resources };
+    return { mergedExpiry, failedAccounts };
   }, [creditByAccount]);
 
   const buckets = useMemo(() => expiryBuckets(mergedExpiry), [mergedExpiry]);
@@ -246,15 +216,7 @@ export default function CreditStatsPage({
           <AlertTitle>{t("wbStats.credit.loadFailed")}</AlertTitle>
           <AlertDescription className="flex flex-wrap items-center gap-3">
             <span>{error}</span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => void run(() => load(region, true))}
-            >
-              {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-              {t("wbStats.credit.retry")}
-            </Button>
+            {refreshButton}
           </AlertDescription>
         </Alert>
       )}
@@ -266,38 +228,31 @@ export default function CreditStatsPage({
           <Skeleton className="h-40 w-full" />
         </div>
       ) : !stats ? (
-        <EmptyState
-          icon={CircleAlert}
-          title={t("wbStats.usage.empty.credits")}
-          description={t("wbStats.usage.empty.creditsHint")}
-          action={
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => void run(() => load(region, true))}
-            >
-              {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-              {t("wbStats.usage.empty.refresh")}
-            </Button>
-          }
-        />
+        !error && (
+          <EmptyState
+            icon={CircleAlert}
+            title={t("wbStats.usage.empty.credits")}
+            description={t("wbStats.usage.empty.creditsHint")}
+            action={refreshButton}
+          />
+        )
       ) : (
         <div className="min-w-0 space-y-6">
           {/* 积分页顶部条（原型 `creditsHeadBar`）：说明 + 「刷新积分」入口。 */}
           <div className="flex min-w-0 flex-wrap items-center gap-3">
             <span className="text-xs text-muted-foreground">{t("wbStats.credit.headBarHint")}</span>
             <div className="grow" />
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => void run(() => load(region, true))}
-              disabled={busy || loading}
-            >
-              {busy || loading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-              {t("wbStats.credit.refreshCredits")}
-            </Button>
+            {!error && refreshButton}
           </div>
+
+          {failedAccounts > 0 && (
+            <Alert variant="warning">
+              <CircleAlert />
+              <AlertDescription>
+                {t("wbAccounts.toast.quickRefreshCreditsFailed", { failed: failedAccounts })}
+              </AlertDescription>
+            </Alert>
+          )}
 
           <StatTiles tiles={tiles} ariaLabel={t("wbStats.credit.overviewAria")} />
 
@@ -450,11 +405,11 @@ export default function CreditStatsPage({
               <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
                 <div className="divide-y divide-border/60">
                   {stats.accounts.map((account) => {
-                    const entry = creditByAccount[account.accountId];
+                    const entry = creditByAccount.get(account);
                     const resources = entry?.resources ?? [];
                     const name = displayText(account.accountName) || account.accountId;
                     return (
-                      <div key={account.accountId} className="min-w-0 px-4 py-3 sm:px-5">
+                      <div key={`${account.region ?? region}:${account.accountId}`} className="min-w-0 px-4 py-3 sm:px-5">
                         <div className="mb-1.5 flex min-w-0 items-center justify-between gap-2 text-xs">
                           <span className="min-w-0 truncate font-medium" title={name}>
                             {name}
@@ -463,7 +418,9 @@ export default function CreditStatsPage({
                             {formatCredits(account.currentRemaining)}
                           </span>
                         </div>
-                        {resources.length === 0 ? (
+                        {entry?.ok === false ? (
+                          <p className="text-[11px] text-warning">{t("wbAccounts.card.creditFailed")}</p>
+                        ) : resources.length === 0 ? (
                           <p className="text-[11px] text-muted-foreground">
                             {t("wbStats.credit.noCurrentResource")}
                           </p>
@@ -505,11 +462,6 @@ export default function CreditStatsPage({
               icon={Coins}
               title={t("wbStats.usage.empty.credits")}
               description={t("wbStats.usage.empty.creditsHint")}
-              action={
-                <Button size="sm" variant="outline" onClick={() => void load(region, true)}>
-                  {t("wbStats.usage.empty.refresh")}
-                </Button>
-              }
             />
           ) : null}
         </div>

@@ -28,10 +28,8 @@ use super::{
     school, travel,
 };
 
-/// 任务被禁用（`hours` 为空）时重查配置的间隔：1 分钟。
-///
-/// 禁用态不能退出循环（否则用户后来打开开关就再也不会生效），只需低频重查。
-const DISABLED_RECHECK_MS: u64 = 60_000;
+/// 其他进程的保存不会发来通知，最多一分钟重读一次。
+const CONFIG_RECHECK_MS: u64 = 60_000;
 
 /// 哪些任务在**进程启动时补跑一轮**。
 ///
@@ -151,29 +149,28 @@ pub async fn run_scheduled_task(task: ScheduleTask) -> Value {
     }
 }
 
-/// 某一类任务的排程循环：**永不返回**，由调用方 `spawn` 到后台。
-///
-/// 每轮**重新读取配置**并重算自己的 `next_fire`，因此运行期间改动时点表或开关、
-/// **下一轮即生效**，无需重启应用。任务被禁用（`times` 为空）时不派发，只按 1 分钟重查。
+/// 同一轮等待和复核都从原起点计算，避免刚到点就被当成明天的任务。
+fn planned_fire(task: ScheduleTask, cfg: &ScheduleConfig, from: i64) -> Option<i64> {
+    schedule::next_fire_with_jitter(task.times(cfg), task.jitter(cfg), task.as_str(), from)
+}
+
+/// 保存排程会中断等待。到点仍需复核，防止另一进程已关闭或改期。
 pub async fn schedule_loop(task: ScheduleTask) {
+    let mut changes = schedule::schedule_changes().subscribe();
     loop {
         let cfg = schedule::load_schedule_config();
         let now = config::now_ms();
-        // 抖动在这里叠加（`jitter == 0` 时与 `next_fire` 等价）：salt 用任务标识，
-        // 于是每个任务各自一条偏移序列 —— 同一时点上的多类任务不会一起被推到同一分钟。
-        let at = schedule::next_fire_with_jitter(
-            task.times(&cfg),
-            task.jitter(&cfg),
-            task.as_str(),
-            now,
-        );
-        let wait_ms = match at {
-            Some(at) => (at - now).max(0) as u64,
-            // 任务被禁用：1 分钟后重查配置，避免无谓空转。
-            None => DISABLED_RECHECK_MS,
-        };
-        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-        if at.is_none() {
+        let at = planned_fire(task, &cfg, now);
+        let wait_ms = at
+            .map(|due| (due - now).max(0) as u64)
+            .unwrap_or(CONFIG_RECHECK_MS)
+            .min(CONFIG_RECHECK_MS);
+        tokio::select! {
+            _ = changes.changed() => {}
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+        }
+        let Some(due) = at else { continue };
+        if config::now_ms() < due || planned_fire(task, &schedule::load_schedule_config(), now) != at {
             continue;
         }
         let _ = run_scheduled_task(task).await;
@@ -211,6 +208,23 @@ pub async fn run_startup_maintenance() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 保存其他任务不漏跑本轮，取消、改期则旧时点失效。
+    #[test]
+    fn pending_fire_follows_current_schedule() {
+        let mut cfg = schedule::default_schedule();
+        let task = ScheduleTask::Checkin;
+        cfg.checkin_enabled = true;
+        cfg.checkin_times = vec![schedule::TimeOfDay::parse("10:00").unwrap()];
+        let start = 1_780_000_000_000;
+        let original = planned_fire(task, &cfg, start).unwrap();
+        cfg.travel_enabled = !cfg.travel_enabled;
+        assert_eq!(planned_fire(task, &cfg, start), Some(original));
+        cfg.checkin_times = vec![schedule::TimeOfDay::parse("09:00").unwrap()];
+        assert_ne!(planned_fire(task, &cfg, start), Some(original));
+        cfg.checkin_enabled = false;
+        assert_eq!(planned_fire(task, &cfg, start), None);
+    }
 
     /// 启动补跑必须**逐类**受自己的排程开关约束。
     ///

@@ -76,6 +76,10 @@ import {
 } from "@/lib/backup-selection";
 import { displayText } from "@/lib/display-text";
 import { formatDate } from "@/lib/format";
+import {
+  backupApplyOutcome,
+  resolveBackupRetry,
+} from "@/lib/backup-retry";
 import { useT } from "@/lib/i18n";
 import { refreshCachesAfterImport } from "@/lib/refresh-after-import";
 import { useRefreshAction } from "@/lib/use-refresh-action";
@@ -178,6 +182,7 @@ export function BackupSection() {
   const conflict = useBackupStore((s) => s.conflict);
   const preview = useBackupStore((s) => s.preview);
   const result = useBackupStore((s) => s.result);
+  const resultOrigin = useBackupStore((s) => s.resultOrigin);
   const pending = useBackupStore((s) => s.pending);
   const autoConfig = useBackupStore((s) => s.autoConfig);
   const autoBackups = useBackupStore((s) => s.autoBackups);
@@ -187,6 +192,7 @@ export function BackupSection() {
   const setConflict = useBackupStore((s) => s.setConflict);
   const setPreview = useBackupStore((s) => s.setPreview);
   const setResult = useBackupStore((s) => s.setResult);
+  const setResultOrigin = useBackupStore((s) => s.setResultOrigin);
   const setPending = useBackupStore((s) => s.setPending);
   const setAutoConfig = useBackupStore((s) => s.setAutoConfig);
   const setAutoBackups = useBackupStore((s) => s.setAutoBackups);
@@ -414,6 +420,7 @@ export function BackupSection() {
       fileTextRef.current = text;
       setFileName(file.name);
       setResult(null);
+      setResultOrigin(null);
       setPreview(null);
       setImportError("");
       runPreview(text);
@@ -462,10 +469,13 @@ export function BackupSection() {
     try {
       const summary = await api.importBackup(text, conflict, buildSelectionState());
       setResult(summary);
+      setResultOrigin({ kind: "import", text });
       setPreview(null);
       // §7 #3：localStorage 段由前端回写（导入文件里带的应用设置）。
       applyImportedAppSettings(text);
-      toast.success(t("backup.import.result.done"));
+      const outcome = backupApplyOutcome(summary);
+      if (outcome === "ok") toast.success(t("backup.import.result.done"));
+      else toast.error(t("backup.import.result.failed", { count: summary.failed }));
       // 底层账号页 / 网关页一直挂载着：写库后必须主动刷新它们的缓存。
       refreshCachesAfterImport(summary);
       void loadStats();
@@ -490,20 +500,39 @@ export function BackupSection() {
    * 3. 未知 scope（键名非法）不在重试名单里 —— 那是来件的结构性缺陷，重试必然再失败。
    */
   async function retryFailed() {
-    const text = fileTextRef.current;
-    const scopes = result?.retryableScopes ?? [];
-    // 三重守卫：没有源文本 / 没有可重试分区 / 正在跑 —— 都不该发请求。
-    if (!text || scopes.length === 0 || pending) return;
+    /* ★ 按**来源**重放：导入重试用本次导入的文件文本，恢复重试用本次恢复的备份文件名。
+       绝不能退回 `fileTextRef`（先选 A 预览、再恢复 B 失败时会误把 A 重新导入）。 */
+    const request = resolveBackupRetry(useBackupStore.getState().resultOrigin, result);
+    // 三重守卫：没有可确认的来源 / 没有可重试分区 / 正在跑 —— 都不该发请求。
+    if (!request || pending) return;
+    const text = request.kind === "import" ? request.text : "";
+    const scopes = request.onlyScopes;
     setPending(true);
     setImportError("");
     try {
-      const summary = await api.importBackup(text, conflict, buildSelectionState(), scopes);
+      const summary =
+        request.kind === "restore"
+          ? await api.restoreAutoBackup(request.fileName, scopes)
+          : await api.importBackup(text, conflict, buildSelectionState(), scopes);
       setResult(summary);
       if (summary.failed === 0) {
-        toast.success(t("backup.import.result.retryDone"));
+        toast.success(
+          t(
+            request.kind === "restore"
+              ? "backup.auto.restoreRetryDone"
+              : "backup.import.result.retryDone",
+          ),
+        );
       } else {
         // 仍有失败 ⇒ 如实说明，不假装「重试成功」。
-        toast.error(t("backup.import.result.retryPartial", { count: summary.failed }));
+        toast.error(
+          t(
+            request.kind === "restore"
+              ? "backup.auto.restoreRetryPartial"
+              : "backup.import.result.retryPartial",
+            { count: summary.failed },
+          ),
+        );
       }
       // 重试也是真写库：成功的分区同样要反映到账号页。
       refreshCachesAfterImport(summary);
@@ -518,6 +547,7 @@ export function BackupSection() {
 
   function finishImport() {
     setResult(null);
+    setResultOrigin(null);
     setPreview(null);
     setFileName("");
     fileTextRef.current = "";
@@ -545,12 +575,20 @@ export function BackupSection() {
   async function doRestore() {
     const target = restoreTarget;
     if (!target || restoring) return;
+    const fileName = displayText(target.fileName) ?? "";
     setRestoring(true);
     try {
-      const summary = await api.restoreAutoBackup(displayText(target.fileName) ?? "");
+      const summary = await api.restoreAutoBackup(fileName);
       setResult(summary);
+      setResultOrigin({ kind: "restore", fileName });
       setPreview(null);
-      toast.success(t("backup.auto.restored"));
+      const outcome = backupApplyOutcome(summary);
+      if (outcome === "ok") {
+        toast.success(t("backup.auto.restored"));
+      } else {
+        // 部分 / 全部失败都不得提示「恢复成功」；失败分区可在结果卡里重试恢复。
+        toast.error(t("backup.auto.restorePartial", { count: summary.failed }));
+      }
       refreshCachesAfterImport(summary);
       void loadStats();
       void loadAuto();
@@ -561,6 +599,9 @@ export function BackupSection() {
       setRestoreTarget(null);
     }
   }
+
+  const isRestoreResult = resultOrigin?.kind === "restore";
+  const retryRequest = result ? resolveBackupRetry(resultOrigin, result) : null;
 
   return (
     <>
@@ -706,7 +747,11 @@ export function BackupSection() {
 
           {result ? (
             <div className="space-y-3 px-4 py-3">
-              <p className="text-[13px] font-medium">{t("backup.import.result.title")}</p>
+              <p className="text-[13px] font-medium">
+                {t(
+                  isRestoreResult ? "backup.auto.restoreResultTitle" : "backup.import.result.title",
+                )}
+              </p>
               <p className="text-sm tabular-nums">
                 {t("backup.import.result.summary", {
                   added: sumField(result.perScope, "added"),
@@ -718,9 +763,16 @@ export function BackupSection() {
                 <Alert variant="destructive">
                   <AlertTriangle />
                   <AlertDescription className="flex flex-wrap items-center gap-2">
-                    <span>{t("backup.import.result.failed", { count: result.failed })}</span>
-                    {/* ★ C1：真重试（`retryFailed`），不再是「重新选文件、整份重来」。 */}
-                    {(result.retryableScopes?.length ?? 0) > 0 && (
+                    <span>
+                      {t(
+                        isRestoreResult
+                          ? "backup.auto.restorePartial"
+                          : "backup.import.result.failed",
+                        { count: result.failed },
+                      )}
+                    </span>
+                    {/* ★ C1：真重试（`retryFailed`），按本次操作来源重放对应文件。 */}
+                    {(result.retryableScopes?.length ?? 0) > 0 && retryRequest && (
                       <Button
                         size="sm"
                         variant="outline"
@@ -735,7 +787,11 @@ export function BackupSection() {
                 </Alert>
               )}
               <p className="text-xs leading-5 text-muted-foreground">
-                {t("backup.import.result.snapshot")}
+                {t(
+                  isRestoreResult
+                    ? "backup.auto.restoreSnapshot"
+                    : "backup.import.result.snapshot",
+                )}
               </p>
               <Button size="sm" variant="outline" onClick={finishImport}>
                 {t("backup.import.result.done")}

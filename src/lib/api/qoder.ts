@@ -3,6 +3,7 @@
  */
 import { call, typedCall } from "./core";
 import type { Scope } from "../scope";
+import { fetchCheckinStatusMapInBatches } from "../checkin-status-batch";
 import type { CheckinStatusEntry } from "./checkin";
 import type { QoderAccountView, QoderAccountsView, QoderImportOutcome, QoderLocalSourcesView } from "./qoder-gateway";
 
@@ -118,7 +119,13 @@ export function qoderCheckinStatusMap(
   accountIds: string[],
 ): Promise<Record<string, CheckinStatusEntry>> {
   if (accountIds.length === 0) return Promise.resolve({});
-  return call("qoder_checkin_status_map", { scope, accountIds: accountIds.join(",") });
+  // 后端单次最多 50 个、超出部分静默截断 ⇒ 这里统一分批，调用方无需自己切。
+  return fetchCheckinStatusMapInBatches(accountIds, (batch) =>
+    call<Record<string, CheckinStatusEntry>>("qoder_checkin_status_map", {
+      scope,
+      accountIds: batch.join(","),
+    }),
+  );
 }
 
 /** 单账号签到结果（状态驱动：`already` 幂等 / `disabled` 活动未开放）。 */
