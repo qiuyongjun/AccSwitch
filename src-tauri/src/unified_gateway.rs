@@ -23,9 +23,7 @@
 
 use std::sync::Mutex;
 
-use buddy_switch_gateway::unified::{
-    UnifiedGateway, UnifiedGatewayConfig, UnifiedGatewayState,
-};
+use buddy_switch_gateway::unified::{UnifiedGateway, UnifiedGatewayConfig, UnifiedGatewayState};
 use buddy_switch_gateway::{GatewayHost, GatewayProduct};
 
 /// 进程内共享的统一网关状态（惰性初始化，读一次配置）。

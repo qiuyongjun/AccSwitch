@@ -358,7 +358,9 @@ fn build_envelope_with_accounts(
             let value = match (spec.read)(scope) {
                 Ok(value) => value,
                 // 只有补偿快照走这里：跳过不可读账号分区（不写空数组），让恢复 / 导入继续。
-                Err(_) if account_mode == AccountReadMode::SkipUnreadable && spec.id == "accounts" => {
+                Err(_)
+                    if account_mode == AccountReadMode::SkipUnreadable && spec.id == "accounts" =>
+                {
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -741,11 +743,8 @@ fn import_backup_inner(
 /// 在损坏场景下仍能进行（否则备份安全网的恢复入口会被整体阻断，且回滚空快照会覆盖已恢复
 /// 的账号）。自动备份仍走严格读，读取失败即中止，绝不产生「账号为空」的备份。
 pub fn snapshot_before_import() -> Result<String, String> {
-    let envelope = build_envelope_with_accounts(
-        &full_selection(),
-        true,
-        AccountReadMode::SkipUnreadable,
-    )?;
+    let envelope =
+        build_envelope_with_accounts(&full_selection(), true, AccountReadMode::SkipUnreadable)?;
     // ★ 先**占名**再写内容：`exists()` 探测与写入之间还有一个窗口，两个进程
     //   （桌面端 + WebUI）同时导入时都会探到「这个名字空着」，后写者覆盖先写者 ——
     //   最初那个恢复点（唯一能撤销第一次导入的依据）永久消失。

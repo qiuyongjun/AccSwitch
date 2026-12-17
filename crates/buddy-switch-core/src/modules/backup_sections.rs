@@ -1963,10 +1963,9 @@ mod tests {
 
         let snapshot_path = crate::modules::backup::snapshot_before_import()
             .expect("损坏账号库不得阻断导入 / 恢复前的补偿快照");
-        let snapshot: Value = serde_json::from_str(
-            &std::fs::read_to_string(&snapshot_path).expect("读回补偿快照"),
-        )
-        .expect("解析补偿快照");
+        let snapshot: Value =
+            serde_json::from_str(&std::fs::read_to_string(&snapshot_path).expect("读回补偿快照"))
+                .expect("解析补偿快照");
         assert!(
             snapshot["scopes"]["wb-cn"].get("accounts").is_none(),
             "不可读账号分区必须被跳过而不是写成空数组：{snapshot}"

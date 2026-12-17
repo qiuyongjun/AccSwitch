@@ -288,13 +288,9 @@ mod tests {
         for day in 0..400i64 {
             let date = cst::cst_date(day0 + day * 86_400_000);
             let base = cst::cst_hm_ms(date, 23, 59).expect("合法时点");
-            let at = schedule::next_fire_with_jitter(
-                &cfg.checkin_times,
-                25,
-                "checkin",
-                base - 60_000,
-            )
-            .expect("有候选时点");
+            let at =
+                schedule::next_fire_with_jitter(&cfg.checkin_times, 25, "checkin", base - 60_000)
+                    .expect("有候选时点");
             if at - base == 25 * 60_000 {
                 found = Some((date, base));
                 break;

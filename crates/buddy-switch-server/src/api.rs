@@ -6868,13 +6868,21 @@ mod tests {
             let save = crate::qoder_gateway_host::lock_save().await;
             let raced = tokio::time::timeout(
                 std::time::Duration::from_millis(150),
-                call_api(Method::POST, "/api/qoder/gateway/config", Some(body.clone())),
+                call_api(
+                    Method::POST,
+                    "/api/qoder/gateway/config",
+                    Some(body.clone()),
+                ),
             )
             .await;
             assert!(raced.is_err(), "保存锁占用时 Qoder 网关保存不得完成");
             drop(save);
-            let (status, resp) =
-                call_api(Method::POST, "/api/qoder/gateway/config", Some(body.clone())).await;
+            let (status, resp) = call_api(
+                Method::POST,
+                "/api/qoder/gateway/config",
+                Some(body.clone()),
+            )
+            .await;
             assert_eq!(status, StatusCode::OK, "Qoder body: {resp}");
         }
         {
