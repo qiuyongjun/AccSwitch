@@ -606,14 +606,16 @@ Qoder 卡片菜单的「刷新积分」与页头「一键刷新」都走现有 `
 
 - **签到状态批量查询分片**：后端 `get_trae_checkin_status_map` / `qoder_checkin_status_map`
   单次上限 50（超出静默截断）。`src/lib/checkin-status-batch.ts` 是唯一分片口径
-  （`CHECKIN_STATUS_BATCH_SIZE = 50` + `fetchCheckinStatusMapInBatches`），API 包装层与
-  Trae / Qoder 页面批量刷新共用；>50 个账号自动按 50 分批合并，后面的账号不再漏刷新。
+  （`CHECKIN_STATUS_BATCH_SIZE = 50` + `fetchCheckinStatusMapInBatches`），由 API 包装层
+  （`qoderCheckinStatusMap` / `getTraeCheckinStatusMap`）与首屏补齐统一使用；>50 个账号
+  自动按 50 分批合并，后面的账号不再漏刷新。
 - **Trae「同步积分」按实际结果提示**：批量接口全部账号失败时仍正常返回
   （`refreshed=0, failed=N`）。`src/lib/trae-credit-refresh.ts::summarizeTraeCreditRefresh`
   汇总各区域 `refreshed/total/failed/failures` 与被 reject 的区域数 `rejected`；没有任何
   账号成功（含「一区全失败 + 另一区 reject」）即报 fail 并带首个原因，部分失败报 warning
   并分别给出成功 / 失败账号数与失败区域数，只有 `failed=0` 且无 reject 才报成功。
-- **Trae 签到状态丢弃旧查询结果**：手动签到成功 / 手动刷新**成功** / 已接受的有效补取结果
-  会推进 `checkin-write-seq` 的写入代次；`ok:false` 的失败读数只展示「读不到」、不推进代次，
+- **Trae 签到状态丢弃旧查询结果**：手动签到成功 / 手动刷新**成功**会推进
+  `checkin-write-seq` 的写入代次；`ok:false` 的失败读数只展示「读不到」、不推进代次，
+  首屏补取落地也**不**推进代次（它只是补全已知读数，避免把后发出的手动刷新误判为过期），
   避免把并发到达的成功刷新判成过期。在途的自动补取或批量刷新响应若代次已过期则逐条丢弃，
-  不再用旧「未签到」覆盖刚写入的「已签到」。Qoder 侧沿用既有写入序号守卫。
+  不再用旧「未签到」覆盖刚写入的「已签到」。Qoder 侧复用同一守卫。
