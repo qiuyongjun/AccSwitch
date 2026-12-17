@@ -154,25 +154,66 @@ fn planned_fire(task: ScheduleTask, cfg: &ScheduleConfig, from: i64) -> Option<i
     schedule::next_fire_with_jitter(task.times(cfg), task.jitter(cfg), task.as_str(), from)
 }
 
+/// 尚未到期的计划：`at` 是触发时刻，`from` 是算出它时的起点。
+///
+/// `from` 必须与 `at` 一起保留：抖动偏移按候选基准日派生；跨过午夜后若用新的 `now`
+/// 重算，`D 日 23:59 + 25 分钟`（= `D+1 日 00:24`）会被算丢，改成等下一晚。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingFire {
+    at: i64,
+    from: i64,
+}
+
+/// 依据当前配置与已有待执行计划，求本轮仍应等待的计划（纯函数，可测）。
+///
+/// - 已有计划且同一份配置从原起点 `from` 仍算出同一 `at` ⇒ **原样保留**（跨午夜不丢）；
+/// - 否则（从未计划 / 配置被改期或关闭 / 另一进程写盘改了排程）⇒ 从 `now` 重算。
+fn resolve_pending_fire(
+    task: ScheduleTask,
+    cfg: &ScheduleConfig,
+    pending: Option<PendingFire>,
+    now: i64,
+) -> Option<PendingFire> {
+    if let Some(plan) = pending {
+        if planned_fire(task, cfg, plan.from) == Some(plan.at) {
+            return Some(plan);
+        }
+    }
+    planned_fire(task, cfg, now).map(|at| PendingFire { at, from: now })
+}
+
 /// 保存排程会中断等待。到点仍需复核，防止另一进程已关闭或改期。
+///
+/// 等待期间每 [`CONFIG_RECHECK_MS`] 醒来重读配置是必要的（其他进程保存不会发通知），
+/// 但**重读不能丢弃尚未到期的计划**：抖动后的时点可能落在次日（例如 `23:59` + 25 分钟
+/// = 次日 `00:24`），午夜后从新的 `now` 重算会跳过这次执行、改等下一晚。因此计划连同
+/// 计算起点一起保存在 [`PendingFire`] 里，只有失效（改期 / 关闭）或到点执行后才重算。
 pub async fn schedule_loop(task: ScheduleTask) {
     let mut changes = schedule::schedule_changes().subscribe();
+    let mut pending: Option<PendingFire> = None;
     loop {
         let cfg = schedule::load_schedule_config();
         let now = config::now_ms();
-        let at = planned_fire(task, &cfg, now);
-        let wait_ms = at
-            .map(|due| (due - now).max(0) as u64)
+        pending = resolve_pending_fire(task, &cfg, pending, now);
+        let wait_ms = pending
+            .map(|plan| (plan.at - now).max(0) as u64)
             .unwrap_or(CONFIG_RECHECK_MS)
             .min(CONFIG_RECHECK_MS);
         tokio::select! {
             _ = changes.changed() => {}
             _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
         }
-        let Some(due) = at else { continue };
-        if config::now_ms() < due || planned_fire(task, &schedule::load_schedule_config(), now) != at {
+        let Some(plan) = pending else { continue };
+        let current = schedule::load_schedule_config();
+        // 到点仍需复核，防止另一进程已关闭或改期（不会发进程内通知）。
+        if planned_fire(task, &current, plan.from) != Some(plan.at) {
+            pending = None;
             continue;
         }
+        if config::now_ms() < plan.at {
+            continue;
+        }
+        pending = None;
         let _ = run_scheduled_task(task).await;
     }
 }
@@ -224,6 +265,88 @@ mod tests {
         assert_ne!(planned_fire(task, &cfg, start), Some(original));
         cfg.checkin_enabled = false;
         assert_eq!(planned_fire(task, &cfg, start), None);
+    }
+
+    /// ★ 跨午夜的抖动计划必须保留（2026-12-17 评审 P2）。
+    ///
+    /// `23:59` + 25 分钟抖动 = 次日 `00:24`。午夜后从新的 `now` 重算只会得到下一晚
+    /// `23:59`（新一天自己的抖动），把昨晚尚未到期的 `00:24` 丢掉 —— 对应
+    /// `schedule_loop` 每 60 秒醒来重读配置的真实路径。
+    #[test]
+    fn pending_fire_survives_midnight_for_cross_day_jitter() {
+        use crate::modules::cst;
+
+        let mut cfg = schedule::default_schedule();
+        let task = ScheduleTask::Checkin;
+        cfg.checkin_enabled = true;
+        cfg.checkin_times = vec![schedule::TimeOfDay::parse("23:59").unwrap()];
+        cfg.checkin_jitter_minutes = 25;
+
+        // 抖动由 salt + 日期确定性派生：找一天偏移恰好为 +25 分钟。
+        let day0 = cst::cst_ms(2026, 10, 17, 0, 0);
+        let mut found = None;
+        for day in 0..400i64 {
+            let date = cst::cst_date(day0 + day * 86_400_000);
+            let base = cst::cst_hm_ms(date, 23, 59).expect("合法时点");
+            let at = schedule::next_fire_with_jitter(
+                &cfg.checkin_times,
+                25,
+                "checkin",
+                base - 60_000,
+            )
+            .expect("有候选时点");
+            if at - base == 25 * 60_000 {
+                found = Some((date, base));
+                break;
+            }
+        }
+        let (date, base) = found.expect("400 天内应有一天抖动为 +25 分钟");
+        let before_midnight = base - 30 * 60_000; // 23:29
+        let expected = cst::cst_hm_ms(date.succ_opt().expect("次日"), 0, 24).expect("00:24");
+        assert_eq!(planned_fire(task, &cfg, before_midnight), Some(expected));
+
+        let first = resolve_pending_fire(task, &cfg, None, before_midnight).expect("应有计划");
+        assert_eq!(
+            first,
+            PendingFire {
+                at: expected,
+                from: before_midnight,
+            }
+        );
+
+        // 午夜后 00:05：从现在重算会得到下一晚，不能覆盖尚未到期的 00:24 计划。
+        let after_midnight = expected - 19 * 60_000;
+        assert_ne!(
+            planned_fire(task, &cfg, after_midnight),
+            Some(expected),
+            "用例前提：午夜后从新 now 重算确实会丢掉原计划"
+        );
+        let kept = resolve_pending_fire(task, &cfg, Some(first), after_midnight).expect("仍有计划");
+        assert_eq!(kept, first, "跨过午夜后必须保留尚未到期的计划");
+        assert!(kept.at > after_midnight);
+
+        // 其他任务变化不影响本任务计划；保存排程/周期复核仍按原起点得同一时刻。
+        let mut other_changed = cfg.clone();
+        other_changed.travel_enabled = !other_changed.travel_enabled;
+        assert_eq!(
+            resolve_pending_fire(task, &other_changed, Some(kept), after_midnight),
+            Some(kept)
+        );
+        assert_eq!(planned_fire(task, &cfg, kept.from), Some(kept.at));
+
+        // 改期 / 关闭会令旧计划失效，并从当前时刻重算。
+        let mut changed = cfg.clone();
+        changed.checkin_times = vec![schedule::TimeOfDay::parse("08:00").unwrap()];
+        let next = resolve_pending_fire(task, &changed, Some(kept), after_midnight)
+            .expect("改期后应有新计划");
+        assert_ne!(next.at, expected);
+        assert!(next.at > after_midnight);
+        assert_eq!(next.from, after_midnight);
+        changed.checkin_enabled = false;
+        assert_eq!(
+            resolve_pending_fire(task, &changed, Some(kept), after_midnight),
+            None
+        );
     }
 
     /// 启动补跑必须**逐类**受自己的排程开关约束。
