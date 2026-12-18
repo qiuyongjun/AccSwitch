@@ -1586,6 +1586,30 @@ TypeScript `--noEmit`、API 契约及 scope 307 项均通过；发布说明历�
 `sessions` 表结构，格式漂移会静默失效）、运行开销大（账号页与三平台模型页挂载即扫描近 7 天日志），
 而网关池冷却 + 模型主动探测已覆盖核心需求。
 
+### D66 Skill 管理与客户端设置托管（交互界面）完整移除 —— ✅ 已落地（2026-12-18）
+
+**决定**（用户拍板）：两项继承自上游的独立工具能力均不再作为常驻功能保留。
+
+**范围**：
+1. **Skill 管理**整块删除：`crates/buddy-switch-core/src/modules/skill.rs`、`/api/skills/*` 5 条路由与
+   `commands::list_skills` 等 5 条 Tauri 命令、`src/components/skill-manager.tsx`、`src/lib/api/skills.ts`、
+   相关类型 / 演示数据 / 中英文案 / 抽屉入口。
+2. **客户端设置**删除交互界面与弹窗专用后端：`src/components/client-settings.tsx`、
+   `src/lib/api/client-settings.ts`、`/api/client-settings/*` 6 条路由与 6 条 Tauri 命令、相关类型 /
+   演示数据 / 中英文案 / 抽屉入口；core `client_settings.rs` 移除 `list_slots` / `list_backups` /
+   `restore_backup` / `diff_slots` 及其辅助函数与代理语义映射表（`PROXY_FIELDS`、取值域常量）和对应单测。
+3. **保留** core `client_settings.rs` 的读写原语（`read_settings` / `patch_settings` / 格式指纹 /
+   手术式 patch / 写前备份 / 进程守卫）与 `variant_for_program`：前者被 `agent_hook_cleanup`
+   （启动时清理旧版残留 hook）使用，后者被 `gateway_namespace` 与 Trae 路径 / 处理器解析使用。
+4. 顶栏 ⚙「应用设置」抽屉删去「更多入口」区，只保留「全局设置」（通用设置 / 备份与恢复），与原型一致。
+
+**理由**：两项均为 region / 客户端级独立工具，不参与「多账号切换 → 用量 → 会话 → 网关」主线；
+Skill 管理仅覆盖 WorkBuddy 两区域且与客户端内置 skill 管理重叠，客户端设置可由用户直接编辑
+`settings.json` 或使用客户端自带设置界面替代。两者合计约 5,000 行代码 / 测试 / 文案与 11 条
+双宿主命令，低使用率下仍持续产生维护账单（如 2026-12-05 安全审计仍在修弹窗切槽竞态）。
+`backups/skills` 与 `backups/client-settings` 目录仍保留在「清理缓存」的 snapshots 类别中，
+用于清掉旧版本残留。
+
 ---
 
 一句话总结这 28 条的内在一致性：

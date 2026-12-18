@@ -104,13 +104,6 @@ const DEMO_READ_COMMANDS = new Set([
   "export_backup", "list_auto_backups", "get_auto_backup_config",
   // 云同步的**只读**配置命令；上传 / 下载是动作，不进这里（演示站由页面侧遮罩）。
   "get_sync_config",
-  // Skill 管理（**只读**清单）：演示站需返回虚构数据，否则 build:demo 报错。
-  // ⚠️ 启停 / 跨区搬迁 / 导入 / 打开目录都是写 / 动作，一律不进这里。
-  "list_skills",
-  // 上游客户端 settings.json 托管（**只读** 4 条）：演示站需返回虚构数据，否则 build:demo 报错。
-  // ⚠️ patch（写）/ restore（写）是写操作，一律不进这里（由页面侧处理不可用）。
-  "list_client_settings_slots", "read_client_settings",
-  "list_client_settings_backups", "diff_client_settings",
   // Qoder 平台（**只读**）：演示站需返回虚构数据，否则 build:demo 报错。
   // ⚠️ 导入 / 改备注 / 删除都是**写**，一律不进这里（由页面侧处理不可用）。
   // 网关五条只读：config / status / models / keys / logs —— 同样不进写操作
@@ -270,21 +263,6 @@ const ROUTES = {
   // ★ **破坏性写操作**（目标原有的分歧内容会被丢弃）⇒ 不进演示只读命令表。
   unify_session_replicas: { method: "POST", path: "/api/sessions/unify" },
   copy_sessions: { method: "POST", path: "/api/sessions/copy" },
-  // Skill 管理（cc-switch 式）：清单 + 启停 + 跨区搬迁 + 本地导入。
-  // ⚠️ 只有 `list_skills` 是**只读**（进演示只读表）；其余 4 条是写 / 动作，不进演示表。
-  list_skills: { method: "GET", path: "/api/skills" },
-  set_skill_enabled: { method: "POST", path: "/api/skills/enabled" },
-  copy_skills_cross: { method: "POST", path: "/api/skills/copy-cross" },
-  import_skill: { method: "POST", path: "/api/skills/import" },
-  open_skills_dir: { method: "POST", path: "/api/skills/open-dir" },
-  // 上游客户端 settings.json 统一托管（读 · 编辑 · 备份 · 恢复 · 差异比对）。
-  // ⚠️ 只读的 4 条（slots / read / backups / diff）进演示只读表；patch / restore 是写操作，不进。
-  list_client_settings_slots: { method: "GET", path: "/api/client-settings/slots" },
-  read_client_settings: { method: "GET", path: "/api/client-settings/read" },
-  patch_client_settings: { method: "POST", path: "/api/client-settings/patch" },
-  list_client_settings_backups: { method: "GET", path: "/api/client-settings/backups" },
-  restore_client_settings_backup: { method: "POST", path: "/api/client-settings/restore" },
-  diff_client_settings: { method: "POST", path: "/api/client-settings/diff" },
   migrate_account_data: { method: "POST", path: "/api/migrate/account" },
   get_checkin_status: { method: "GET", path: "/api/checkin/status" },
   get_credit_expiry: { method: "POST", path: "/api/credits" },

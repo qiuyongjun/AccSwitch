@@ -8,11 +8,10 @@ use serde_json::{json, Value};
 use std::sync::Mutex;
 
 use buddy_switch_core::modules::{
-    account, account_service, app_prefs, auth_file, backup, cache, capability, checkin,
-    client_settings, cloud_sync, config, credit_usage, credits, diagnostics, export_import,
-    growth_tasks, migrate, oauth, process, programs, qoder, refresh, region::Region,
-    region::RegionFilter, rotate, runtime_log, session, skill, switch, token_daily, token_stats,
-    trae, travel, update, vscode_session,
+    account, account_service, app_prefs, auth_file, backup, cache, capability, checkin, cloud_sync,
+    config, credit_usage, credits, diagnostics, export_import, growth_tasks, migrate, oauth,
+    process, programs, qoder, refresh, region::Region, region::RegionFilter, rotate, runtime_log,
+    session, switch, token_daily, token_stats, trae, travel, update, vscode_session,
 };
 use tauri::{Emitter, Manager};
 // P5 §2.5 第 (2) 条：capability **默认拒绝**。表数据只在 core（`product_spec`），本文件只查表。
@@ -1417,142 +1416,6 @@ fn build_open_accounts_dir(region: Option<String>) -> Result<Value, String> {
     }
     reveal_dir(&dir)?;
     Ok(json!({ "ok": true, "region": region.as_str(), "dir": dir.to_string_lossy() }))
-}
-
-// ---- Skill 管理（cc-switch 式）------------------------------------------------
-// ⚠️ 与 `crates/buddy-switch-server/src/api.rs` 的 5 个同名 handler **同契约**
-// （两宿主同步）。两侧都调同一个 core `skill::*` 函数并原样返回其结果，
-// 本层**不自己拼 JSON 形状** —— 从根上杜绝「一侧透传、另一侧多包一层」的漂移（PRD §9）。
-//
-// 鉴权：5 条命令都读写**用户级文件**（`{data_dir}/skills`），沿用最贴近该语义的既有
-// capability `SessionCopy`（同为「WorkBuddy 桌面才有的用户数据读写」）。capability 表在
-// core（`product_spec`），本层只查表，**默认拒绝**。
-//
-// `async` + `spawn_blocking`：清单要递归读盘 + 解析 frontmatter，启停 / 搬迁 / 导入都是
-// 写盘（可能几 MB），不能跑在 Tauri 主线程上（否则 loading 遮罩无法渲染）。
-
-/// GET /api/skills —— 列出该 region 用户级 skills 目录下的 skill 清单（**只读**）。
-#[tauri::command]
-pub async fn list_skills(region: Option<String>) -> Result<Value, String> {
-    require_capability(Product::Workbuddy, capability::Capability::SessionCopy)?;
-    tauri::async_runtime::spawn_blocking(move || skill::list_skills(region))
-        .await
-        .map_err(|error| format!("读取 skill 清单失败: {error}"))?
-}
-
-/// POST /api/skills/enabled —— 启停一个 skill（行级改写官方原生字段，幂等）。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn set_skill_enabled(
-    region: Option<String>,
-    dir_name: String,
-    enabled: bool,
-) -> Result<Value, String> {
-    require_capability(Product::Workbuddy, capability::Capability::SessionCopy)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        skill::set_skill_enabled(region, &dir_name, enabled)
-    })
-    .await
-    .map_err(|error| format!("启停 skill 失败: {error}"))?
-}
-
-/// POST /api/skills/copy-cross —— 跨 region「合并补齐」搬迁（冲突保留目标侧）。
-///
-/// `sourceRegion` / `targetRegion` **都必须显式给出**（跨区命令，无合理缺省）。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn copy_skills_cross(
-    source_region: Option<String>,
-    target_region: Option<String>,
-) -> Result<Value, String> {
-    require_capability(Product::Workbuddy, capability::Capability::SessionCopy)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        skill::copy_skills_cross(source_region, target_region)
-    })
-    .await
-    .map_err(|error| format!("跨区搬迁 skill 失败: {error}"))?
-}
-
-/// POST /api/skills/import —— 从本地目录或 zip 导入一个 skill。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn import_skill(region: Option<String>, source_path: String) -> Result<Value, String> {
-    require_capability(Product::Workbuddy, capability::Capability::SessionCopy)?;
-    tauri::async_runtime::spawn_blocking(move || skill::import_skill(region, &source_path))
-        .await
-        .map_err(|error| format!("导入 skill 失败: {error}"))?
-}
-
-/// POST /api/skills/open-dir —— 在文件管理器中打开该 region 的 skills 目录。
-#[tauri::command]
-pub async fn open_skills_dir(region: Option<String>) -> Result<Value, String> {
-    require_capability(Product::Workbuddy, capability::Capability::SessionCopy)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let (dir, payload) = skill::prepare_skills_dir(region)?;
-        reveal_dir(&dir)?;
-        Ok(payload)
-    })
-    .await
-    .map_err(|error| format!("打开 skills 目录失败: {error}"))?
-}
-
-// ---- 上游客户端 settings.json 统一托管 ----------------------------------------
-// ⚠️ 与 `crates/buddy-switch-server/src/api.rs` 的 6 个同名 handler **同契约**（两宿主同步）。
-// 两侧都调同一个 core `client_settings::*` 函数并原样返回其结果，本层**不自己拼 JSON 形状**
-// —— 从根上杜绝「一侧透传、另一侧多包一层」的漂移（PRD §9）。
-//
-// 无 capability 门控：本模块跨 WorkBuddy / Trae 两个产品线托管**各自客户端**的本地设置文件，
-// 平台能力表里没有与之对应的能力项（不是签到 / 积分 / 会话复制之类），故不套用任何平台能力。
-//
-// `async` + `spawn_blocking`：读写都要落盘（含 `tasklist` 进程探测，慢），不能跑在 Tauri
-// 主线程上（否则 loading 遮罩无法渲染）。
-
-/// GET /api/client-settings/slots —— 列出 6 个槽位（未安装者 `installed:false` **仍在列表**）。
-#[tauri::command]
-pub async fn list_client_settings_slots() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(client_settings::list_slots)
-        .await
-        .map_err(|error| format!("列出客户端设置槽位失败: {error}"))
-}
-
-/// GET /api/client-settings/read —— 原文 + 解析后键值 + 格式指纹。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn read_client_settings(slot: String) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || client_settings::read_settings(&slot))
-        .await
-        .map_err(|error| format!("读取客户端设置失败: {error}"))?
-}
-
-/// POST /api/client-settings/patch —— 键值级 patch（**格式保持**，模块内部自动备份）。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn patch_client_settings(slot: String, patch: Value) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || client_settings::patch_settings(&slot, &patch))
-        .await
-        .map_err(|error| format!("写入客户端设置失败: {error}"))?
-}
-
-/// GET /api/client-settings/backups —— 该槽位的历史备份点（按 id 降序）。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn list_client_settings_backups(slot: String) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || client_settings::list_backups(&slot))
-        .await
-        .map_err(|error| format!("列出客户端设置备份失败: {error}"))?
-}
-
-/// POST /api/client-settings/restore —— 整文件恢复（**恢复前对当前文件再备份一次**）。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn restore_client_settings_backup(
-    slot: String,
-    backup_id: String,
-) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || client_settings::restore_backup(&slot, &backup_id))
-        .await
-        .map_err(|error| format!("恢复客户端设置失败: {error}"))?
-}
-
-/// POST /api/client-settings/diff —— 任选两个槽位比对（仅 A 有 / 仅 B 有 / 值不同）。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn diff_client_settings(slot_a: String, slot_b: String) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || client_settings::diff_slots(&slot_a, &slot_b))
-        .await
-        .map_err(|error| format!("比对客户端设置失败: {error}"))?
 }
 
 /// POST /api/switch —— 切换账号（备份 → 关进程 → 复制会话 → 写认证 → 重启，按 region）。

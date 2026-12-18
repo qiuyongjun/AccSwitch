@@ -1,10 +1,8 @@
 import { useState } from "react";
 import { Monitor, Moon, Settings, Sun } from "lucide-react";
 
-import { ClientSettingsDialog } from "@/components/client-settings";
 import { BackupRestoreDialog, GeneralSettingsDialog } from "@/components/settings/global-settings-dialogs";
 import { AppSettingsDrawer } from "@/components/shell/app-settings-drawer";
-import { SkillManagerDialog } from "@/components/skill-manager";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -27,8 +25,8 @@ import { cn } from "@/lib/utils";
  *
  * ## 为什么这里只做「驱动」，不重写业务
  *
- * 抽屉与四个弹层各是一整域实现（`AppSettingsDrawer` / `GeneralSettingsDialog` /
- * `BackupRestoreDialog` / `ClientSettingsDialog` / `SkillManagerDialog`），本组件只持有它们的 `open` 状态，
+ * 抽屉与两个弹层各是一整域实现（`AppSettingsDrawer` / `GeneralSettingsDialog` /
+ * `BackupRestoreDialog`），本组件只持有它们的 `open` 状态，
  * 并在「从抽屉进弹层」时**先关抽屉**（两层同时开着会让 Esc 只关最上层，
  * 用户以为没反应）。内容均**懒挂载**（Radix 关闭即卸载）⇒ 不开就不取数。
  *
@@ -39,8 +37,6 @@ import { cn } from "@/lib/utils";
 export function AppMenu() {
   const t = useT();
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [clientOpen, setClientOpen] = useState(false);
-  const [skillsOpen, setSkillsOpen] = useState(false);
   const [generalSettingsOpen, setGeneralSettingsOpen] = useState(false);
   const [backupRestoreOpen, setBackupRestoreOpen] = useState(false);
 
@@ -65,17 +61,13 @@ export function AppMenu() {
       <AppSettingsDrawer
         open={drawerOpen}
         onOpenChange={setDrawerOpen}
-        onOpenClientSettings={leaveDrawer(setClientOpen)}
-        onOpenSkills={leaveDrawer(setSkillsOpen)}
         onOpenGeneralSettings={leaveDrawer(setGeneralSettingsOpen)}
         onOpenBackupRestore={leaveDrawer(setBackupRestoreOpen)}
       />
 
-      {/* 四个受控弹层：内容懒挂载，关闭即卸载。 */}
+      {/* 两个受控弹层：内容懒挂载，关闭即卸载。 */}
       <GeneralSettingsDialog open={generalSettingsOpen} onOpenChange={setGeneralSettingsOpen} />
       <BackupRestoreDialog open={backupRestoreOpen} onOpenChange={setBackupRestoreOpen} />
-      <ClientSettingsDialog open={clientOpen} onOpenChange={setClientOpen} />
-      <SkillManagerDialog open={skillsOpen} onOpenChange={setSkillsOpen} />
     </>
   );
 }

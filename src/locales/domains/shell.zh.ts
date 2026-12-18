@@ -115,7 +115,6 @@ export const zh = {
 
   // ---- 应用级设置（顶栏 ⚙「应用设置」抽屉的全局入口 + 对应弹框）----
   "appSettings.drawer.global": "全局设置",
-  "appSettings.drawer.more": "更多入口",
   "appSettings.global.general": "通用设置",
   "appSettings.global.generalDesc": "语言、外观、快捷键、启动与更新",
   "appSettings.global.backup": "备份与恢复",

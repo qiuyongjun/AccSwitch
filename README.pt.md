@@ -345,8 +345,6 @@ Um laço em segundo plano define a conta padrão das **próximas inicializaçõe
 | --- | --- |
 | Configurações do app (⚙) | Tema (claro / escuro / sistema), idioma da interface (简体中文 / English), início silencioso na bandeja, fechar para a bandeja, atualização automática |
 | Backup e restauração globais | Cobrem todos os escopos de uma vez, selecionáveis por contas / configuração / gateway, **sem credenciais por padrão** |
-| Gerenciador de Skills | Varre `skills/*/SKILL.md`, ativa/desativa cada item (reescrita linha a linha, demais bytes preservados), migra entre regiões e importa de zip |
-| Hospedagem de configurações do cliente | Lê e grava o `settings.json` do cliente de origem: tabela de seis slots, impressão de formato, patch mínimo em bytes, backup / restauração / diferenças |
 | Janela de sessões (somente desktop) | Pequena janela sempre visível com estados de tarefas de várias origens; somente leitura, clique para voltar à sessão original |
 | Monitoramento de sessões do cliente (desligado por padrão) | Instala um hook no `settings.json` do WorkBuddy e envia estados de tarefas para a janela (receptor `127.0.0.1:57893`) |
 

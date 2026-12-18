@@ -27,8 +27,8 @@ pub mod capability;
 pub mod cat;
 pub mod catalog;
 pub mod checkin;
-// 上游客户端 settings.json 统一托管（读 · 编辑 · 备份 · 恢复 · 差异比对）——
-// 覆盖 WorkBuddy/Trae 的 CN/Global 全部程序位，**外科式文本编辑**保留原排版。
+// 上游客户端 settings.json 的读写原语（外科式文本编辑、写前备份、进程守卫）与
+// Trae 变体映射 —— 旧版 hook 清理与网关命名空间仍在使用（管理界面已于 2026-12-18 移除，见 D66）。
 pub mod client_settings;
 // 账号云同步（WebDAV，手动上传 / 下载）：只同步六个作用域的账号，云端加密存储。
 pub mod cloud_sync;
@@ -85,8 +85,6 @@ pub mod school;
 pub mod session;
 // 追加型 jsonl 的尾部窗口读取（token_daily 的唯一实现）。
 pub(crate) mod jsonl_tail;
-// Skill 管理（cc-switch 式）：清单 + 启停 + 跨区搬迁 + 本地导入 —— 目录即 SSOT。
-pub mod skill;
 pub mod switch;
 // 每日 Token 记录（账号 × 来源 × 本地日）—— 持久化「今日 Token」，供 UI 展示。
 pub mod token_daily;

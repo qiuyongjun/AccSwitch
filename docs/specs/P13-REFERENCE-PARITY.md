@@ -106,7 +106,7 @@
 | P11 模型禁用 + 接入说明 | ✅ 已落地 | `COVERAGE-REPORT.md` 第六轮；`src/components/gateway/model-table.tsx` |
 | P12 请求代理 | ✅ 已落地（**本地路由**，非 TLS 中间人） | `crates/buddy-switch-core/src/modules/proxy.rs`、`biz_allowlist.rs` |
 | 5 个 WB 程序位（含 VS Code 插件 / JetBrains 插件） | ✅ **两条「待新增」已于 2026-10-09 落地为 `available`** | `src/lib/platforms/registry.ts:109-116`；`crates/.../modules/jetbrains.rs`、`vscode_ext.rs` |
-| Skill 管理 / 客户端设置托管 | ✅ 两条新能力已落地（客户端限流台账已于 2026-12-18 移除，见 `DECISIONS.md` D65） | `crates/.../modules/skill.rs`、`client_settings.rs` |
+| Skill 管理 / 客户端设置托管 | ❌ 均已移除（2026-12-18，见 `DECISIONS.md` D66；`client_settings.rs` 仅保留旧版 hook 清理与变体映射使用的读写原语） | — |
 | **CI 测试门禁** | ❌ **完全没有** | `.github/workflows/` 仅 `build.yml` + `pages.yml` |
 | **用户偏好层（`preferences.*`）** | ❌ 只有一条注释 | `src/lib/platforms/registry.ts:36`；全仓 grep `preferences.*` **0 命中** |
 | **CodeBuddy IDE 国际版程序位** | ⚠️ 能力在、**未接线** | `vscode_cn_inject.rs` 有 `CodeBuddyIdeFlavor::{Cn,Intl}`；`programs.rs` 的 `PROGRAMS` **无 Intl 槽** |

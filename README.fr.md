@@ -345,8 +345,6 @@ Une boucle d'arrière-plan définit le compte par défaut des **prochains lancem
 | --- | --- |
 | Réglages de l'app (⚙) | Thème (clair / sombre / système), langue de l'interface (简体中文 / English), démarrage silencieux dans la zone de notification, fermeture vers la zone de notification, mise à jour automatique |
 | Sauvegarde et restauration globales | Tous les périmètres d'un coup, sélection par comptes / configuration / passerelle, **sans identifiants par défaut** |
-| Gestionnaire de Skills | Analyse `skills/*/SKILL.md`, active/désactive chaque entrée (réécriture ligne à ligne, autres octets préservés), déplacement entre régions, import zip |
-| Hébergement des réglages client | Lit et écrit le `settings.json` du client amont : table de six emplacements, empreinte de format, patch minimal octet par octet, sauvegarde / restauration / comparaison |
 | Fenêtre de sessions (bureau uniquement) | Petite fenêtre toujours visible avec les états de tâches multi-sources ; lecture seule, clic pour revenir à la session d'origine |
 | Surveillance des sessions client (désactivée par défaut) | Installe un hook dans le `settings.json` de WorkBuddy et pousse les états de tâches vers la fenêtre (récepteur `127.0.0.1:57893`) |
 

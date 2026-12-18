@@ -9,7 +9,7 @@
  * - `core.ts`：`ROUTES` / `ALIASES` / `DEMO_READ_COMMANDS` + `call()` 双通道适配（**唯一**
  *   出口，业务模块不得自己 fetch / invoke）；
  * - 其余按域：`accounts` / `programs`（编辑器内插件）/ `trash` / `checkin` / `schedule` /
- *   `gateway` / `unified` / `key-policy` / `skills` / `client-settings` / `app`（更新 + 偏好 +
+ *   `gateway` / `unified` / `key-policy` / `app`（更新 + 偏好 +
  *   自启）/ `trae` / `trae-gateway` / `qoder` / `qoder-gateway` / `growth`。
  *
  * ## 三条纪律
@@ -31,7 +31,6 @@ export {
 export * from "./api/accounts";
 export * from "./api/app";
 export * from "./api/checkin";
-export * from "./api/client-settings";
 export * from "./api/gateway";
 export * from "./api/growth";
 export * from "./api/key-policy";
@@ -39,7 +38,6 @@ export * from "./api/programs";
 export * from "./api/qoder";
 export * from "./api/qoder-gateway";
 export * from "./api/schedule";
-export * from "./api/skills";
 export * from "./api/trae";
 export * from "./api/trae-gateway";
 export * from "./api/trash";

@@ -345,8 +345,6 @@ Un bucle en segundo plano fija la cuenta por defecto de **los siguientes arranqu
 | --- | --- |
 | Ajustes de la app (⚙) | Tema (claro / oscuro / sistema), idioma de la interfaz (简体中文 / English), inicio silencioso en la bandeja, cerrar a la bandeja, actualización automática |
 | Copia y restauración globales | Cubren todos los ámbitos a la vez, seleccionables por cuentas / configuración / pasarela, **sin credenciales por defecto** |
-| Gestor de Skills | Analiza `skills/*/SKILL.md`, activa/desactiva cada entrada (reescritura línea a línea, resto de bytes intacto), migra entre regiones e importa desde zip |
-| Alojamiento de ajustes del cliente | Lee y escribe el `settings.json` del cliente de origen: tabla de seis ranuras, huella de formato, parche mínimo a nivel de byte, copia / restauración / diferencias |
 | Ventana de sesiones (solo escritorio) | Ventana pequeña con estados de tareas de varias fuentes; solo lectura, clic para volver a la sesión original |
 | Vigilancia de sesiones del cliente (apagada por defecto) | Instala un hook en el `settings.json` de WorkBuddy y envía los estados a la ventana (receptor `127.0.0.1:57893`) |
 

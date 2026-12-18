@@ -15,11 +15,10 @@ use rust_embed::RustEmbed;
 use serde_json::{json, Value};
 
 use buddy_switch_core::modules::{
-    account, account_service, auth_file, backup, checkin, client_settings, cloud_sync, config,
-    credit_usage, credits, diagnostics, export_import, growth_tasks, migrate, oauth, process,
-    programs, qoder, refresh, region::Region, region::RegionFilter, rotate, runtime_log, schedule,
-    scheduler, session, skill, switch, token_daily, token_stats, trae, travel, update,
-    vscode_session,
+    account, account_service, auth_file, backup, checkin, cloud_sync, config, credit_usage,
+    credits, diagnostics, export_import, growth_tasks, migrate, oauth, process, programs, qoder,
+    refresh, region::Region, region::RegionFilter, rotate, runtime_log, schedule, scheduler,
+    session, switch, token_daily, token_stats, trae, travel, update, vscode_session,
 };
 use buddy_switch_gateway::unified::UnifiedGatewayConfig;
 use buddy_switch_gateway::GatewayProduct;
@@ -218,33 +217,6 @@ fn api_routes() -> Router {
         // P14 S4b · 记录级 diff（只读）+ 增量追加。
         .route("/api/vscode-sessions/diff", get(api_diff_vscode_sessions))
         .route("/api/vscode-sessions/sync", post(api_sync_vscode_sessions))
-        // Skill 管理（cc-switch 式）：清单 + 启停 + 跨区搬迁 + 本地导入。
-        // `region` 决定读 / 写哪个 `{data_dir}/skills`（`skill::*` 两宿主同源）。
-        .route("/api/skills", get(api_list_skills))
-        .route("/api/skills/enabled", post(api_set_skill_enabled))
-        .route("/api/skills/copy-cross", post(api_copy_skills_cross))
-        .route("/api/skills/import", post(api_import_skill))
-        .route("/api/skills/open-dir", post(api_open_skills_dir))
-        // 上游客户端 settings.json 统一托管（读 · 编辑 · 备份 · 恢复 · 差异比对）。
-        // ⚠️ 与 `src-tauri/src/commands.rs` 的 6 个同名命令**同契约**（两宿主同步）。两侧都调
-        // 同一个 core `client_settings::*` 函数并原样返回其结果，本层**不自己拼 JSON 形状**。
-        // ⚠️ 无 capability 门控：本模块跨 WorkBuddy / Trae 两个产品线托管**各自客户端**的本地
-        // 设置文件，平台能力表（`capability.rs`）里没有与之对应的能力项，故不套用任何平台能力。
-        .route("/api/client-settings/slots", get(api_client_settings_slots))
-        .route("/api/client-settings/read", get(api_client_settings_read))
-        .route(
-            "/api/client-settings/patch",
-            post(api_client_settings_patch),
-        )
-        .route(
-            "/api/client-settings/backups",
-            get(api_client_settings_backups),
-        )
-        .route(
-            "/api/client-settings/restore",
-            post(api_client_settings_restore),
-        )
-        .route("/api/client-settings/diff", post(api_client_settings_diff))
         .route("/api/migrate/account", post(api_migrate_account))
         .route("/api/checkin/status", get(api_checkin_status))
         // 成长任务中心（与 `src-tauri/src/commands.rs::growth_tasks_*` 一一对应）：
@@ -2553,187 +2525,6 @@ async fn api_sync_vscode_sessions(Json(body): Json<Value>) -> Response {
         &text("conversationId"),
     ) {
         Ok(report) => json_ok(report),
-        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-    }
-}
-
-// ---- Skill 管理（cc-switch 式）------------------------------------------------
-// ⚠️ 与 `src-tauri/src/commands.rs` 的 5 个同名命令**同契约**（两宿主同步）。本层只做
-// 「鉴权 + 取参数 + 丢给 core `skill::*`」，**不自己拼 JSON 形状** —— 两侧都调同一个 core
-// 函数，从根上杜绝「一侧透传、另一侧多包一层」的漂移（PRD §9）。
-//
-// 鉴权：5 条命令都读写**用户级文件**（`{data_dir}/skills`），沿用最贴近该语义的既有
-// capability `SessionCopy`（同为「WorkBuddy 桌面才有的用户数据读写」，见 `capability.rs`
-// 的枚举注释）。capability 表在 core（`product_spec`），本层只查表，**默认拒绝**。
-
-/// Skill 管理 5 条命令共用的 capability 门禁（缺能力即 403，不落盘）。
-fn skill_capability_denied() -> Option<Response> {
-    require_capability(Product::Workbuddy, capability::Capability::SessionCopy)
-        .err()
-        .map(|error| json_err(error, StatusCode::FORBIDDEN))
-}
-
-/// GET /api/skills —— 列出该 region 用户级 skills 目录下的 skill 清单（**只读**）。
-async fn api_list_skills(RawQuery(query): RawQuery) -> Response {
-    if let Some(denied) = skill_capability_denied() {
-        return denied;
-    }
-    let region = query_value(query.as_deref(), "region");
-    match skill::list_skills(region) {
-        Ok(value) => json_ok(value),
-        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-    }
-}
-
-/// POST /api/skills/enabled —— 启停一个 skill（行级改写官方原生字段）。
-///
-/// 请求体：`{ region?, dirName, enabled }`。
-async fn api_set_skill_enabled(Json(body): Json<Value>) -> Response {
-    if let Some(denied) = skill_capability_denied() {
-        return denied;
-    }
-    let region = body
-        .get("region")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let dir_name = body.get("dirName").and_then(Value::as_str).unwrap_or("");
-    let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
-        return json_err("缺少 enabled（布尔）".to_string(), StatusCode::BAD_REQUEST);
-    };
-    match skill::set_skill_enabled(region, dir_name, enabled) {
-        Ok(value) => json_ok(value),
-        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-    }
-}
-
-/// POST /api/skills/copy-cross —— 跨 region「合并补齐」搬迁（冲突保留目标侧）。
-///
-/// 请求体：`{ sourceRegion, targetRegion }`（**两者都必须显式给出**）。
-async fn api_copy_skills_cross(Json(body): Json<Value>) -> Response {
-    if let Some(denied) = skill_capability_denied() {
-        return denied;
-    }
-    let source = body
-        .get("sourceRegion")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let target = body
-        .get("targetRegion")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    match skill::copy_skills_cross(source, target) {
-        Ok(value) => json_ok(value),
-        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-    }
-}
-
-/// POST /api/skills/import —— 从本地目录或 zip 导入一个 skill。
-///
-/// 请求体：`{ region?, sourcePath }`。
-async fn api_import_skill(Json(body): Json<Value>) -> Response {
-    if let Some(denied) = skill_capability_denied() {
-        return denied;
-    }
-    let region = body
-        .get("region")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let source_path = body.get("sourcePath").and_then(Value::as_str).unwrap_or("");
-    match skill::import_skill(region, source_path) {
-        Ok(value) => json_ok(value),
-        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-    }
-}
-
-/// POST /api/skills/open-dir —— 在文件管理器中打开该 region 的 skills 目录。
-///
-/// 目录不存在时先创建（避免「打开失败」）；响应形状由 core `skill::prepare_skills_dir`
-/// 统一产出，本层只负责平台相关的 `reveal_dir`。
-async fn api_open_skills_dir(Json(body): Json<Value>) -> Response {
-    if let Some(denied) = skill_capability_denied() {
-        return denied;
-    }
-    let region = body
-        .get("region")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    match skill::prepare_skills_dir(region) {
-        Ok((dir, payload)) => match reveal_dir(&dir) {
-            Ok(()) => json_ok(payload),
-            Err(error) => json_err(error, StatusCode::INTERNAL_SERVER_ERROR),
-        },
-        Err(error) => json_err(error, StatusCode::INTERNAL_SERVER_ERROR),
-    }
-}
-
-// ---- 上游客户端 settings.json 统一托管 ----------------------------------------
-// ⚠️ 与 `src-tauri/src/commands.rs` 的 6 个同名命令**同契约**（两宿主同步）。两侧都调同一个
-// core `client_settings::*` 函数并原样返回其结果，本层**不自己拼 JSON 形状** —— 从根上杜绝
-// 「一侧透传、另一侧多包一层」的漂移（PRD §9）。
-//
-// 无 capability 门控：本模块跨 WorkBuddy / Trae 两个产品线托管**各自客户端**的本地设置文件，
-// 平台能力表里没有与之对应的能力项（不是签到 / 积分 / 会话复制之类），故不套用任何平台能力。
-
-/// GET /api/client-settings/slots —— 列出 6 个槽位（未安装者 `installed:false` **仍在列表**）。
-async fn api_client_settings_slots() -> Response {
-    json_ok(client_settings::list_slots())
-}
-
-/// GET /api/client-settings/read?slot=… —— 原文 + 解析后键值 + 格式指纹。
-///
-/// 解析失败 ⇒ 带 `client.settings.parse_failed` 码的错误，**绝不**返回空对象；
-/// 未安装（文件不存在）**不是错误**（`installed:false`，`text`/`values` 为 `null`）。
-async fn api_client_settings_read(RawQuery(query): RawQuery) -> Response {
-    let slot = query_value(query.as_deref(), "slot").unwrap_or_default();
-    match client_settings::read_settings(&slot) {
-        Ok(value) => json_ok(value),
-        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-    }
-}
-
-/// POST /api/client-settings/patch —— 键值级 patch（**格式保持**，模块内部自动备份）。
-///
-/// 请求体：`{ slot, patch }`，`patch` 形如 `{ "<点号路径>": <新值> }`。
-async fn api_client_settings_patch(Json(body): Json<Value>) -> Response {
-    let slot = body.get("slot").and_then(Value::as_str).unwrap_or("");
-    let Some(patch) = body.get("patch") else {
-        return json_err("缺少 patch 对象".to_string(), StatusCode::BAD_REQUEST);
-    };
-    match client_settings::patch_settings(slot, patch) {
-        Ok(value) => json_ok(value),
-        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-    }
-}
-
-/// GET /api/client-settings/backups?slot=… —— 该槽位的历史备份点（按 id 降序）。
-async fn api_client_settings_backups(RawQuery(query): RawQuery) -> Response {
-    let slot = query_value(query.as_deref(), "slot").unwrap_or_default();
-    match client_settings::list_backups(&slot) {
-        Ok(value) => json_ok(value),
-        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-    }
-}
-
-/// POST /api/client-settings/restore —— 整文件恢复（**恢复前对当前文件再备份一次**）。
-///
-/// 请求体：`{ slot, backupId }`。
-async fn api_client_settings_restore(Json(body): Json<Value>) -> Response {
-    let slot = body.get("slot").and_then(Value::as_str).unwrap_or("");
-    let backup_id = body.get("backupId").and_then(Value::as_str).unwrap_or("");
-    match client_settings::restore_backup(slot, backup_id) {
-        Ok(value) => json_ok(value),
-        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
-    }
-}
-
-/// POST /api/client-settings/diff —— 任选两个槽位比对（仅 A 有 / 仅 B 有 / 值不同）。
-///
-/// 请求体：`{ slotA, slotB }`。
-async fn api_client_settings_diff(Json(body): Json<Value>) -> Response {
-    let slot_a = body.get("slotA").and_then(Value::as_str).unwrap_or("");
-    let slot_b = body.get("slotB").and_then(Value::as_str).unwrap_or("");
-    match client_settings::diff_slots(slot_a, slot_b) {
-        Ok(value) => json_ok(value),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }
 }

@@ -519,7 +519,7 @@ export CODEBUDDY_SMALL_FAST_MODEL="<模型 id>"
 
 桌面 IDE（VS Code 系，`www.codebuddy.cn`）。**本仓未核实它是否有自定义端点入口**。若其设置里提供自定义模型 / 自定义 Base URL，按 §3.5.1 的 OpenAI 或 Anthropic 规则填同样的值。
 
-本仓能对它做的只是「客户端设置托管」（改它自己的 `settings.json`），字段语义以官方文档为准。
+本仓不再提供客户端 `settings.json` 托管界面（原「客户端设置」已随 `DECISIONS.md` D66 移除）；如需自定义端点，请直接编辑它自己的 `settings.json`，字段语义以官方文档为准。
 
 ### 3.6 Trae 侧客户端
 

@@ -122,7 +122,6 @@ export const en = {
 
   // ---- App-level settings (global entries in the top-bar gear drawer + their dialogs) ----
   "appSettings.drawer.global": "Global settings",
-  "appSettings.drawer.more": "More",
   "appSettings.global.general": "General settings",
   "appSettings.global.generalDesc": "Language, appearance, shortcuts, startup and updates",
   "appSettings.global.backup": "Backup & restore",
