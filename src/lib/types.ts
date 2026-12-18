@@ -576,86 +576,6 @@ export interface UnifySessionReplicaResponse {
   failCount: number;
 }
 
-/**
- * 一条「客户端限流台账」条目（账号 × 模型 × 恢复时刻）。
- *
- * 数据源是**客户端自身落盘的三张只读表** join（见 core `client_limits.rs`）；
- * `account` / `model` 为 `null` 表示 **join 失败**（未知账号 / 未知模型）——
- * 该条**不会**被丢弃，由界面渲染「未知」。
- */
-export interface ClientLimitEntry {
-  /** 账号昵称（join 失败为 null）。 */
-  account: string | null;
-  /** 原始 `user_id`（= 云端 uid），便于排障。 */
-  accountUid: string | null;
-  /** 会话所选模型（join 失败为 null）。⚠️ `hy4-preview` 与 `hy4-preview-f` 是两个模型。 */
-  model: string | null;
-  /** 上游错误码（6004 模型级限流 / 6020 / 6022 排队 / …）；字符串码为 null。 */
-  code: number | null;
-  /** 字符串错误码原文（实测 `ECONNRESET`）；数值码为 null。 */
-  codeText: string | null;
-  /** HTTP 状态码（限流多为 429）。 */
-  status: number | null;
-  /**
-   * 上游文案里写的恢复时刻（毫秒）；文案漂移解析不出为 null。
-   *
-   * ⚠️ **这是配额窗口的重置时刻，不是解锁时刻**。实测：17:20 报 429 声称
-   * 「次日 09:04 才重置」，而 17:36 该会话就恢复了产出。判状态请看 `state`。
-   */
-  resetAt: number | null;
-  /** 本条目内**最近一次**发生时刻（毫秒）。 */
-  occurredAt: number;
-  /**
-   * **实测可用时刻**：`occurredAt` 之后该账号在该模型上确实成功产出过的最晚时刻
-   * （毫秒）；无实证为 `null`。有值时 `state` 必为 `recovered`。
-   */
-  evidenceAt: number | null;
-  /**
-   * 三态状态：`active` 仍受限 / `unknown` 状态未知 / `recovered` 已恢复。
-   *
-   * ⚠️ 曾经是布尔 `active`：`resetAt` 缺失时一律 `false`，界面于是把「不知道」
-   * 渲染成「已恢复」—— 那是**凭空下结论**。
-   *
-   * ⚠️ 现在的 `active` 也很严：必须有「该错误**之后又试过**、却仍无成功产出」的实证。
-   * 只按「文案里的恢复时刻还没到」判会把正在正常使用的账号报成受限（实测 6/6 全错）；
-   * 而「错误之后没有任何记录」也推不出仍受限（那只是会话停了）。
-   */
-  state: "active" | "unknown" | "recovered";
-  /** 合并进本条目的原始记录数（`1` = 未去重）。⚠️ 同一次限流会**扇出**到多个会话文件。 */
-  occurrences: number;
-  /** **原始**上游文案（解析失败时保留原文，不静默丢弃）。 */
-  message: string;
-  /** 会话 ID（便于跳转定位）。 */
-  sessionId: string;
-  /** 会话工作目录（可能含真实项目路径）。 */
-  cwd: string | null;
-  /** `providerData.agent`（`cli` / 子代理名）。 */
-  agent: string | null;
-  /** 所属 region（`cn` / `global`）。 */
-  region: string;
-}
-
-/** `client_limits` 的返回（只读观测）。 */
-export interface ClientLimitsResponse {
-  region: string;
-  /** 扫描窗口毫秒下界；`null` 表示全量扫描。 */
-  since: number | null;
-  now: number;
-  counts: {
-    /** 窗口内**限流类**原始记录数（已过记录级时间过滤）。 */
-    scanned: number;
-    /** 聚合后的台账条数。 */
-    entries: number;
-    /** `state === "active"` 的条数。 */
-    active: number;
-    /** `state === "unknown"` 的条数。 */
-    unknown: number;
-    /** 窗口内被判定为**非限流**（网络类等）而排除的原始记录数。 */
-    skipped: number;
-  };
-  limits: ClientLimitEntry[];
-}
-
 /** 一个 skill 的视图（core `skill::SkillEntry`，camelCase）。 */
 export interface SkillEntry {
   /** 目录名（唯一键，启停 / 导入都以它定位）。 */
@@ -1653,7 +1573,7 @@ export interface GatewayPoolAccount {
   /**
    * **模型级冷却**（`model → 解冻时刻 ms`）——「经网关真实流量打出来的」模型级限流。
    *
-   * 前端「限流探测」矩阵的**被动底色**用它：池冷却 + 客户端台账（`client_limits`）。
+   * 前端「限流探测」矩阵的**被动底色**用它（池模型级冷却 = 真实流量）。
    * 后端（WB 侧 `Pool::status_list`）**只发 `until_ms > now` 的**（过期的不外发）；
    * Trae / Qoder 侧暂无该字段 ⇒ 归一化缺省 `{}`（老后端 / 演示站不炸）。
    */
@@ -1819,7 +1739,7 @@ export function servedCount(rows: GatewayModelRow[]): { served: number; total: n
  * 的 serde 序列化名逐字一致）。
  *
  * ★★ **只有前三档算「限流」**。`no_credits`（402 / 余额不足）与 `auth_dead`（登录失效）
- * 必须**分列** —— 把「没积分」报成「限流」会让用户去傻等解锁（`client_limits` 已踩过这个坑）。
+ * 必须**分列** —— 把「没积分」报成「限流」会让用户去傻等解锁。
  */
 export type ModelProbeState =
   | "ok"

@@ -1566,6 +1566,26 @@ TypeScript `--noEmit`、API 契约及 scope 307 项均通过；发布说明历�
 自动续期已覆盖正常路径，失效时给一句可执行的「重新登录」即可。`docs/specs/PLAN.md`、
 `P4-TOOLBAR-ARCH.md`、`QODER-PLATFORM.md`、`trae-parity-design.md` 已同步。
 
+### D65 客户端限流台账（只读观测）完整移除 —— ✅ 已落地（2026-12-18）
+
+**决定**（用户拍板）：移除「客户端限流」功能全部实现（原 `crates/buddy-switch-core/src/modules/client_limits.rs`、
+`src/components/client-limits-card.tsx`、`/api/client/limits`、`commands::client_limits`、
+演示数据、中英文文案与对应门禁断言）。
+
+**范围**：
+1. 账号页不再挂载客户端限流台账卡片；三平台模型页的 `ModelProbeCard` 不再读取客户端日志台账。
+2. 限流探测的**被动底色**收敛为仅「池模型级冷却（真实流量）」（`probePassiveFromCoolings`），
+   移除「客户端日志 / 两来源」相关文案与计数。
+3. `jsonl_tail` 保留（`token_daily` 仍在使用）；`client-limits-scan-cache.json` 不再写入。
+
+**保留的实测结论**：上游 `6004` 文案里的 `reset at <T>` 是**配额窗口重置时刻、不是解锁时刻**
+（原客户端限流台账实测 6/6 判错）。网关模型级/账号级冷却仍**只信结构化字段 + 短冷却下限、成功即清**，
+不得回头采信文案墙钟；402 积分不足与限流仍必须分列。
+
+**理由**：该功能是只读历史台账，不参与限流拦截或网关调度；维护成本高（依赖客户端私有 jsonl 字段与
+`sessions` 表结构，格式漂移会静默失效）、运行开销大（账号页与三平台模型页挂载即扫描近 7 天日志），
+而网关池冷却 + 模型主动探测已覆盖核心需求。
+
 ---
 
 一句话总结这 28 条的内在一致性：

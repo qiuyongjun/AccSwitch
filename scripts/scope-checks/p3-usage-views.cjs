@@ -1267,35 +1267,6 @@ check("★ P8 分歧处理：覆盖前先备份（fail-closed）+ 四处接线 +
   return "覆盖前先备份（fail-closed）+ 部分失败 + 四处接线 + 只在 diverge 给出口";
 });
 
-check("★ 限流 S6：6020/6022 只标注保守词「排队中」，不臆造精确文案（R7）", () => {
-  /* PRD R7 红线：`6020` / `6022` 的**精确语义文案待拍板前不得臆造**。
-     取证（`.trellis/tasks/09-22-client-rate-limit-visibility/prd.md`「★ 6020/6022 取证」）表明
-     客户端排队块文案是 `capacityQueueBlock.*`，但精确键仍在**上游**，映射**属推断**。
-     ⇒ 本断言锁：① 卡片确实识别这两个码；② 只渲染保守词；③ **不许**把上游键
-     或推断出的精确文案硬编码进展示层（那等于把「推断」当「事实」）。 */
-  const card = stripComments(
-    fs.readFileSync(path.join(ROOT, "src/components/client-limits-card.tsx"), "utf8"),
-  );
-  if (!/QUEUE_CODES\s*=\s*new Set\(\[6020,\s*6022\]\)/.test(card)) {
-    throw new Error("限流卡片没有把 6020 / 6022 认作排队类 —— S6 展示未落地");
-  }
-  if (!/wbAccounts\.limits\.queued/.test(card)) {
-    throw new Error("限流卡片没有渲染「排队中」标注");
-  }
-  // ★ 反向：展示层**不许**出现上游键 / 推断文案（把推断当事实 = 违反 R7）。
-  for (const bad of ["capacityQueueBlock", "queue.waiting.title", "queue.userLimit.title"]) {
-    if (card.includes(bad)) {
-      throw new Error(`限流卡片出现 ${bad} —— 把「推断」的精确文案硬编码进展示层（违反 R7）`);
-    }
-  }
-  // 双语键必须在（en 缺键会回落中文，但两套都要有才算登记）。
-  for (const file of ["src/locales/domains/wbAccounts.zh.ts", "src/locales/domains/wbAccounts.en.ts"]) {
-    const loc = fs.readFileSync(path.join(ROOT, file), "utf8");
-    if (!loc.includes("wbAccounts.limits.queued")) throw new Error(`${file} 缺 wbAccounts.limits.queued`);
-  }
-  return "识别 6020/6022 + 保守词 + 展示层无臆造文案";
-});
-
 // ---------------------------------------------------------------------------
 // 2026-10-10 对齐轮（ALIGN-2026-10-10 §4Q1–Q7 · 决策 D35–D41）
 // ---------------------------------------------------------------------------

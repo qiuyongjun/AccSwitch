@@ -180,9 +180,8 @@ export const zh = {
   "shared.gateway.probe.adoptedCleared": "已清除",
   "shared.gateway.probe.adoptedUntil": "至 {time}",
   "shared.gateway.probe.legendUnknown": "未探测",
-  // 被动已知按**来源**分两条（§5.3 角标「真实流量」/「客户端日志」—— 二者必须能区分）。
+  // 被动已知 = 池模型级冷却（经网关真实流量打出）。
   "shared.gateway.probe.legendPassiveFlow": "被动已知 · 真实流量",
-  "shared.gateway.probe.legendPassiveLedger": "被动已知 · 客户端日志",
   "shared.gateway.probe.matrixEmpty": "没有可探测的组合：请至少各选一个账号与模型。",
   "shared.gateway.probe.colAccount": "账号 \\ 模型",
   "shared.gateway.probe.sumLimit": "限流数",
@@ -190,7 +189,7 @@ export const zh = {
   "shared.gateway.probe.resultProbed": "本次实测命中 {probed} 格限流／封禁。",
   "shared.gateway.probe.resultPassive": "另有 {passive} 格为被动已知（不是这次探出来的）。",
   "shared.gateway.probe.resultHint":
-    "虚线 = 尚未探测；带内描边 = 被动已知（真实流量／客户端台账）。只有「模型限流／账号限流／模型封禁」算限流，402 积分不足与登录失效已分列。",
+    "虚线 = 尚未探测；带内描边 = 被动已知（真实流量 · 池模型级冷却）。只有「模型限流／账号限流／模型封禁」算限流，402 积分不足与登录失效已分列。",
   "shared.gateway.probe.exportCsv": "导出 CSV",
   "shared.gateway.probe.exportDone": "已导出探测结果",
   "shared.gateway.probe.exportRows": "{n} 行",
@@ -198,10 +197,8 @@ export const zh = {
   "shared.gateway.probe.probedAt": "探测于 {time}",
   "shared.gateway.probe.cellTitle": "{account} · {model}\n状态：{state}\n来源：{source}\n{reason}",
   "shared.gateway.probe.sourceProbed": "本次探测",
-  // 被动底色的**两个来源**必须能区分：flow = 池冷却（真实流量）；ledger = 客户端台账（客户端日志）。
+  // 被动底色 = 池模型级冷却（经网关真实流量打出）。
   "shared.gateway.probe.sourcePassiveFlow": "被动底色（真实流量）",
-  "shared.gateway.probe.sourcePassiveLedger": "被动底色（客户端日志）",
-  "shared.gateway.probe.sourcePassiveBoth": "被动底色（真实流量 + 客户端日志，以真实流量为准）",
   "shared.gateway.probe.sourceUnknown": "尚未探测",
   "shared.gateway.probe.csv.account": "账号",
   "shared.gateway.probe.csv.model": "模型",
@@ -239,7 +236,7 @@ export const zh = {
   "shared.gateway.probe.colNone": "—",
   "shared.gateway.probe.colTooltipAllOk": "本次实测：{total} 个账号全部可用 —— 点击看矩阵",
   "shared.gateway.probe.colTooltipLimited": "本次实测：{total} 个账号中 {limited} 个被限流／封禁 —— 点击看矩阵",
-  "shared.gateway.probe.colTooltipPassive": "被动已知：{flow} 个来自真实流量、{ledger} 个来自客户端日志（共 {n} 个账号）—— 尚未主动探测，点击去探测",
+  "shared.gateway.probe.colTooltipPassive": "被动已知：{n} 个账号来自真实流量（池模型级冷却）—— 尚未主动探测，点击去探测",
   "shared.gateway.probe.colTooltipNone": "尚未探测这个模型 —— 在上方「限流探测」卡里选它",
   // 排序（§5.3：可点表头排序，默认按「限流数」降序；用 Radix Select 不用 details/summary）。
   "shared.gateway.probe.sortLabel": "排序",

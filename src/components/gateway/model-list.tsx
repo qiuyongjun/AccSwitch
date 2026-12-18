@@ -118,27 +118,21 @@ export function ModelList({ region, className }: { region: Region; className?: s
     for (const cell of probe?.cells ?? []) (map[cell.uid] ??= {})[cell.model] = cell;
     return map;
   }, [probe]);
-  /* 被动底色（与探测卡**同一份派生值**）：客户端台账 ∪ 池模型级冷却。 */
+  /* 被动底色（与探测卡**同一份派生值**）：池模型级冷却（真实流量）。 */
   const passiveMap = useProbePassive(region);
 
   /**
    * 某模型的探测汇总：`probed` = 本次实测覆盖的账号数；`limited` = 其中被限流/封禁的
-   * （**只有三档算限流**）；`passive` = 只在被动底色里见过的账号数，另按**来源**拆出
-   * `passiveFlow`（池冷却 = 真实流量）/ `passiveLedger`（客户端台账 = 客户端日志）——
-   * 两来源都有时 `source === "flow"` 且 `both` ⇒ 两边都计（§5.3 角标要能区分来源）。
+   * （**只有三档算限流**）；`passive` = 只在被动底色（池模型级冷却）里见过的账号数。
    */
   function modelProbeStatus(modelId: string): {
     probed: number;
     limited: number;
     passive: number;
-    passiveFlow: number;
-    passiveLedger: number;
   } {
     let probed = 0;
     let limited = 0;
     let passive = 0;
-    let passiveFlow = 0;
-    let passiveLedger = 0;
     for (const account of accounts) {
       const cell = probedMap[account.uid]?.[modelId];
       if (cell) {
@@ -146,18 +140,9 @@ export function ModelList({ region, className }: { region: Region; className?: s
         if (PROBE_LIMIT_STATES.includes(cell.state)) limited += 1;
         continue;
       }
-      const info = passiveMap[account.uid]?.[modelId];
-      if (info) {
-        passive += 1;
-        if (info.source === "flow") {
-          passiveFlow += 1;
-          if (info.both) passiveLedger += 1;
-        } else {
-          passiveLedger += 1;
-        }
-      }
+      if (passiveMap[account.uid]?.[modelId]) passive += 1;
     }
-    return { probed, limited, passive, passiveFlow, passiveLedger };
+    return { probed, limited, passive };
   }
 
   /**
@@ -166,7 +151,7 @@ export function ModelList({ region, className }: { region: Region; className?: s
    * **点徽章 = 下钻**（收窄探测范围到这一个模型，并展开卡片）。
    */
   function renderProbeCell(modelId: string) {
-    const { probed, limited, passive, passiveFlow, passiveLedger } = modelProbeStatus(modelId);
+    const { probed, limited, passive } = modelProbeStatus(modelId);
     if (probed > 0) {
       const allOk = limited === 0;
       const variant = allOk ? "success" : limited === probed ? "destructive" : "warning";
@@ -195,11 +180,7 @@ export function ModelList({ region, className }: { region: Region; className?: s
           type="button"
           data-act="gw-model-probe"
           className="inline-flex"
-          title={t("shared.gateway.probe.colTooltipPassive", {
-            n: passive,
-            flow: passiveFlow,
-            ledger: passiveLedger,
-          })}
+          title={t("shared.gateway.probe.colTooltipPassive", { n: passive })}
           onClick={() => focusProbeModel(modelId)}
         >
           <Badge variant="secondary">{t("shared.gateway.probe.colPassive", { n: passive })}</Badge>

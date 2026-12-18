@@ -27,8 +27,6 @@ pub mod capability;
 pub mod cat;
 pub mod catalog;
 pub mod checkin;
-// 客户端限流可视化（账号 × 模型 × 恢复时刻）—— **纯只读**三表 join。
-pub mod client_limits;
 // 上游客户端 settings.json 统一托管（读 · 编辑 · 备份 · 恢复 · 差异比对）——
 // 覆盖 WorkBuddy/Trae 的 CN/Global 全部程序位，**外科式文本编辑**保留原排版。
 pub mod client_settings;
@@ -85,7 +83,7 @@ pub mod schedule;
 pub mod scheduler;
 pub mod school;
 pub mod session;
-// 追加型 jsonl 的尾部窗口读取（token_daily / client_limits 共用的唯一实现）。
+// 追加型 jsonl 的尾部窗口读取（token_daily 的唯一实现）。
 pub(crate) mod jsonl_tail;
 // Skill 管理（cc-switch 式）：清单 + 启停 + 跨区搬迁 + 本地导入 —— 目录即 SSOT。
 pub mod skill;

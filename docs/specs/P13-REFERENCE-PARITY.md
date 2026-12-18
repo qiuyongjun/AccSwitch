@@ -106,7 +106,7 @@
 | P11 模型禁用 + 接入说明 | ✅ 已落地 | `COVERAGE-REPORT.md` 第六轮；`src/components/gateway/model-table.tsx` |
 | P12 请求代理 | ✅ 已落地（**本地路由**，非 TLS 中间人） | `crates/buddy-switch-core/src/modules/proxy.rs`、`biz_allowlist.rs` |
 | 5 个 WB 程序位（含 VS Code 插件 / JetBrains 插件） | ✅ **两条「待新增」已于 2026-10-09 落地为 `available`** | `src/lib/platforms/registry.ts:109-116`；`crates/.../modules/jetbrains.rs`、`vscode_ext.rs` |
-| Skill 管理 / 客户端设置托管 / 客户端限流台账 | ✅ 三条新能力已落地 | `crates/.../modules/skill.rs`、`client_settings.rs`、`client_limits.rs` |
+| Skill 管理 / 客户端设置托管 | ✅ 两条新能力已落地（客户端限流台账已于 2026-12-18 移除，见 `DECISIONS.md` D65） | `crates/.../modules/skill.rs`、`client_settings.rs` |
 | **CI 测试门禁** | ❌ **完全没有** | `.github/workflows/` 仅 `build.yml` + `pages.yml` |
 | **用户偏好层（`preferences.*`）** | ❌ 只有一条注释 | `src/lib/platforms/registry.ts:36`；全仓 grep `preferences.*` **0 命中** |
 | **CodeBuddy IDE 国际版程序位** | ⚠️ 能力在、**未接线** | `vscode_cn_inject.rs` 有 `CodeBuddyIdeFlavor::{Cn,Intl}`；`programs.rs` 的 `PROGRAMS` **无 Intl 槽** |
@@ -151,7 +151,7 @@
 
 | # | 候选 | 本仓做法 | 参考做法 | 处置 |
 |:--:|:---|:---|:---|:---|
-| **C1** | **限流采集** | `client_limits.rs`：以 `SQLITE_OPEN_READ_ONLY` **只读**客户端三表 join，绝不写库 | `rate_limit_hook.rs`(59 KB) + `rate_limit_events.rs`(77 KB)：疑似**向客户端注入 hook** 后轮询 `~/.wb-switch/hook-events.jsonl`；`wb-switch-server/main.rs` 有 `rate_limit_hook::auto_install_on_startup()` 与 `rate_limit_events::spawn_watcher()`【代码仅调用点】 | **只评估**：hook 注入会**写用户其它客户端的配置**，与 `PLAN §2.5`「破坏性操作要有后端支撑」同源风险。**评测口径**：更实时/更准的收益 vs 「改别人配置」的成本。**未取证，不许照搬** |
+| **C1** | **限流采集** | 原 `client_limits.rs`（以 `SQLITE_OPEN_READ_ONLY` 只读三表 join）已于 2026-12-18 **完整移除**（`DECISIONS.md` D65） | `rate_limit_hook.rs`(59 KB) + `rate_limit_events.rs`(77 KB)：疑似**向客户端注入 hook** 后轮询 `~/.wb-switch/hook-events.jsonl`；`wb-switch-server/main.rs` 有 `rate_limit_hook::auto_install_on_startup()` 与 `rate_limit_events::spawn_watcher()`【代码仅调用点】 | **只评估**：hook 注入会**写用户其它客户端的配置**，与 `PLAN §2.5`「破坏性操作要有后端支撑」同源风险。**评测口径**：更实时/更准的收益 vs 「改别人配置」的成本。**未取证，不许照搬** |
 | **C2** | **Linux 密钥环** | `vscode_cn_inject.rs:403-404` **逐字自陈**「本仓**未内置 D-Bus Secret Service 客户端**，直接按 `application` 属性用 `secret-tool` 检索（libsecret-tools）」 | `linux_keyring.rs`(4.9 KB)：直连 D-Bus `org.freedesktop.secrets`（`zbus` blocking），**不依赖默认未安装的 `secret-tool`** | **建议纳入（小）**：这是参考为修 issue 的真实改进，本仓是**已知退化**。但需先定「新增 `zbus` 依赖」是否符合本仓依赖纪律 |
 | **C3** | **`limits` 扫描缓存** | 本仓**无等价**（grep `invalidate_scan_cache` = 0） | `limits.rs`(140 KB)：疑似「来源扫描 + 扫描缓存」【未取证】 | **暂缓**：职责未取证，不值得为它排期 |
 

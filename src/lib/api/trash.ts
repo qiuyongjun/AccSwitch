@@ -6,7 +6,7 @@ import { t } from "../i18n";
 import { scopeOf } from "../scope";
 import { call, isWebui, normalizeAccountMeta, regionArg } from "./core";
 import type { Scope } from "../scope";
-import type { AccountMeta, AccountRecord, AccountTokenTodayResponse, AutoBackupConfig, AutoBackupEntry, BackupConflictPolicy, CacheCategoryId, CacheClearResult, CacheScanReport, ClientLimitsResponse, CopyResult, ExtClientId, ExtCopyItem, ExtCopyResponse, ExtDiffResponse, ExtSessionsResponse, ExtSyncResponse, GatewayTokenTrend, ImportPreview, ImportPreviewAccount, ImportResult, ImportSummary, MigrateResult, OAuthPollResult, OAuthStartResult, Region, RuntimeLogClearResult, RuntimeLogQuery, RuntimeLogsResponse, Session, SessionReplicaResponse, SwitchConfig, SwitchResult, SyncConfigView, SyncSessionReplicaItem, SyncSessionReplicaResponse, SyncUploadResult, TrashList, UnifySessionReplicaItem, UnifySessionReplicaResponse } from "../types";
+import type { AccountMeta, AccountRecord, AccountTokenTodayResponse, AutoBackupConfig, AutoBackupEntry, BackupConflictPolicy, CacheCategoryId, CacheClearResult, CacheScanReport, CopyResult, ExtClientId, ExtCopyItem, ExtCopyResponse, ExtDiffResponse, ExtSessionsResponse, ExtSyncResponse, GatewayTokenTrend, ImportPreview, ImportPreviewAccount, ImportResult, ImportSummary, MigrateResult, OAuthPollResult, OAuthStartResult, Region, RuntimeLogClearResult, RuntimeLogQuery, RuntimeLogsResponse, Session, SessionReplicaResponse, SwitchConfig, SwitchResult, SyncConfigView, SyncSessionReplicaItem, SyncSessionReplicaResponse, SyncUploadResult, TrashList, UnifySessionReplicaItem, UnifySessionReplicaResponse } from "../types";
 
 // ---------------------------------------------------------------------------
 // P5 §2.7 · 回收站 4 命令（**全新命令**，非参数化、无别名）
@@ -598,25 +598,6 @@ export function syncExtSession(
     workspaceHash,
     conversationId,
   });
-}
-
-/**
- * 客户端限流台账（**只读**观测）：账号 × 模型 × 恢复时刻。
- *
- * 从客户端自身落盘的三张只读表 join 得出 —— **不依赖网关、不代理客户端流量**：
- * ① `projects` 下递归的 `.jsonl`（限流错误本体）② `workbuddy.db` sessions（model + user_id，**只读**）
- * ③ 账号库（uid → nickname）。详见 core `client_limits.rs`。
- *
- * @param sinceDays `0` = 全量扫描；缺省 = 近 7 天（有界扫描，PRD R10）。
- */
-export function clientLimits(
-  region?: Region,
-  sinceDays?: number,
-): Promise<ClientLimitsResponse> {
-  const args: Record<string, unknown> = {};
-  if (region) args.region = region;
-  if (typeof sinceDays === "number") args.sinceDays = sinceDays;
-  return call("client_limits", Object.keys(args).length > 0 ? args : undefined);
 }
 
 export function copySessions(

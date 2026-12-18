@@ -115,7 +115,7 @@ pub const PROBE_CELL_TIMEOUT_SECS: u64 = 30;
 /// 单格的输出状态（**序列化名与前端/原型逐字一致**）。
 ///
 /// ★★ 只有前三档算**限流**。`NoCredits`（402）与 `AuthDead` 必须**分列** ——
-/// 把「没积分」报成「限流」会让用户去傻等解锁（`client_limits` 已踩过这个坑）。
+/// 把「没积分」报成「限流」会让用户去傻等解锁（原客户端限流台账已踩过这个坑，见 docs/specs/DECISIONS.md D65）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeState {
@@ -389,7 +389,7 @@ pub fn probe_state_of_qoder(status: u16) -> ProbeState {
 /// ## 红线：`PlanLimit`（套餐额度用尽）**不是限流**
 ///
 /// 方案 §1.2 的 Trae 列把 `PlanLimit`（`1005` / 含 `plan`）列为 `no_credits`，与限流**分列**
-/// —— 把「额度用尽」报成「限流」会让用户去傻等解锁（`client_limits` 已踩过这个坑）。
+/// —— 把「额度用尽」报成「限流」会让用户去傻等解锁（原客户端限流台账已踩过这个坑，见 docs/specs/DECISIONS.md D65）。
 pub fn probe_state_of_trae(kind: TraeErrKind) -> ProbeState {
     match kind {
         // 限流（429 / 4008 / 含 quota·exceeded·rate）：Trae 无法细分 ⇒ 模型级。
@@ -1411,7 +1411,7 @@ mod tests {
     /// ★ 前三档才是「限流」；402 积分不足与登录失效必须**分列**。
     ///
     /// 变异（QA 已实测）：把 `HardCredit` 也映射成 `RateLimitedModel` ⇒ 本用例红
-    /// （那正是「把没积分报成限流、用户去傻等解锁」的坑，`client_limits` 已踩过）。
+    /// （那正是「把没积分报成限流、用户去傻等解锁」的坑，原客户端限流台账已踩过，见 docs/specs/DECISIONS.md D65）。
     #[test]
     fn only_three_states_count_as_rate_limited() {
         assert_eq!(probe_state_of(&soft(true)), ProbeState::RateLimitedModel);

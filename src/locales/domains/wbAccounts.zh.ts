@@ -533,42 +533,4 @@ export const zh = {
   //   列内两项文案复用卡片的 `card.credentialExpiry` / `card.refreshTokenExpiry`。
   "wbAccounts.table.programs": "程序位",
 
-  // =====================================================================
-  // 客户端限流台账（账号 × 模型 × 恢复时刻，**只读**观测）
-  // =====================================================================
-  // 数据源是客户端自身落盘的三张只读表 join（见 core `client_limits.rs`）——
-  // **不依赖网关、不代理客户端流量**。排序与状态由后端定：仍受限 → 状态未知 → 已恢复。
-  "wbAccounts.limits.title": "客户端限流",
-  "wbAccounts.limits.subtitle": "从客户端本地数据自动汇总：哪个账号在哪个模型上被上游限流、何时恢复。",
-  "wbAccounts.limits.refresh": "刷新",
-  "wbAccounts.limits.windowLabel": "扫描范围",
-  "wbAccounts.limits.window.7": "近 7 天",
-  "wbAccounts.limits.window.30": "近 30 天",
-  "wbAccounts.limits.window.all": "全部",
-  "wbAccounts.limits.loading": "正在读取限流记录…",
-  "wbAccounts.limits.loadFailed": "读取失败",
-  "wbAccounts.limits.empty": "所选范围内没有限流记录。",
-  "wbAccounts.limits.active": "仍受限",
-  "wbAccounts.limits.recovered": "已恢复",
-  // 「恢复时间未知」是**第三种状态**，既不是「仍受限」也不是「已恢复」。
-  "wbAccounts.limits.unknown": "状态未知",
-  "wbAccounts.limits.accountUnknown": "未知账号",
-  "wbAccounts.limits.modelUnknown": "未知模型",
-  "wbAccounts.limits.resetAt": "恢复于 {time}",
-  "wbAccounts.limits.resetUnknown": "恢复时间未知",
-  // ⚠️ 上游文案里的「恢复于」是**配额窗口**重置时刻，不是解锁时刻（实测报 429 后 16 分钟即恢复产出）。
-  // 有实测实证时改显实证时刻，避免「已恢复」与「恢复于 明天 09:04」自相矛盾。
-  "wbAccounts.limits.resetHint": "上游文案里的恢复时刻是**配额窗口**的重置时间，不等于解锁时刻；判状态以右侧徽章为准。",
-  "wbAccounts.limits.recoveredByEvidence": "已恢复（{time} 实测有产出）",
-  "wbAccounts.limits.occurredAt": "最近 {time}",
-  "wbAccounts.limits.summary": "共 {total} 条 · 仍受限 {active} 条",
-  "wbAccounts.limits.summaryUnknown": " · 状态未知 {unknown} 条",
-  "wbAccounts.limits.summarySkipped": " · 已排除 {skipped} 条非限流错误",
-  "wbAccounts.limits.skippedHint": "窗口内的网络类错误（502 网络不可达、ECONNRESET 断连等）不是上游限流，不计入本台账，这里只报数。",
-  "wbAccounts.limits.occurrences": "{count} 条记录",
-  "wbAccounts.limits.occurrencesHint": "该条目合并了 {count} 条原始记录（同一账号 · 模型 · 错误码 · 恢复时刻）。同一次上游限流会**扇出**到多个会话文件，故条数常大于 1。",
-  "wbAccounts.limits.code": "错误码 {code}",
-  "wbAccounts.limits.queued": "排队中",
-  "wbAccounts.limits.queuedHint": "上游排队类错误（6020 / 6022）：模型资源紧张或已达使用上限，等待恢复。精确文案待确认，暂按 code 原样标注。",
-  "wbAccounts.limits.session": "会话 {id}",
 } as const;

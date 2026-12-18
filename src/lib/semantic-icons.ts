@@ -12,7 +12,7 @@ import { CalendarCheck, Coins, Trophy, type LucideIcon } from "lucide-react";
  * 卡片「可自动 N」`Sparkles`。后果不是「不好看」，而是图标**不再传递信息**：
  *
  * - `Sparkles` 同时代表「刷新签到状态」与「成长任务自动完成」；
- * - `CircleCheck` 同时代表「已签到」「使用中 N 个工具」「客户端限流正常」。
+ * - `CircleCheck` 同时代表「已签到」「使用中 N 个工具」「模型限流状态正常」。
  *
  * 用户在同一屏里看到同一概念的三种画法，会怀疑它们是不是三件不同的事。
  *
@@ -22,7 +22,7 @@ import { CalendarCheck, Coins, Trophy, type LucideIcon } from "lucide-react";
  *    状态徽章、刷新项，只要说的是同一个概念，就用同一枚图标；
  * 2. **状态差异交给文字与底色**：与 `account-card.tsx` 里徽章底色的既定口径同源
  *    （底色只回答「要不要动手」，做到哪一步由文案说明）；
- * 3. **一枚图标只服务一个概念**：`CircleCheck` 退回通用「正常」语义（工具数、限流正常），
+ * 3. **一枚图标只服务一个概念**：`CircleCheck` 退回通用「正常」语义（工具数、状态正常），
  *    不再兼职签到；`Sparkles` 退回「AI / 生成」语义，不再兼职任务。
  *
  * ## 为什么是常量而不是各处各自 import

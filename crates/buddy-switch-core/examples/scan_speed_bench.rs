@@ -1,21 +1,19 @@
-//! 扫描速度基线：**目录遍历 / 今日 Token / 限流台账**三段分开计时。
+//! 扫描速度基线：**目录遍历 / 今日 Token**两段分开计时。
 //!
 //! 用法（必须 release；debug 下 JSON 解析慢一个数量级，不可代表线上）：
 //!
 //! ```text
-//! cargo run --release -p buddy-switch-core --example scan_speed_bench -- [region] [days...]
+//! cargo run --release -p buddy-switch-core --example scan_speed_bench -- [region]
 //! ```
 //!
 //! 输出：
 //! - `walk` 两轮：分别用「`path.is_dir()` + `entry.metadata()`」（旧）与
 //!   「`entry.file_type()` + `entry.metadata()`」（新）遍历同一棵树，量出**系统调用**的代价；
-//! - `daily`：`token_daily::record_client_today(region, force=true)` 的耗时；
-//! - `limits`：`client_limits::client_limits_for(region, Some(days))` 的耗时。
+//! - `daily`：`token_daily::record_client_today(region, force=true)` 的耗时。
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use buddy_switch_core::modules::client_limits;
 use buddy_switch_core::modules::region::Region;
 use buddy_switch_core::modules::session::session_data_dir;
 use buddy_switch_core::modules::token_daily;
@@ -81,14 +79,6 @@ fn main() {
         Some("cn") => Region::Cn,
         _ => Region::Global,
     };
-    let days: Vec<i64> = if args.len() > 1 {
-        args[1..]
-            .iter()
-            .filter_map(|raw| raw.parse::<i64>().ok())
-            .collect()
-    } else {
-        vec![7]
-    };
     let root = session_data_dir(region).join("projects");
     println!("region={} root={}", region.as_str(), root.display());
 
@@ -140,18 +130,5 @@ fn main() {
             "daily  pass={pass:<4} elapsed={:>7.2}s accounts={accounts}",
             elapsed.as_secs_f64()
         );
-    }
-
-    for days in days {
-        for pass in ["cold", "warm"] {
-            let started = Instant::now();
-            let value = client_limits::client_limits_for(region, Some(days));
-            let elapsed = started.elapsed();
-            let counts = value.get("counts").cloned().unwrap_or_default();
-            println!(
-                "limits pass={pass:<4} days={days:<3} elapsed={:>7.2}s counts={counts}",
-                elapsed.as_secs_f64()
-            );
-        }
     }
 }

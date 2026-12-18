@@ -15,11 +15,11 @@ use rust_embed::RustEmbed;
 use serde_json::{json, Value};
 
 use buddy_switch_core::modules::{
-    account, account_service, auth_file, backup, checkin, client_limits, client_settings,
-    cloud_sync, config, credit_usage, credits, diagnostics, export_import, growth_tasks, migrate,
-    oauth, process, programs, qoder, refresh, region::Region, region::RegionFilter, rotate,
-    runtime_log, schedule, scheduler, session, skill, switch, token_daily, token_stats, trae,
-    travel, update, vscode_session,
+    account, account_service, auth_file, backup, checkin, client_settings, cloud_sync, config,
+    credit_usage, credits, diagnostics, export_import, growth_tasks, migrate, oauth, process,
+    programs, qoder, refresh, region::Region, region::RegionFilter, rotate, runtime_log, schedule,
+    scheduler, session, skill, switch, token_daily, token_stats, trae, travel, update,
+    vscode_session,
 };
 use buddy_switch_gateway::unified::UnifiedGatewayConfig;
 use buddy_switch_gateway::GatewayProduct;
@@ -218,8 +218,6 @@ fn api_routes() -> Router {
         // P14 S4b · 记录级 diff（只读）+ 增量追加。
         .route("/api/vscode-sessions/diff", get(api_diff_vscode_sessions))
         .route("/api/vscode-sessions/sync", post(api_sync_vscode_sessions))
-        // 客户端限流可视化（**只读**）：账号 × 模型 × 恢复时刻。
-        .route("/api/client/limits", get(api_client_limits))
         // Skill 管理（cc-switch 式）：清单 + 启停 + 跨区搬迁 + 本地导入。
         // `region` 决定读 / 写哪个 `{data_dir}/skills`（`skill::*` 两宿主同源）。
         .route("/api/skills", get(api_list_skills))
@@ -2557,22 +2555,6 @@ async fn api_sync_vscode_sessions(Json(body): Json<Value>) -> Response {
         Ok(report) => json_ok(report),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }
-}
-
-/// GET /api/client/limits —— 客户端限流台账（**只读**观测：账号 × 模型 × 恢复时刻）。
-///
-/// 与 Tauri 侧 `commands::client_limits` **同契约**（两宿主同步）。判据在 core
-/// （`client_limits::client_limits_for`），本处理器只做「鉴权 + 取参数」。
-///
-/// 查询参数：`region`（cn / global）、`sinceDays`（`0` = 全量；缺省 = 近 7 天）。
-async fn api_client_limits(RawQuery(query): RawQuery) -> Response {
-    if let Err(error) = require_capability(Product::Workbuddy, capability::Capability::SessionCopy)
-    {
-        return json_err(error, StatusCode::FORBIDDEN);
-    }
-    let region = parse_region(query_value(query.as_deref(), "region").as_deref());
-    let since_days = query_value(query.as_deref(), "sinceDays").and_then(|v| v.parse::<i64>().ok());
-    json_ok(client_limits::client_limits_for(region, since_days))
 }
 
 // ---- Skill 管理（cc-switch 式）------------------------------------------------

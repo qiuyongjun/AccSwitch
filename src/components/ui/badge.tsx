@@ -16,9 +16,8 @@ import { cn } from "@/lib/utils";
  *
  * ⚠️ 固定 `h-5` + `max-w-full` 是原型的形，但**必须同时处理溢出**：徽章是 `w-fit` 的
  * inline-flex + `whitespace-nowrap`，父容器不够宽时 `overflow-hidden` 会把右侧字符
- * **物理裁掉且没有任何提示**。真实受害点：`client-limits-card.tsx` 传后端模型名
- * （`client_limits.rs` 的 `model: Option<String>`，运行时数据、无长度上限）、
- * `TraeCreditsPage` 传用户自定义分组名（限 40 字）。
+ * **物理裁掉且没有任何提示**。真实受害点：`TraeCreditsPage` 传用户自定义分组名（限 40 字）、
+ * 模型表传递运行时模型名（无长度上限）。
  * ⇒ 外层给 `max-w-full`（允许收缩），内层 span 给 `truncate`（真正出省略号，见下方说明）。
  */
 const badgeVariants = cva(

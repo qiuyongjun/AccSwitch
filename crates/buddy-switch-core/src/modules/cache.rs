@@ -111,7 +111,6 @@ fn category_targets(id: &str) -> Result<Vec<PathBuf>, String> {
             let mut paths = vec![
                 store.join("session-fingerprints.bin"),
                 store.join("token-scan-cache.json"),
-                store.join("client-limits-scan-cache.json"),
                 store.join("travel_cache.json"),
             ];
             // 名字带规律的一类（CN/Global 各一份）：`official_usage_cache*`、`gateway_models.*`。

@@ -54,19 +54,20 @@
 | `skipped` | 信封凭据 / 未登录 / 不在库 | 无 access_token（PAT 不可推理） | 无 jwt / 无 device_id |
 
 > ★★ **红线**：只有前三行能叫「限流」。把 402（没积分）报成「限流」会让用户去傻等解锁 ——
-> `client_limits.rs` 已经踩过这个坑（「上游 6004 文案的 `reset at <T>` 是**配额窗口重置**，不是解锁时刻，实测 6/6 判错」）。
+> 原客户端限流台账已经踩过这个坑（「上游 6004 文案的 `reset at <T>` 是**配额窗口重置**，不是解锁时刻，实测 6/6 判错」；
+> 该台账已于 2026-12-18 移除，见 `docs/specs/DECISIONS.md` D65）。
 > **主动探测的价值就是消除这个歧义：结果 = 此刻的实证。**
 
 ### 1.3 与既有能力的边界（**不重造轮子**）
 
 | 已有 | 位置 | 覆盖 | 缺口（本方案补的） |
 |:--|:--|:--|:--|
-| 客户端限流台账 | `core/client_limits.rs` + `src/components/client-limits-card.tsx` | 账号×模型×恢复时刻（**日志反推**） | 没跑过的模型 = **不在台账 ≠ 没被限流** |
+| ~~客户端限流台账~~ | 原 `core/client_limits.rs` + `src/components/client-limits-card.tsx` | 已于 2026-12-18 完整移除（`DECISIONS.md` D65） | 不再作为被动底色来源 |
 | WB 池模型级冷却 | `pool.snapshot()[].rate_limited_models`（`pool/mod.rs:1038`） | 经网关真实流量打出来的冷却 | 同上：没打过 = 未知 |
 | Qoder 池模型冷却 | `qoder::pool::status_list()[].modelCooldowns`（`qoder/pool.rs:392`） | 同上 | 同上 |
 | Trae | —（**无模型级视图**） | — | 全无 |
 
-⇒ 本方案 = **① 把三张被动表在 UI 上拼成一张底色矩阵** + **② 主动探测把「未知」变成实判**。
+⇒ 本方案 = **① 把池的被动表在 UI 上拼成一张底色矩阵** + **② 主动探测把「未知」变成实判**。
 
 ---
 
@@ -76,7 +77,6 @@
                         ┌──────────────── 被动（0 请求）────────────────┐
   pool.snapshot()       │ WB rate_limited_models                        │
   qoder status_list()   │ Qoder modelCooldowns                          ├─► 底色矩阵
-  client_limits         │ 客户端台账（账号×模型×恢复时刻）                  │
                         └───────────────────────────────────────────────┘
                         ┌──────────────── 主动（逐格探测）──────────────┐
   [scope] ─► ① 展开矩阵  │ 账号(池) × 模型(每账号清单)                     │
@@ -371,7 +371,7 @@ Trae 现在没有模型级冷却。三选一：
 | 本次实测过，0 个账号限流 | `全部可用` | ok |
 | 本次实测过，部分限流 | `N/M 限流`（M = 实测覆盖的账号数） | warn |
 | 本次实测过，全被限流 | `M/M 限流` | bad |
-| 只在真实流量／客户端台账里见过 | `被动 N` | 默认 |
+| 只在池模型级冷却（真实流量）里见过 | `被动 N` | 默认 |
 | 没探过、也没被动记录 | `—`（灰） | muted |
 | 该模型这个区域不可用 | `—`（灰） | muted |
 
@@ -577,7 +577,6 @@ Trae 现在没有模型级冷却。三选一：
 | Trae 出站 | `gateway/src/trae/payload.rs:291 prepare_llm_chat_body` / `trae/routes.rs:490+` |
 | Trae 清单 | `core/trae/model_list.rs:105 ClientModelList`（客户端 `state.vscdb`，按变体） |
 | Trae 错误分类 | `gateway/src/trae/pool.rs:81 classify_http` / `:96 classify_solo` |
-| 客户端只读台账 | `core/client_limits.rs` + `src/components/client-limits-card.tsx` |
 | 长任务 + 轮询先例 | `server/api.rs:76/1780` · `src-tauri/commands.rs:127/1347` · `src/components/switch-account-dialog.tsx:191` |
 | 后台任务登记表 | `core/background.rs:100 TaskKind` + `server/main.rs` + `src-tauri/lib.rs` |
 | 门禁 | `scripts/check-api-contract.cjs` · `check-scope-registry.cjs` · `check-store-selectors.cjs` |

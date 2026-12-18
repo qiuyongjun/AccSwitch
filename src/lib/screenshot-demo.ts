@@ -1,7 +1,7 @@
 import type {
   AccountMeta, AccountStrategyMap, AccountTokenTodayResponse, ApiKeyRecord, AppStatus, AutoBackupConfig, AutoBackupEntry, AutoRotateConfig, CacheScanReport, CatalogSnapshot,
   SyncConfigView,
-  CheckinConfig, CheckinLog, CodeBuddyCliStatus, CodeBuddyCliSwitchResult, CodeBuddyCnIdeStatus, ClientLimitsResponse, CreditExpiry,
+  CheckinConfig, CheckinLog, CodeBuddyCliStatus, CodeBuddyCliSwitchResult, CodeBuddyCnIdeStatus, CreditExpiry,
   JetbrainsCodebuddyPluginStatus,
   VscodeCodebuddyPluginStatus,
   ClientSettingsBackupsResponse, ClientSettingsDiffResponse, ClientSettingsFingerprint,
@@ -1029,91 +1029,6 @@ function demoGatewayTokenTrend(): GatewayTokenTrend {
     retentionDays: 90,
     days,
     total: days.reduce((sum, point) => sum + point.total, 0),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// 客户端限流台账（演示数据，只读）
-// ---------------------------------------------------------------------------
-
-/**
- * 演示：客户端限流台账（账号 × 模型 × 恢复时刻）。
- *
- * 形状与 core `client_limits::ClientLimitEntry` **逐字段一致**。演示数据为**虚构**，
- * 覆盖三种状态与两条易错分支：
- * - `state: "active"`（`resetAt` 在未来 ⇒ 置顶高亮）；
- * - `state: "unknown"`（`resetAt` 为 `null`，且之后没再试过 ⇒ 「状态未知」，
- *   **不得**画成「已恢复」，也不得画成「仍受限」）；
- * - `state: "recovered"`（**实测**：该错误之后又有成功产出，故 `evidenceAt` 非空、
- *   且 `resetAt` 仍在未来 —— 上游文案里的恢复时刻是配额窗口，不是解锁时刻）；
- *   该条同时演示 `occurrences > 1`（同一次限流扇出到多个会话文件）；
- * - `account` / `model` 为 `null` 的条目表示 join 失败（未知兜底）。
- */
-function demoClientLimits(): ClientLimitsResponse {
-  const now = Date.now();
-  return {
-    region: "cn",
-    since: now - 7 * 24 * 60 * 60 * 1000,
-    now,
-    // `entries` 必须等于 `limits.length`（后端保证两者一致）；写错会让汇总条与列表自相矛盾。
-    counts: { scanned: 7, entries: 3, active: 1, unknown: 1, skipped: 3 },
-    limits: [
-      {
-        account: "demo-user-001",
-        accountUid: "demo-user-001",
-        model: "deepseek-v4.1-flash",
-        code: 6004,
-        codeText: null,
-        status: 429,
-        resetAt: now + 45 * 60 * 1000,
-        occurredAt: now - 5 * 60 * 1000,
-        evidenceAt: null,
-        state: "active",
-        occurrences: 2,
-        message: "429 您的使用量已超出频率限制，将在 <时间> UTC+8 重置，您也可以切换其他模型继续使用。",
-        sessionId: "demo-session-1",
-        cwd: "/demo/projects/alpha",
-        agent: "cli",
-        region: "cn",
-      },
-      {
-        account: null,
-        accountUid: null,
-        model: "hy4-preview-f",
-        code: 6020,
-        codeText: null,
-        status: 429,
-        resetAt: null,
-        occurredAt: now - 40 * 60 * 1000,
-        evidenceAt: null,
-        state: "unknown",
-        occurrences: 5,
-        message: "429 queue.waiting.title",
-        sessionId: "demo-session-2",
-        cwd: null,
-        agent: "Explore",
-        region: "cn",
-      },
-      {
-        account: "demo-user-002",
-        accountUid: "demo-user-002",
-        model: "deepseek-v4.1-flash",
-        code: 6004,
-        codeText: null,
-        status: 429,
-        resetAt: now + 9 * 60 * 60 * 1000,
-        occurredAt: now - 90 * 60 * 1000,
-        // 已恢复靠的是**实测**：该错误之后确实又产出了（配额窗口其实还没到点）。
-        evidenceAt: now - 60 * 60 * 1000,
-        state: "recovered",
-        occurrences: 1,
-        message: "429 usage exceeds frequency limit, your usage will reset at <时间> UTC+8.",
-        sessionId: "demo-session-3",
-        cwd: "/demo/projects/beta",
-        agent: "cli",
-        region: "cn",
-      },
-    ],
   };
 }
 
@@ -3210,9 +3125,6 @@ export function screenshotDemoResponse(command: string, args?: Record<string, un
       return { sessions: demoSessions(), current: "demo-user-001", source: "db" };
     case "list_session_replicas":
       return demoSessionReplicas();
-    /* 客户端限流台账（只读观测）。演示数据为**虚构**：一条仍受限 + 一条已恢复，
-       用于呈现「仍受限置顶 / 已恢复灰显」的排序与状态（不伪造真实账号数据）。 */
-    case "client_limits": return demoClientLimits();
     /* 「今日 Token」按账号聚合（只读）。演示数据**如实演示三条诚实边界**：
        demo-user-002 **刻意缺席** ⇒ 卡片渲染「—」（今日无记录/未知，非 0）；
        demo-user-003 值为**全 0** ⇒ 渲染真实 `0`；`gatewayTruncated: true` ⇒ 渲染下界 `≥N`。 */

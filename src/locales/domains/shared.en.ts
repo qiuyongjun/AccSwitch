@@ -153,9 +153,8 @@ export const en = {
   "shared.gateway.probe.adoptedCleared": "Cleared",
   "shared.gateway.probe.adoptedUntil": "until {time}",
   "shared.gateway.probe.legendUnknown": "Not probed",
-  // Passive knowledge split by source (§5.3 tag "real traffic" / "client ledger" — must be distinguishable).
+  // Passive knowledge = pool model-level cooldowns (from real traffic through the gateway).
   "shared.gateway.probe.legendPassiveFlow": "Passive · real traffic",
-  "shared.gateway.probe.legendPassiveLedger": "Passive · client ledger",
   "shared.gateway.probe.matrixEmpty": "No probeable combination — select at least one account and one model.",
   "shared.gateway.probe.colAccount": "Account \\ model",
   "shared.gateway.probe.sumLimit": "Throttled",
@@ -163,7 +162,7 @@ export const en = {
   "shared.gateway.probe.resultProbed": "{probed} cells hit a rate limit / block in this run.",
   "shared.gateway.probe.resultPassive": "{passive} more are passive knowledge (not found by this run).",
   "shared.gateway.probe.resultHint":
-    "Dashed = not probed; inset ring = passive knowledge (real traffic / client ledger). Only \"model rate limit / account rate limit / model blocked\" count as throttling — 402 no-credits and dead auth are listed separately.",
+    "Dashed = not probed; inset ring = passive knowledge (real traffic · pool model cooldowns). Only \"model rate limit / account rate limit / model blocked\" count as throttling — 402 no-credits and dead auth are listed separately.",
   "shared.gateway.probe.exportCsv": "Export CSV",
   "shared.gateway.probe.exportDone": "Probe results exported",
   "shared.gateway.probe.exportRows": "{n} rows",
@@ -171,10 +170,8 @@ export const en = {
   "shared.gateway.probe.probedAt": "Probed at {time}",
   "shared.gateway.probe.cellTitle": "{account} · {model}\nStatus: {state}\nSource: {source}\n{reason}",
   "shared.gateway.probe.sourceProbed": "This probe",
-  // The two passive sources must be distinguishable: flow = pool cooldowns (real traffic); ledger = client ledger.
+  // Passive base = pool model-level cooldowns (from real traffic through the gateway).
   "shared.gateway.probe.sourcePassiveFlow": "Passive (real traffic)",
-  "shared.gateway.probe.sourcePassiveLedger": "Passive (client ledger)",
-  "shared.gateway.probe.sourcePassiveBoth": "Passive (real traffic + client ledger; real traffic takes precedence)",
   "shared.gateway.probe.sourceUnknown": "Not probed yet",
   "shared.gateway.probe.csv.account": "Account",
   "shared.gateway.probe.csv.model": "Model",
@@ -212,7 +209,7 @@ export const en = {
   "shared.gateway.probe.colNone": "—",
   "shared.gateway.probe.colTooltipAllOk": "This probe: all {total} accounts available — click to see the matrix",
   "shared.gateway.probe.colTooltipLimited": "This probe: {limited} of {total} accounts throttled / blocked — click to see the matrix",
-  "shared.gateway.probe.colTooltipPassive": "Passive knowledge: {flow} from real traffic, {ledger} from the client ledger ({n} accounts) — not actively probed yet; click to probe",
+  "shared.gateway.probe.colTooltipPassive": "Passive knowledge: {n} accounts from real traffic (pool model cooldowns) — not actively probed yet; click to probe",
   "shared.gateway.probe.colTooltipNone": "This model has not been probed — pick it in the \"Rate-limit probe\" card above",
   // Sorting (§5.3: clickable header sort, default by throttled cells descending; Radix Select, not details/summary).
   "shared.gateway.probe.sortLabel": "Sort",

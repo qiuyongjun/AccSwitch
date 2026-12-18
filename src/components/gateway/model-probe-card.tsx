@@ -15,7 +15,7 @@ import { scopeFromLegacy } from "@/lib/scope";
 import { cn } from "@/lib/utils";
 import type { ModelProbeAdoptRecord, ModelProbeCell, ModelProbeJob, ModelProbeState, Region } from "@/lib/types";
 import { poolOf } from "@/lib/gateway";
-import { useGatewayStore, useProbePassive, type ProbePassiveInfo } from "@/stores/gateway";
+import { useGatewayStore, useProbePassive } from "@/stores/gateway";
 
 /**
  * 限流探测卡（方案 §5.1–§5.4；原型 `docs/prototype/demo-app.js` 的 `probeCardHtml()`）。
@@ -29,7 +29,7 @@ import { useGatewayStore, useProbePassive, type ProbePassiveInfo } from "@/store
  * 1. **只有「模型限流／账号限流／模型封禁」算限流**；`no_credits`（积分不足）与
  *    `auth_dead`（登录失效）**必须分列**，绝不显示成「限流」。
  * 2. **不替用户选模型**（默认空选 + 按钮置灰 + 明确提示）；**账号默认全选**。
- * 3. **被动已知**（客户端台账）与**本次实测**视觉上可区分（虚线 = 未探测，内描边 = 被动已知）。
+ * 3. **被动已知**（池模型级冷却）与**本次实测**视觉上可区分（虚线 = 未探测，内描边 = 被动已知）。
  *
  * ## 安全约束（★ 安全审计 S1 / S2）
  *
@@ -40,7 +40,7 @@ import { useGatewayStore, useProbePassive, type ProbePassiveInfo } from "@/store
  *
  * ## 数据同源
  *
- * 实测读 `probe.cells`、被动读派生的 `useProbePassive(region)`（客户端台账 ∪ 池冷却；store 单一口径）
+ * 实测读 `probe.cells`、被动读派生的 `useProbePassive(region)`（池冷却；store 单一口径）
  * —— 模型表那一列读**同一份**，两处各自维护必然漂移（方案 §5.4）。
  */
 
@@ -155,15 +155,6 @@ export function probeStateVariant(state: ModelProbeState | "unknown"): "success"
   }
 }
 
-/** 被动来源 → 展示文案（§5.3 角标「真实流量」/「客户端日志」；两来源都有时说明二者皆有、以真实流量为准）。 */
-function passiveSourceText(t: ReturnType<typeof useT>, info: ProbePassiveInfo | undefined): string {
-  if (!info) return t("shared.gateway.probe.sourceUnknown");
-  if (info.both) return t("shared.gateway.probe.sourcePassiveBoth");
-  return info.source === "flow"
-    ? t("shared.gateway.probe.sourcePassiveFlow")
-    : t("shared.gateway.probe.sourcePassiveLedger");
-}
-
 export function ModelProbeCard({
   region,
   accounts: accountsProp,
@@ -213,7 +204,6 @@ export function ModelProbeCard({
   const startProbe = useGatewayStore((s) => s.startProbe);
   const refreshProbeStatus = useGatewayStore((s) => s.refreshProbeStatus);
   const cancelProbe = useGatewayStore((s) => s.cancelProbe);
-  const loadProbePassive = useGatewayStore((s) => s.loadProbePassive);
   const stopProbePolling = useGatewayStore((s) => s.stopProbePolling);
 
   const [expanded, setExpanded] = useState(false);
@@ -273,12 +263,11 @@ export function ModelProbeCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modelKey]);
 
-  /* 进入 / 切作用域：拉一次作业快照 + 被动底色。卸载时清轮询（防泄漏）。 */
+  /* 进入 / 切作用域：拉一次作业快照。卸载时清轮询（防泄漏）。 */
   useEffect(() => {
     void refreshProbeStatus(scope);
-    void loadProbePassive(region);
     return () => stopProbePolling();
-  }, [scope, region, refreshProbeStatus, loadProbePassive, stopProbePolling]);
+  }, [scope, refreshProbeStatus, stopProbePolling]);
 
   /* 订阅下钻（模型表徽标 → 本卡）。 */
   const phaseRef = useRef<"setup" | "running" | "done">("setup");
@@ -323,13 +312,11 @@ export function ModelProbeCard({
   ): {
     state: ModelProbeState | "unknown";
     kind: "probed" | "passive" | "unknown";
-    /** 被动来源（仅 `kind === "passive"` 时有）—— §5.3 角标「真实流量」/「客户端日志」。 */
-    passive?: ProbePassiveInfo;
   } => {
     const cell = probedMap[uid]?.[modelId];
     if (cell) return { state: cell.state, kind: "probed" };
     const pas = probePassive[uid]?.[modelId];
-    if (pas) return { state: pas.state, kind: "passive", passive: pas };
+    if (pas) return { state: pas, kind: "passive" };
     return { state: "unknown", kind: "unknown" };
   };
 
@@ -415,7 +402,7 @@ export function ModelProbeCard({
           s.kind === "probed"
             ? t("shared.gateway.probe.sourceProbed")
             : s.kind === "passive"
-              ? passiveSourceText(t, s.passive)
+              ? t("shared.gateway.probe.sourcePassiveFlow")
               : t("shared.gateway.probe.sourceUnknown");
         // 说明列：实测用**上游原文**（不可信输入，过 `displayText` 防脏值），其余用分档文案。
         const note =
@@ -776,7 +763,6 @@ function DoneBody(props: {
   stateOf: (uid: string, modelId: string) => {
     state: ModelProbeState | "unknown";
     kind: "probed" | "passive" | "unknown";
-    passive?: ProbePassiveInfo;
   };
   label: (s: ModelProbeState | "unknown") => string;
   reason: (s: ModelProbeState | "unknown") => string;
@@ -918,7 +904,7 @@ function DoneBody(props: {
         </p>
       ) : null}
 
-      {/* 图例（两级被动词条区分来源） + 排序控件（§5.3；用 Radix Select，不用 details/summary）。 */}
+      {/* 图例（被动词条）+ 排序控件（§5.3；用 Radix Select，不用 details/summary）。 */}
       <div className="mb-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-[11.5px] text-muted-foreground">
         {LEGEND_ORDER.map((k) => (
           <span key={k} className="inline-flex items-center gap-1.5">
@@ -933,10 +919,6 @@ function DoneBody(props: {
         <span className="inline-flex items-center gap-1.5">
           <i className="size-2.5 rounded-[3px] border border-border shadow-[inset_0_0_0_2px] shadow-primary/50" />
           {t("shared.gateway.probe.legendPassiveFlow")}
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <i className="size-2.5 rounded-[3px] border border-border shadow-[inset_0_0_0_2px] shadow-primary/50" />
-          {t("shared.gateway.probe.legendPassiveLedger")}
         </span>
         <div className="ml-auto flex items-center gap-1.5">
           <span>{t("shared.gateway.probe.sortLabel")}</span>
@@ -1009,12 +991,12 @@ function DoneBody(props: {
                     {orderedModels.map((m, i) => {
                       const s = cells[i];
                       const cell = s.kind === "probed" ? props.probedMap[a.uid][m.id] : undefined;
-                      // 来源：实测 / 被动（两来源经 `passiveSourceText` 区分）/ 未探测。
+                      // 来源：实测 / 被动（真实流量）/ 未探测。
                       const src =
                         s.kind === "probed"
                           ? t("shared.gateway.probe.sourceProbed")
                           : s.kind === "passive"
-                            ? passiveSourceText(t, s.passive)
+                            ? t("shared.gateway.probe.sourcePassiveFlow")
                             : t("shared.gateway.probe.sourceUnknown");
                       // ★ S2 / §5.7：上游原文是不可信输入 —— 过 `displayText` 防脏值，纯文本渲染。
                       const reasonText = cell ? displayText(cell.reason) ?? "" : "";

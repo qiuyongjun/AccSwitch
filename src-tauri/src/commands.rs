@@ -9,8 +9,8 @@ use std::sync::Mutex;
 
 use buddy_switch_core::modules::{
     account, account_service, app_prefs, auth_file, backup, cache, capability, checkin,
-    client_limits, client_settings, cloud_sync, config, credit_usage, credits, diagnostics,
-    export_import, growth_tasks, migrate, oauth, process, programs, qoder, refresh, region::Region,
+    client_settings, cloud_sync, config, credit_usage, credits, diagnostics, export_import,
+    growth_tasks, migrate, oauth, process, programs, qoder, refresh, region::Region,
     region::RegionFilter, rotate, runtime_log, session, skill, switch, token_daily, token_stats,
     trae, travel, update, vscode_session,
 };
@@ -1838,27 +1838,6 @@ pub async fn sync_vscode_sessions(
     })
     .await
     .map_err(|error| format!("同步插件会话失败: {error}"))?
-}
-
-/// GET /api/client/limits —— 客户端限流台账（**只读**观测：账号 × 模型 × 恢复时刻）。
-///
-/// 与 server 侧 `api_client_limits` **同契约**（两宿主同步）。判据在 core
-/// （`client_limits::client_limits_for`），本命令只做「鉴权 + 取参数 + 丢到阻塞线程」。
-///
-/// ⚠️ **只读**：不写 `workbuddy.db`、不改账号状态、不触发切换（PRD R4 / R8）。
-/// `async` + `spawn_blocking`：要递归扫 `projects/**/*.jsonl` + 只读查 db（慢 IO）。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn client_limits(
-    region: Option<String>,
-    since_days: Option<i64>,
-) -> Result<Value, String> {
-    require_capability(Product::Workbuddy, capability::Capability::SessionCopy)?;
-    let region = parse_region(region.as_deref());
-    tauri::async_runtime::spawn_blocking(move || {
-        client_limits::client_limits_for(region, since_days)
-    })
-    .await
-    .map_err(|error| format!("读取客户端限流台账失败: {error}"))
 }
 
 /// POST /api/sessions/copy —— 把勾选会话复制到指定账号（路径 B，按 region）。

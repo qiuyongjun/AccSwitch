@@ -496,8 +496,6 @@ pub fn run() {
             // P14 S4b · 记录级 diff（只读）+ 增量追加（**只有 appendable 才真写**）。
             commands::diff_vscode_sessions,
             commands::sync_vscode_sessions,
-            // 客户端限流可视化（**只读**观测：账号 × 模型 × 恢复时刻；两宿主同步）。
-            commands::client_limits,
             commands::migrate_account_data,
             commands::set_account_remark,
             commands::set_account_group,

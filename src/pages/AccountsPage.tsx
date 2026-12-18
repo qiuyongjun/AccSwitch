@@ -35,7 +35,6 @@ import { type AccountColumn } from "@/components/account-table";
 import { type ToolbarOption } from "@/components/account-toolbar";
 import { AddAccountDrawer, type AddAccountWay } from "@/components/add-account-drawer";
 import { AccountDetailDrawer, type DetailActions, type DetailCheckinHistoryRow, type DetailPack, type DetailProgramBadge, type DetailSection, type DetailStat, type DetailSwitchTarget } from "@/components/account-detail-drawer";
-import { ClientLimitsCard } from "@/components/client-limits-card";
 import { DemoAction } from "@/components/demo-action";
 import { ScopeChip, scopeLabel } from "@/components/scope-chip";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -3355,13 +3354,6 @@ function RegionPanel({ region }: { region: Region }) {
                               featuresDisabled={false}
                             />
         )}
-        /* 列表下方的平台专属插槽：客户端限流台账（**只读**观测，账号 × 模型 × 恢复时刻）。
-           与账号强相关、无需切页；与网关无关，故不放「API 服务」页（PRD S4「挂载位置已定」）。 */
-        footer={
-          <section className="mt-7 min-w-0">
-            <ClientLimitsCard region={region} />
-          </section>
-        }
       />
 
       <AddAccountDrawer

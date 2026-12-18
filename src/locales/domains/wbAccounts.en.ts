@@ -454,42 +454,4 @@ export const en = {
   // `card.credentialExpiry` / `card.refreshTokenExpiry`.
   "wbAccounts.table.programs": "Programs",
 
-  // =====================================================================
-  // Client-side rate limits (account × model × reset time, read-only)
-  // =====================================================================
-  // Source: three read-only tables joined from the client's own on-disk data
-  // (see core `client_limits.rs`) — no gateway, no proxying client traffic.
-  // Ordering and state are decided by the backend: active → unknown → recovered.
-  "wbAccounts.limits.title": "Client-side rate limits",
-  "wbAccounts.limits.subtitle": "Aggregated from the client's local data: which account is rate-limited on which model, and when it resets.",
-  "wbAccounts.limits.refresh": "Refresh",
-  "wbAccounts.limits.windowLabel": "Scan range",
-  "wbAccounts.limits.window.7": "Last 7 days",
-  "wbAccounts.limits.window.30": "Last 30 days",
-  "wbAccounts.limits.window.all": "All",
-  "wbAccounts.limits.loading": "Reading rate-limit records…",
-  "wbAccounts.limits.loadFailed": "Failed to load",
-  "wbAccounts.limits.empty": "No rate-limit records in the selected range.",
-  "wbAccounts.limits.active": "Limited",
-  "wbAccounts.limits.recovered": "Recovered",
-  // "Reset time unknown" is a third state — neither "limited" nor "recovered".
-  "wbAccounts.limits.unknown": "Unknown",
-  "wbAccounts.limits.accountUnknown": "Unknown account",
-  "wbAccounts.limits.modelUnknown": "Unknown model",
-  "wbAccounts.limits.resetAt": "Resets at {time}",
-  "wbAccounts.limits.resetUnknown": "Reset time unknown",
-  // The quoted "resets at" is the QUOTA WINDOW reset, not the unlock time.
-  "wbAccounts.limits.resetHint": "The reset time quoted by upstream is when the quota window rolls over — not when access resumed. Trust the state badge instead.",
-  "wbAccounts.limits.recoveredByEvidence": "Recovered (working again at {time})",
-  "wbAccounts.limits.occurredAt": "Latest {time}",
-  "wbAccounts.limits.summary": "{total} total · {active} still limited",
-  "wbAccounts.limits.summaryUnknown": " · {unknown} unknown",
-  "wbAccounts.limits.summarySkipped": " · {skipped} non-limit errors excluded",
-  "wbAccounts.limits.skippedHint": "Network-class errors inside the range (502 unreachable, ECONNRESET aborted, …) are not upstream rate limits, so they are excluded from this ledger — only their count is reported.",
-  "wbAccounts.limits.occurrences": "{count} records",
-  "wbAccounts.limits.occurrencesHint": "This row merges {count} raw records (same account · model · code · reset time). A single upstream limit fans out into several session files, so this is often > 1.",
-  "wbAccounts.limits.code": "Code {code}",
-  "wbAccounts.limits.queued": "Queued",
-  "wbAccounts.limits.queuedHint": "Upstream queue-class error (6020 / 6022): the model is busy or your usage limit is reached. Exact wording is pending confirmation; shown as the raw code for now.",
-  "wbAccounts.limits.session": "Session {id}",
 };

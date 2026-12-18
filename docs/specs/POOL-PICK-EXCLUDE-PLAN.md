@@ -134,7 +134,7 @@ let until = if reset_at_ms > cap { cap }
 
 - `parse_reset_at_ms`（`pool/mod.rs:324`）会解析 `… reset at 2026-09-16 16:34:24 UTC+8`，
   `cooldown_soft_until` 直接拿它当解冻时刻，封顶 `soft_rate_max = 2h`。
-- 但 `client_limits.rs:29-37` 已**实测**：那是**配额窗口重置时刻，不是解锁时刻**
+- 但原客户端限流台账已**实测**（`DECISIONS.md` D65）：那是**配额窗口重置时刻，不是解锁时刻**
   （17:20 报「reset at 次日 09:04」，17:36 就恢复；「实测 6/6 全错」）。
 - 后果：一次 429 可能把账号（账号级）或模型（模型级）冷 2 小时，而实际十几分钟就恢复。
   **同一份数据，账号级冷 2h、模型级冷 1ms** —— 两个极端都在同一处代码里，这本身就是缺陷信号。
@@ -232,7 +232,7 @@ UpstreamChatResult::Ok(ok) => {
 2. `parse_reset_at_ms` 拆成 `from_json` / `from_text` 两个出口（保留现状作为 `or_else` 组合，
    但**冷却只用 `from_json`**）：
    - 结构化字段（`resetTime` 等）→ 可信，可用作冷却墙钟；
-   - 文案兜底（`… UTC+8`）→ **只用于展示/诊断**，不进冷却（依据 `client_limits.rs` 的 6/6 实测）。
+   - 文案兜底（`… UTC+8`）→ **只用于展示/诊断**，不进冷却（依据原客户端限流台账的 6/6 实测，见 `DECISIONS.md` D65）。
 3. `apply_upstream_error` 的模型级分支：
    ```rust
    let reset = reset_at.filter(|v| *v > now_ms + MIN_MODEL_COOLDOWN_MS)
@@ -243,7 +243,7 @@ UpstreamChatResult::Ok(ok) => {
    ```rust
    self.model_cooldowns.remove(model);   // 现在明确不清（entry.rs:257），改为清
    ```
-   理由：成功是最强的反证（与 `client_limits` 的「反证优先」同一哲学）。
+   理由：成功是最强的反证（与实测台账的「反证优先」同一哲学）。
 5. 账号级 429 的 `soft_rate_max_ms` 从 2h 收到 **15min**（新增 `rate_window_reset_max_ms`，
    与「模型封禁 24h / 熔断 6h」分档，别再用同一个 2h 兜所有）。
 
@@ -434,7 +434,7 @@ POST /api/gateway/pool/exclusions
 | # | 决策点 | 选项 | 我的建议 |
 |:--|:--|:--|:--|
 | 1 | 排除语义 | A 硬排除（含指定）/ B 只排除自动选号 | **A**（语义唯一，UI 上把「排除 ≠ 禁用」写清楚） |
-| 2 | 429 冷却口径 | ① 不采信文案 `reset at`，模型级固定 60s + 成功即清；② 保留文案墙钟但加 60s 下限 | **①**（`client_limits` 实测 6/6 判错，留着就是拿错数据当真相） |
+| 2 | 429 冷却口径 | ① 不采信文案 `reset at`，模型级固定 60s + 成功即清；② 保留文案墙钟但加 60s 下限 | **①**（实测 6/6 判错、见 `DECISIONS.md` D65，留着就是拿错数据当真相） |
 | 3 | 池非空但全不可用时 | ① 取消 `AccountSelector` 回落，直接报错 + 诊断；② 保留回落（现状） | **①**（回落会把已知坏号交回来，是本 bug 的 D3） |
 | 4 | 流式流内错误 | ① 只记冷却 + 解绑粘性（不换号）；② 等首帧再决定是否换号（首字节延迟↑） | **①**（② 要改全链路，收益不抵成本） |
 | 5 | 排除项生命周期 | ① 账号删除后保留（重新导入仍排除）；② 账号删除即清理 | **① + UI 标「账号已删除」+ 一键清理** |

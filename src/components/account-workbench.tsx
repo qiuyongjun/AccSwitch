@@ -41,7 +41,6 @@
  * │     ├─ 空态①「真没有」        （原型 `emptyBlock` :2462-2465）
  * │     ├─ 空态②「被筛没」        （原型 `emptyBlock` :2466-2469）
  * │     └─ 分桶 → 分组标题 + 卡片网格 / 表格（原型 :2470-2475）
- * └─ footer         列表下方插槽（WB：客户端限流台账）
  * ```
  */
 
@@ -204,9 +203,6 @@ export interface AccountWorkbenchProps<T> {
   /* ────────── 卡片视图 ────────── */
   /** 渲染一张卡（页面注入 `AccountCard` 或 `TraeAccountCard`）。 */
   renderCard: (item: T) => ReactNode;
-
-  /** 列表下方的插槽（WB：客户端限流台账）。 */
-  footer?: ReactNode;
 }
 
 export function AccountWorkbench<T>({
@@ -250,7 +246,6 @@ export function AccountWorkbench<T>({
   rowOpenLabel,
   renderActions,
   renderCard,
-  footer,
 }: AccountWorkbenchProps<T>) {
   const t = useT();
 
@@ -377,8 +372,6 @@ export function AccountWorkbench<T>({
           )}
         </div>
       </section>
-
-      {footer}
     </>
   );
 }

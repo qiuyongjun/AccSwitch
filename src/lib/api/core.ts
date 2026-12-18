@@ -104,8 +104,6 @@ const DEMO_READ_COMMANDS = new Set([
   "export_backup", "list_auto_backups", "get_auto_backup_config",
   // 云同步的**只读**配置命令；上传 / 下载是动作，不进这里（演示站由页面侧遮罩）。
   "get_sync_config",
-  // 客户端限流台账（**只读**观测）：演示站需返回虚构数据，否则 build:demo 报错。
-  "client_limits",
   // Skill 管理（**只读**清单）：演示站需返回虚构数据，否则 build:demo 报错。
   // ⚠️ 启停 / 跨区搬迁 / 导入 / 打开目录都是写 / 动作，一律不进这里。
   "list_skills",
@@ -272,8 +270,6 @@ const ROUTES = {
   // ★ **破坏性写操作**（目标原有的分歧内容会被丢弃）⇒ 不进演示只读命令表。
   unify_session_replicas: { method: "POST", path: "/api/sessions/unify" },
   copy_sessions: { method: "POST", path: "/api/sessions/copy" },
-  // 客户端限流台账（**只读**观测：账号 × 模型 × 恢复时刻）。
-  client_limits: { method: "GET", path: "/api/client/limits" },
   // Skill 管理（cc-switch 式）：清单 + 启停 + 跨区搬迁 + 本地导入。
   // ⚠️ 只有 `list_skills` 是**只读**（进演示只读表）；其余 4 条是写 / 动作，不进演示表。
   list_skills: { method: "GET", path: "/api/skills" },
