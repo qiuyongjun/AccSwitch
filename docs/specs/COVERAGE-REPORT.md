@@ -766,7 +766,7 @@ GAP 判定的多个「整期缺失」现已实现（新增文件）：`src/compo
 
 > **对比**：以下模块的门禁**含运行时**（`loadTs` 转译后**真调函数**），故**不算**纯静态覆盖：
 > P10 来源条（`describeCatalogSource` 运行时契约，`:1199-1262`）、P11 计数口径（`servedCount` 运行时，`:1369-1395`）、
-> P11 认证头（`gatewaySnippet` 运行时，`:1714-1747`）、P6 命令面板（`planScopeShortcuts`/`buildPaletteItems` 运行时，`:1828-1948`）。
+> P11 认证头（`gatewaySnippet` 运行时，`:1714-1747`）、P6 命令面板（`buildPaletteItems` 运行时，`:1828-1948`）。
 >
 > ⚠️ **团队提示的典型例子**（P11 两个出口）正是「**静态断言 ≠ 行为验证**」—— 已在首行标注。
 

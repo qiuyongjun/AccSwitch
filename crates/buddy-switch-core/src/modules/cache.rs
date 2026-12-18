@@ -111,6 +111,9 @@ fn category_targets(id: &str) -> Result<Vec<PathBuf>, String> {
             let mut paths = vec![
                 store.join("session-fingerprints.bin"),
                 store.join("token-scan-cache.json"),
+                // 旧版「客户端限流」的扫描缓存（功能已移除，见 docs/specs/DECISIONS.md D65）：
+                // 不再写入，但保留在清理目标里，升级用户磁盘上的残留仍可被「清除缓存」删掉。
+                store.join("client-limits-scan-cache.json"),
                 store.join("travel_cache.json"),
             ];
             // 名字带规律的一类（CN/Global 各一份）：`official_usage_cache*`、`gateway_models.*`。

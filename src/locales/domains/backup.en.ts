@@ -9,8 +9,13 @@
 export const en = {
   // ---- Export ----
   "backup.export.title": "Export backup",
-  "backup.export.intro":
-    "Covers all scopes in one file. Credentials are excluded by default — no token field appears in the file.",
+  "backup.export.intro": "Export accounts, config and gateway by scope — all selected by default.",
+  "backup.export.range.label": "Export range",
+  "backup.export.range.all": "All scopes · accounts / config / gateway",
+  "backup.export.range.custom": "{scopes} scopes · {parts} sections selected",
+  "backup.export.range.none": "No sections selected",
+  "backup.export.range.customize": "Customize",
+  "backup.export.range.collapse": "Collapse",
   "backup.export.scopeAria": "Select all {scope}",
   "backup.export.partAria": "{part} of {scope}",
   "backup.export.part.accounts": "accounts",
@@ -27,8 +32,6 @@ export const en = {
   "backup.export.credsConfirmCancel": "Cancel",
   "backup.export.estimate":
     "About ~{size} KB · {accounts} accounts · {scopes} scopes · {parts} sections",
-  "backup.export.credentialsOn": "with credentials",
-  "backup.export.credentialsOff": "without credentials",
   "backup.export.button": "Export to file…",
   "backup.export.buttonCreds": "Export (with credentials)…",
   "backup.export.emptyHint": "Select at least one section to export",
@@ -89,7 +92,7 @@ export const en = {
   "backup.auto.restore": "Restore from this backup",
   "backup.auto.restoreTitle": "Restore from backup?",
   "backup.auto.restoreBody":
-    "Restoring overwrites current data. A snapshot is taken before import, so you can roll back again.",
+    "Restoring overwrites current data. A snapshot is taken before restoring, so you can roll back again.",
   "backup.auto.restoreOk": "Restore",
   "backup.auto.restoreCancel": "Cancel",
   "backup.auto.saved": "Auto backup setting saved",

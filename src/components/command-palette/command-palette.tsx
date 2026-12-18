@@ -60,9 +60,7 @@ import {
 import { collectPaletteActions } from "@/lib/palette-actions";
 import { DESTINATIONS, platformOfPath } from "@/lib/platforms/registry";
 import { scopeOf, scopeParts } from "@/lib/scope";
-import { planScopeShortcuts } from "@/lib/scope-shortcuts";
 import { useVisibleScopes } from "@/lib/scope-visibility";
-import { useShortcutsEnabled } from "@/lib/shortcut-preference";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { useScope } from "@/lib/use-scope";
 import { useT } from "@/lib/i18n";
@@ -121,18 +119,12 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const t = useT();
   const navigate = useNavigate();
   const location = useLocation();
-  const [shortcutsEnabled] = useShortcutsEnabled();
 
   // 当前作用域：平台来自路由，区域来自 `useScope`（URL 唯一真值）。
   const product = platformOfPath(location.pathname);
   const [region] = useScope(product);
   const currentScope = scopeOf(product, region);
   const visibleScopes = useVisibleScopes((s) => s.visibleScopes);
-
-  const plan = useMemo(
-    () => planScopeShortcuts({ scopes: visibleScopes, enabled: shortcutsEnabled }),
-    [visibleScopes, shortcutsEnabled],
-  );
 
   const [query, setQuery] = useState("");
   const [accounts, setAccounts] = useState<readonly PaletteAccount[] | null>(null);
@@ -215,14 +207,13 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
       t,
       currentScope,
       scopes: visibleScopes,
-      scopeShortcutIndex: plan.bindings,
       accounts: accounts ?? [],
       destinations: DESTINATIONS,
       navigate,
       actions: collectPaletteActions(),
       services,
     }),
-    [t, currentScope, plan, accounts, navigate, services],
+    [t, currentScope, visibleScopes, accounts, navigate, services],
   );
 
   const items = useMemo(() => buildPaletteItems(context), [context]);
@@ -307,12 +298,6 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                         {item.group === "action" &&
                         runningActionId === item.id.replace(/^action:/, "") ? (
                           <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
-                        ) : item.shortcutHint ? (
-                          /* 键帽的字体/内边距/圆角/底色由 `index.css` 的全局 `kbd` 规则统一提供
-                            （原型 `:71-75`），此处只保留列表布局需要的收缩与字色。 */
-                          <kbd className="shrink-0 tabular-nums text-muted-foreground/70">
-                            {item.shortcutHint}
-                          </kbd>
                         ) : null}
                       </CommandItem>
                     ))}

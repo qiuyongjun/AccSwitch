@@ -28,21 +28,14 @@ import { useVisibleScopes } from "@/lib/scope-visibility";
  *
  * 页面内**不再有**区域选择器（`ScopeSwitch` 已删）：这里是切作用域的**唯一**入口。
  * 选中的作用域 = `writeLastScope` + 导航到 `/s/{scope}/{dest}`，URL 仍是唯一真值。
- *
- * ## `⌘N` 只是提示
- *
- * 序号来自 `planScopeShortcuts` 的绑定结果 —— 降级（>9 个作用域或用户关闭）时 Map 为空
- * ⇒ 提示**自动消失**（不显示一个按了没反应的假快捷键）。快捷键本身在 `Layout` 里注册。
  */
 export function ScopeSelector({
   scope,
   statuses,
-  shortcutBindings,
   onSelect,
 }: {
   scope: Scope;
   statuses: ScopeStatusMap;
-  shortcutBindings: ReadonlyMap<Scope, number>;
   onSelect: (next: Scope) => void;
 }) {
   const t = useT();
@@ -99,7 +92,6 @@ export function ScopeSelector({
         </div>
         {SCOPES.filter((s) => visibleScopes.includes(s)).map((s) => {
           const status: ScopeStatus = statuses[s];
-          const index = shortcutBindings.get(s);
           return (
             <DropdownMenuItem
               key={s}
@@ -114,9 +106,6 @@ export function ScopeSelector({
                 <span className="truncate text-[11px] text-muted-foreground">{subOf(s)}</span>
               </span>
               <RunPill status={status} compact />
-              {index ? (
-                <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">⌘{index}</span>
-              ) : null}
             </DropdownMenuItem>
           );
         })}

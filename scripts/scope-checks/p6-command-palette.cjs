@@ -1,5 +1,5 @@
 /**
- * P6 加速器 —— 命令面板 ⌘K / 动态作用域快捷键 / 首次引导 + 接线级验证。
+ * P6 加速器 —— 命令面板 ⌘K / 首次引导 + 接线级验证（作用域快捷键已于 2026-12-18 移除）。
  *
  * 从 `check-scope-registry.cjs` 按业务域拆出（2026-12-07，结构优化批次）。
  * 只移动代码位置：断言、顺序、文案与拆分前逐字一致；共享工具经 ctx 注入。
@@ -12,25 +12,21 @@ module.exports = function register(ctx) {
     APP_TSX, fnBody,
   } = ctx;
 
-/* ── P6 加速器（命令面板 ⌘K / 动态作用域快捷键 / 首次引导）──────────────────────
+/* ── P6 加速器（命令面板 ⌘K / 首次引导）─────────────────────────────────────────
  *
  * 上面 51 条覆盖 P0–P11；P6 此前**一条都没有** ⇒「门禁全绿」证明不了面板复用同一搜索索引、
- * 快捷键降级、字段归属。下面这些条锁住 P6 最易回退的判据。
+ * 字段归属。下面这些条锁住 P6 最易回退的判据。
  *
- * ⚠️ 三条纪律（与 P10/P11 段一致）：
+ * ⚠️ 两条纪律（与 P10/P11 段一致）：
  *   ① 断言**只锚在代码上**（`readCode` 先剥注释）；
- *   ② 能跑真代码就跑真代码（`planScopeShortcuts` / `buildPaletteItems` / 归一函数直接调用）；
- *   ③ **降级分支必须有断言模拟 >9 个作用域**：真实应用 6 个（3 平台 × 2 区域）⇒ 降级分支
- *      **仍走不到**，而「永不执行」和「正确」在测试里长得一样 —— 不模拟就是死代码。
+ *   ② 能跑真代码就跑真代码（`buildPaletteItems` / 归一函数直接调用）。
  *
  * ⚠️ **两套验收，各验各的对象**：本文件验**真实应用**（`src/`）；
  *    原型套件 `docs/prototype/verify-behaviors.cjs` / `verify-demo.cjs` 验**原型**，**不动**。
  */
 
 const paletteLib = loadTs(path.join(ROOT, "src/lib/command-palette.ts"));
-const scopeShortcutsLib = loadTs(path.join(ROOT, "src/lib/scope-shortcuts.ts"));
 const paletteActionsLib = loadTs(path.join(ROOT, "src/lib/palette-actions.ts"));
-const shortcutPrefLib = loadTs(path.join(ROOT, "src/lib/shortcut-preference.ts"));
 const drawerTabLib = loadTs(path.join(ROOT, "src/lib/drawer-tab-preference.ts"));
 const firstRunLib = loadTs(path.join(ROOT, "src/lib/first-run.ts"));
 const accountSearchLib = loadTs(path.join(ROOT, "src/lib/account-search.ts"));
@@ -40,19 +36,8 @@ const PALETTE_COMPONENT = "src/components/command-palette/command-palette.tsx";
 const FIRST_RUN_COMPONENT = "src/components/first-run-hint.tsx";
 const APP_SETTINGS = "src/components/app-settings.tsx";
 
-const FOUR_SCOPES = ["wb-cn", "wb-global", "trae-cn", "trae-global"];
 /** 真实注册表的作用域（6 个：3 平台 × 2 区域）—— 从 `scope.ts` 现取，不写死。 */
 const REAL_SCOPES = [...scope.SCOPES];
-/** ★ 模拟「超过上限（9）」的规模，逼出降级分支（真实 6 个 ≤ 9 ⇒ 走不到）。 */
-const TEN_SCOPES = [
-  ...FOUR_SCOPES,
-  "future-cn",
-  "future-global",
-  "future3-cn",
-  "future3-global",
-  "future4-cn",
-  "future4-global",
-];
 
 /** 内存版 storage（门禁不跑浏览器）。 */
 function memStorage() {
@@ -71,7 +56,6 @@ function paletteCtx(overrides = {}) {
     t: (key) => key,
     currentScope: "wb-cn",
     scopes: REAL_SCOPES,
-    scopeShortcutIndex: new Map(),
     accounts: [],
     destinations: registry.DESTINATIONS,
     navigate: () => {},
@@ -83,51 +67,30 @@ function paletteCtx(overrides = {}) {
 
 
 
-check("★ P6 降级分支：作用域 >9 ⇒ 不绑定 + reason=too-many（真实应用 6 个 ⇒ 必须模拟 10 个）", () => {
-  /* 变异①：删掉 `> SCOPE_SHORTCUT_LIMIT` 判断（超限仍返回绑定）⇒ 本条变红。 */
-  const ten = scopeShortcutsLib.planScopeShortcuts({ scopes: TEN_SCOPES, enabled: true });
-  if (ten.bindings.size !== 0) throw new Error(`10 个作用域仍绑定了 ${ten.bindings.size} 个 —— 降级失效`);
-  if (!ten.degraded || ten.reason !== "too-many") {
-    throw new Error(`应 degraded=true / reason=too-many，实际 ${ten.degraded}/${ten.reason}`);
+check("★ P6 作用域快捷键已完整移除（2026-12-18）：无规划 / 偏好 / 全局键 / 提示残留", () => {
+  for (const rel of ["src/lib/scope-shortcuts.ts", "src/lib/shortcut-preference.ts"]) {
+    if (fs.existsSync(path.join(ROOT, rel))) {
+      throw new Error(`${rel} 仍存在 —— 作用域快捷键已完整移除`);
+    }
   }
-  const off = scopeShortcutsLib.planScopeShortcuts({ scopes: FOUR_SCOPES, enabled: false });
-  if (off.bindings.size !== 0 || !off.degraded || off.reason !== "user-disabled") {
-    throw new Error("用户关闭未降级为 user-disabled");
+  const app = readCode(APP_TSX);
+  if (/planScopeShortcuts|scopeShortcutTarget|shortcutBindings|shortcutPlan/.test(app)) {
+    throw new Error("App 仍引用已移除的作用域快捷键");
   }
-  const on = scopeShortcutsLib.planScopeShortcuts({ scopes: FOUR_SCOPES, enabled: true });
-  if (on.bindings.size !== 4 || on.degraded || on.reason !== null) throw new Error("4 个作用域应正常绑定");
-  if (on.bindings.get("wb-cn") !== 1 || on.bindings.get("trae-global") !== 4) throw new Error("序号不是 1..N");
-  /* ★ 真实规模（6 个）必须**照常绑定** —— 加 Qoder 不能让既有用户的 1..4 一起消失
-     （变异②：把上限改回 5 ⇒ 本条变红）。 */
-  if (REAL_SCOPES.length !== 6) throw new Error(`真实作用域应 6 个，实际 ${REAL_SCOPES.length}`);
-  const real = scopeShortcutsLib.planScopeShortcuts({ scopes: REAL_SCOPES, enabled: true });
-  if (real.bindings.size !== 6 || real.degraded || real.reason !== null) {
-    throw new Error(`真实 6 个作用域应正常绑定，实际 ${real.bindings.size}/${real.degraded}/${real.reason}`);
+  if (/\/\^\[1-9\]\$\//.test(app)) throw new Error("App 仍有 ⌘1..N 全局键");
+  const settings = readCode(APP_SETTINGS);
+  if (/ShortcutsCard|shortcuts-enabled|shortcuts\.settings|useShortcutsEnabled|planScopeShortcuts/.test(settings)) {
+    throw new Error("通用设置仍保留快捷键设置项");
   }
-  if (real.bindings.get("qoder-global") !== 6) throw new Error("第 6 个作用域应绑到 ⌘6");
-  if (scopeShortcutsLib.SCOPE_SHORTCUT_LIMIT !== 9) throw new Error("阈值应为 9（数字键天然上限）");
-  return "10 个→too-many / 关闭→user-disabled / 4 个→1..4 / 真实 6 个→1..6";
-});
-
-check("★ P6 绑定与序号提示同源：空 bindings ⇒ 作用域条目一律无 shortcutHint（假控件护栏）", () => {
-  /* 变异：在 buildPaletteItems 里硬编码 ⌘1..⌘4 ⇒ 降级（空 bindings）时仍渲染提示 ⇒ 变红。 */
-  const degraded = paletteLib.buildPaletteItems(paletteCtx());
-  const degradedScopes = degraded.filter((i) => i.group === "scope");
-  if (degradedScopes.length !== REAL_SCOPES.length) {
-    throw new Error(`作用域条目应 ${REAL_SCOPES.length} 条，实际 ${degradedScopes.length}`);
+  const palette = readCode(PALETTE_LIB);
+  if (/shortcutHint|scopeShortcutIndex/.test(palette)) {
+    throw new Error("命令面板仍带快捷键提示字段");
   }
-  if (degradedScopes.some((i) => i.shortcutHint)) {
-    throw new Error("降级（空 bindings）时仍渲染了 ⌘N 提示 —— 假控件");
+  const selector = readCode("src/components/shell/scope-selector.tsx");
+  if (/shortcutBindings|planScopeShortcuts/.test(selector)) {
+    throw new Error("顶栏作用域选择器仍渲染快捷键提示");
   }
-
-  const boundIndex = new Map(REAL_SCOPES.map((scope, index) => [scope, index + 1]));
-  const boundScopes = paletteLib
-    .buildPaletteItems(paletteCtx({ scopeShortcutIndex: boundIndex }))
-    .filter((i) => i.group === "scope");
-  if (boundScopes.some((i) => !i.shortcutHint)) throw new Error("绑定时应渲染 ⌘N 提示");
-  const traeCn = boundScopes.find((i) => i.id === "scope:trae-cn");
-  if (!traeCn || !traeCn.shortcutHint.includes("3")) throw new Error("序号提示与绑定不一致");
-  return "空 bindings 无提示 / 有 bindings 有 ⌘N";
+  return "快捷键模块 / 全局键 / 设置项 / 面板与选择器提示均已移除";
 });
 
 check("★ P6 面板账号匹配复用 account-search（大写/空白查询也一致，另写匹配即变红）", () => {
@@ -880,26 +843,6 @@ check("★ P6 动作扩展点：collectPaletteActions 含基础动作；重复�
   return `${ids.length} 个基础动作 · 去重 · 新动作可注册 · 面板已合并`;
 });
 
-check("★ P6 快捷键偏好：默认开、写关读关、写开读开（storage 不可用也不崩）", () => {
-  if (shortcutPrefLib.readShortcutsEnabled(undefined) !== true) throw new Error("缺失存储应默认开启");
-  const mem = memStorage();
-  shortcutPrefLib.writeShortcutsEnabled(mem, false);
-  if (shortcutPrefLib.readShortcutsEnabled(mem) !== false) throw new Error("写关后读回应为 false");
-  shortcutPrefLib.writeShortcutsEnabled(mem, true);
-  if (shortcutPrefLib.readShortcutsEnabled(mem) !== true) throw new Error("写开后读回应为 true");
-  const boom = {
-    getItem: () => {
-      throw new Error("disabled");
-    },
-    setItem: () => {
-      throw new Error("disabled");
-    },
-  };
-  if (shortcutPrefLib.readShortcutsEnabled(boom) !== true) throw new Error("存储抛异常应吞掉并默认开");
-  shortcutPrefLib.writeShortcutsEnabled(boom, false); // 不应抛
-  return "默认开 / 写关读关 / 写开读开 / 异常安全";
-});
-
 check("★ issue #49 抽屉页签记忆：每账号一键 · 记住的不可用则回落第一枚 · 回落不写盘", () => {
   /* 需求 R1–R5（`src/lib/drawer-tab-preference.ts`）：关闭抽屉再打开同一账号要回到上次的页签。
      可证伪点：
@@ -999,14 +942,6 @@ check("★ P6 首次引导：讲基本流程而不是快捷键（退回快捷键
   return "四步基本流程 · 按钮名复用真实词条 · 不再列快捷键 · 持久化";
 });
 
-check("★ P6 设置项：reason=too-many 时不显示快捷键开关（无可开启之物，防假控件）", () => {
-  const code = readCode(APP_SETTINGS);
-  if (!/planScopeShortcuts\(/.test(code)) throw new Error("设置项没有用 `planScopeShortcuts`");
-  if (!/too-many/.test(code)) throw new Error("设置项没有按 `too-many` 降级");
-  if (!/useShortcutsEnabled\(/.test(code)) throw new Error("设置项没有接 `useShortcutsEnabled`");
-  return "设置项按 planScopeShortcuts 的 too-many 降级";
-});
-
 check("★ P6 `?q=` 一次性种子：两账号页读一次并 replace 清参（视图参数留页内）", () => {
   for (const rel of [WB_PAGE, TRAE_PAGE]) {
     const code = readCode(rel);
@@ -1019,7 +954,7 @@ check("★ P6 `?q=` 一次性种子：两账号页读一次并 replace 清参（
   return "两页都读一次 ?q= 并 replace 清参";
 });
 
-check("★ P6 面板接线：App 挂载面板 + 首次引导条 + ⌘K/⌘1..N（⌘K 键盘唤起；顶栏搜索按钮 2026-11-16 移除）", () => {
+check("★ P6 面板接线：App 挂载面板 + 首次引导条 + ⌘K（⌘K 键盘唤起；顶栏搜索按钮 2026-11-16 移除）", () => {
   const app = readCode(APP_TSX);
   if (!/<CommandPalette\b/.test(app)) throw new Error("没有挂载 <CommandPalette>");
   if (!/<FirstRunHint\b/.test(app)) throw new Error("没有挂载 <FirstRunHint>");
@@ -1029,38 +964,22 @@ check("★ P6 面板接线：App 挂载面板 + 首次引导条 + ⌘K/⌘1..N�
     throw new Error("App 仍引用已删除的 `palette.entry` 词条（顶栏搜索按钮已移除）");
   }
   if (!/event\.key\.toLowerCase\(\)\s*!==\s*"k"/.test(app)) throw new Error("没有 ⌘K 全局键");
-  if (!/\/\^\[1-9\]\$\//.test(app)) throw new Error("没有 ⌘1..N 全局键");
-  if (!/scopeShortcutTarget\(/.test(app)) throw new Error("⌘1..N 没有用 `scopeShortcutTarget`");
-  if (!/planScopeShortcuts\(/.test(app)) throw new Error("App 没有用 `planScopeShortcuts` 规划快捷键");
-  return "挂载面板 + 引导 + ⌘K + ⌘1..N";
+  return "挂载面板 + 引导 + ⌘K";
 });
 
 /* ── P6 接线级验证（T05 独立验证补强）──────────────────────────────────────────
  *
- * 上面的 P6 断言多数锚在**纯函数**（`planScopeShortcuts` / `buildPaletteItems`）上；
- * 但「降级真的降级」「输入框真的豁免」「空态真的四要素」都是**接线**行为 ——
+ * 上面的 P6 断言多数锚在**纯函数**（`buildPaletteItems` 等）上；
+ * 但「输入框真的豁免」「空态真的四要素」都是**接线**行为 ——
  * 纯函数对、接线漏了照样是缺陷。下面几条锚在**接线**上。
  */
 
-check("★ P6 降级接线：App 的 ⌘1..N 在未绑定（降级）时**不导航**（wiring，非仅纯函数）", () => {
-  /* 变异：删掉 `if (!target) return;`（降级仍 navigate）⇒ 本条变红。
-     现有断言只测纯函数「>5 ⇒ 空绑定」，但**接线**若不检查 target 仍会导航 = 假控件。 */
-  const app = readCode(APP_TSX);
-  if (!/if \(!target\) return;[\s\S]{0,240}navigate\(scopeShortcutTarget\(/.test(app)) {
-    throw new Error("⌘1..N 未在 target 缺失时提前 return —— 降级仍可能导航（假控件）");
-  }
-  if (!/for \(const \[scope, bound\] of shortcutPlan\.bindings\)/.test(app)) {
-    throw new Error("⌘1..N 未从 `shortcutPlan.bindings` 取绑定 —— 可能与降级判据脱钩");
-  }
-  return "未绑定 ⇒ return（不 navigate）· 绑定取自 plan.bindings";
-});
-
-check("★ P6 输入框豁免：⌘K 与 ⌘1..N **两键**在输入态都不触发（§1.10）", () => {
-  /* 变异：任一全局键漏掉 `isTypingTarget` 豁免 ⇒ 打字时被劫持（如按数字跳走）⇒ 变红。 */
+check("★ P6 输入框豁免：⌘K 在输入态不触发（§1.10）", () => {
+  /* 变异：⌘K 漏掉 `isTypingTarget` 豁免 ⇒ 打字时被劫持 ⇒ 变红。 */
   const app = readCode(APP_TSX);
   const hits = (app.match(/isTypingTarget\(event\.target\)/g) || []).length;
-  if (hits < 2) {
-    throw new Error(`输入框豁免只出现在 ${hits} 处 —— ⌘K 与 ⌘1..N 应各自豁免`);
+  if (hits < 1) {
+    throw new Error("⌘K 缺少输入框豁免");
   }
   if (!/tag === "INPUT" \|\| tag === "TEXTAREA" \|\| el\?\.isContentEditable === true/.test(app)) {
     throw new Error("输入框判据不完整（应含 INPUT / TEXTAREA / isContentEditable）");

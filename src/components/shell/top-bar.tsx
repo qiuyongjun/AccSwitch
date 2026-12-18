@@ -45,12 +45,10 @@ import { cn } from "@/lib/utils";
 export function TopBar({
   scope,
   statuses,
-  shortcutBindings,
   onSelectScope,
 }: {
   scope: Scope;
   statuses: ScopeStatusMap;
-  shortcutBindings: ReadonlyMap<Scope, number>;
   onSelectScope: (next: Scope) => void;
 }) {
   return (
@@ -61,12 +59,7 @@ export function TopBar({
         isMacOverlayTitleBar() && "pl-[76px]",
       )}
     >
-      <ScopeSelector
-        scope={scope}
-        statuses={statuses}
-        shortcutBindings={shortcutBindings}
-        onSelect={onSelectScope}
-      />
+      <ScopeSelector scope={scope} statuses={statuses} onSelect={onSelectScope} />
       <RunPill status={statuses[scope]} />
 
       <div className="flex-1" />

@@ -18,9 +18,6 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { demoModeEnabled, pagesDemoHostingEnabled } from "@/lib/demo-mode";
 import { useT } from "@/lib/i18n";
 import type { TranslationKey } from "@/locales/zh";
-import { planScopeShortcuts, scopeShortcutTarget } from "@/lib/scope-shortcuts";
-import { useVisibleScopes } from "@/lib/scope-visibility";
-import { useShortcutsEnabled } from "@/lib/shortcut-preference";
 import { AUTO_CHECK_UPDATE_INTERVAL_MS, currentSeenUpdateVersion, shouldAutoShowNotes, useAutoCheckUpdate } from "@/lib/update-preference";
 import { normalizeReleaseNotes } from "@/lib/release-notes";
 import { useScopeStatus } from "@/lib/use-scope-status";
@@ -66,7 +63,7 @@ const QoderApiServicePage = lazy(() => import("@/pages/QoderApiServicePage"));
 /* P0 收敛清单第 1 项：`Product` 的类型定义**已搬进注册表**，这里改为 import。
    （原来 App.tsx 里有一份局部 `type Product`，两处重复 —— 现在只剩一处。） */
 import { DESTINATION_CAPABILITY, type Destination, DESTINATIONS, destinationOfLegacyPath, hasCapability, platformDescriptor, type Product, platformOfPath } from "@/lib/platforms/registry";
-import { parseScope, type Scope, scopeOf, scopeParts, writeLastScope } from "@/lib/scope";
+import { parseScope, type Scope, scopeDestinationPath, scopeOf, scopeParts, writeLastScope } from "@/lib/scope";
 import { useCachedResource } from "@/lib/use-cached-resource";
 import { useScope } from "@/lib/use-scope";
 import { useTraeVariant } from "@/lib/use-trae-variant";
@@ -504,15 +501,6 @@ function Layout() {
      状态放在 `Layout`（而非 `App`）里，是为了处于 Router 上下文内。 */
   const [paletteOpen, setPaletteOpen] = useState(false);
 
-  /* P6：作用域快捷键规划。降级（>9 个作用域或用户关闭）⇒ 空绑定 ⇒ 序号提示同步消失。
-     P17：只用**可见**作用域 —— 隐藏的作用域不给 ⌘N（面板提示与全局键同源，不会漂移）。 */
-  const [shortcutsEnabled] = useShortcutsEnabled();
-  const visibleScopes = useVisibleScopes((s) => s.visibleScopes);
-  const shortcutPlan = useMemo(
-    () => planScopeShortcuts({ scopes: visibleScopes, enabled: shortcutsEnabled }),
-    [visibleScopes, shortcutsEnabled],
-  );
-
   /* P2：**侧栏由注册表生成** —— 平台之间只差 scope（§3.1「侧栏固定 5 项」）。
      改造前是两套硬编码的 `PRODUCT_NAV`（5:5），新增目的地要改两处。
      ⚠️ 路径由**当前作用域**拼出，所以切作用域时侧栏链接**跟着变**（URL 成为唯一真值）。
@@ -619,28 +607,6 @@ function Layout() {
     return destinationOfLegacyPath(location.pathname);
   }, [location.pathname]);
 
-  /** ⌘1..N / Ctrl+1..N：跳到绑定的作用域（**纯键盘加速器**，不新增任何控件，§1.5）。 */
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
-      if (!/^[1-9]$/.test(event.key)) return;
-      if (isTypingTarget(event.target)) return;
-      const index = Number(event.key);
-      let target: Scope | undefined;
-      for (const [scope, bound] of shortcutPlan.bindings) {
-        if (bound === index) {
-          target = scope;
-          break;
-        }
-      }
-      if (!target) return; // 未绑定（降级）⇒ 按下无反应（不提示、不导航）
-      event.preventDefault();
-      navigate(scopeShortcutTarget(target, currentDest));
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [shortcutPlan, currentDest, navigate]);
-
   /**
    * 切作用域（顶栏作用域菜单的唯一入口）：写「上次作用域」记忆 + 导航到
    * `/s/{scope}/{dest}`——**URL 仍是唯一真值**，记忆只决定下次冷启动落到哪。
@@ -648,7 +614,7 @@ function Layout() {
   function selectScope(next: Scope) {
     if (next === scope) return;
     writeLastScope(window.localStorage, next);
-    navigate(scopeShortcutTarget(next, currentDest));
+    navigate(scopeDestinationPath(next, currentDest));
   }
 
   /**
@@ -660,12 +626,7 @@ function Layout() {
   return (
     <div className="flex h-screen min-h-0 flex-col overflow-hidden bg-background">
       {/* ══ 顶部应用栏（L0/L1）：作用域 + 运行态 + 主题 + 应用设置 ══ */}
-      <TopBar
-        scope={scope}
-        statuses={statuses}
-        shortcutBindings={shortcutPlan.bindings}
-        onSelectScope={selectScope}
-      />
+      <TopBar scope={scope} statuses={statuses} onSelectScope={selectScope} />
 
       <div className="flex min-h-0 flex-1">
         {/* ══ 侧栏（L2 目的地）：导航 + 底部品牌/版本行。不随产品换血（§3.2） ══ */}

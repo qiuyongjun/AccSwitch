@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
-import { ArrowUpCircle, ExternalLink, Loader2, RefreshCw, Save } from "lucide-react";
+import { ArrowUpCircle, ChevronDown, ExternalLink, Loader2, RefreshCw, Save } from "lucide-react";
 import { toast } from "sonner";
 
 import { DemoAction } from "@/components/demo-action";
@@ -9,6 +9,11 @@ import { SettingsFieldRow, SettingsGroup, SettingsRow } from "@/components/setti
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { CardContent } from "@/components/ui/card";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
@@ -18,9 +23,7 @@ import * as api from "@/lib/api";
 import { isLocale, setLocale, useLocale, useT } from "@/lib/i18n";
 import { normalizeReleaseNotes } from "@/lib/release-notes";
 import { SCOPES, scopeOf, scopeParts, type Scope } from "@/lib/scope";
-import { planScopeShortcuts, SCOPE_SHORTCUT_LIMIT } from "@/lib/scope-shortcuts";
 import { useVisibleScopes } from "@/lib/scope-visibility";
-import { useShortcutsEnabled } from "@/lib/shortcut-preference";
 import { getThemePreference, setThemePreference, type ThemePreference } from "@/lib/theme";
 import { useAutoCheckUpdate } from "@/lib/update-preference";
 import type { GithubConfig, UpdateInfo } from "@/lib/types";
@@ -31,9 +34,9 @@ import { cn } from "@/lib/utils";
 import { useAccountsStore } from "@/stores/accounts";
 
 /**
- * **应用级设置**的唯一实现：语言 / 外观（主题）/ 开机自启 / 自动更新。
+ * **应用级设置**的唯一实现：界面（语言 + 主题）/ 启动与托盘 / 作用域显示 / 自动更新。
  *
- * ## 为什么这四块可以跨产品共用
+ * ## 为什么这些块可以跨产品共用
  *
  * 它们改的是**本应用**的状态 —— 界面语言、主题偏好、系统登录项、GitHub 更新源，
  * 读的也是**本应用**的版本号（`update::APP_VERSION`），与 WorkBuddy / Trae 两条
@@ -458,9 +461,19 @@ function StartupCard({ variant }: { variant: AppSettingsVariant }) {
   );
 }
 
-/** 外观：主题选择（持久化到 localStorage）。 */
-function AppearanceCard({ variant }: { variant: AppSettingsVariant }) {
+/**
+ * 界面：语言与主题选择。
+ *
+ * 两者**同一个归宿**（localStorage，设备级、不上传、不入后端配置）：都是
+ * 「这台机器上这个人怎么看界面」的偏好，没有跨设备同步的诉求。做成后端配置反而会
+ * 让 webui 与桌面端两条通道都要各加一组命令与登记点（见 §二「两条通道形状一致」）。
+ *
+ * 语言选项的文案是**自名的**（`简体中文` / `English`）：语言菜单用目标语言写自己的名字，
+ * 是通行做法 —— 当前界面语言看不懂时，用户仍能认出自己要去哪一项。
+ */
+function InterfaceCard({ variant }: { variant: AppSettingsVariant }) {
   const t = useT();
+  const locale = useLocale();
   const [theme, setTheme] = useState<ThemePreference>(getThemePreference);
 
   function onThemeChange(value: string) {
@@ -471,11 +484,37 @@ function AppearanceCard({ variant }: { variant: AppSettingsVariant }) {
 
   return (
     <SettingsGroup
-      id="settings-appearance"
-      title={t("appSettings.appearance.title")}
+      id="settings-interface"
+      title={t("appSettings.interface.title")}
       variant={variant}
     >
       <GroupBody variant={variant}>
+        <SettingsFieldRow
+          label={t("appSettings.language.label")}
+          description={t("appSettings.language.description")}
+          htmlFor="appearance-language"
+        >
+          <Select
+            value={locale}
+            onValueChange={(value) => {
+              if (isLocale(value)) setLocale(value);
+            }}
+          >
+            <SelectTrigger
+              id="appearance-language"
+              size="sm"
+              className="w-full sm:w-40"
+              aria-label={t("appSettings.language.label")}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="zh">{t("appSettings.language.zh")}</SelectItem>
+              <SelectItem value="en">{t("appSettings.language.en")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </SettingsFieldRow>
+
         <SettingsFieldRow
           className="border-b-0"
           label={t("appSettings.appearance.theme.label")}
@@ -504,116 +543,6 @@ function AppearanceCard({ variant }: { variant: AppSettingsVariant }) {
 }
 
 /**
- * 语言：界面语言选择。
- *
- * 与主题**同一个归宿**（localStorage，设备级、不上传、不入后端配置）：两者都是
- * 「这台机器上这个人怎么看界面」的偏好，没有跨设备同步的诉求。做成后端配置反而会
- * 让 webui 与桌面端两条通道都要各加一组命令与登记点（见 §二「两条通道形状一致」）。
- *
- * 两个选项的文案是**自名的**（`简体中文` / `English`）：语言菜单用目标语言写自己的名字，
- * 是通行做法 —— 当前界面语言看不懂时，用户仍能认出自己要去哪一项。
- */
-function LanguageCard({ variant }: { variant: AppSettingsVariant }) {
-  const t = useT();
-  const locale = useLocale();
-
-  return (
-    <SettingsGroup
-      id="settings-language"
-      title={t("appSettings.language.title")}
-      variant={variant}
-    >
-      <GroupBody variant={variant}>
-        <SettingsFieldRow
-          className="border-b-0"
-          label={t("appSettings.language.label")}
-          description={t("appSettings.language.description")}
-          htmlFor="appearance-language"
-        >
-          <Select
-            value={locale}
-            onValueChange={(value) => {
-              if (isLocale(value)) setLocale(value);
-            }}
-          >
-            <SelectTrigger
-              id="appearance-language"
-              size="sm"
-              className="w-full sm:w-40"
-              aria-label={t("appSettings.language.label")}
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="zh">{t("appSettings.language.zh")}</SelectItem>
-              <SelectItem value="en">{t("appSettings.language.en")}</SelectItem>
-            </SelectContent>
-          </Select>
-        </SettingsFieldRow>
-      </GroupBody>
-    </SettingsGroup>
-  );
-}
-
-/**
- * 键盘快捷键（P6 §3.1）：作用域快捷键「可关闭」开关。
- *
- * ## 为什么降级时**不显示开关**
- *
- * 快捷键在「作用域 > 9 个」时降级为不绑定（`planScopeShortcuts`）。此时**没有可开启之物**
- * —— 再摆一个开关就是假控件（§1.7）。因此 `reason === "too-many"` 时改为一句说明，
- * 与快捷键的真实绑定状态**同源**（都读 `planScopeShortcuts` 的结果）。
- *
- * ## 为什么这是**应用级**设置
- *
- * 数字快捷键作用于整个应用的全局键（不区分 WorkBuddy / Trae），与主题 / 语言同类，
- * 因此放在共享的 `AppSettingsGroups` 里，两个产品分区走同一份实现。
- */
-function ShortcutsCard({ variant }: { variant: AppSettingsVariant }) {
-  const t = useT();
-  const [enabled, setEnabled] = useShortcutsEnabled();
-  const visibleScopes = useVisibleScopes((s) => s.visibleScopes);
-  const plan = useMemo(
-    () => planScopeShortcuts({ scopes: visibleScopes, enabled }),
-    [visibleScopes, enabled],
-  );
-  const isMac = typeof navigator !== "undefined" && navigator.userAgent.includes("Macintosh");
-  const label = t("shortcuts.settings.label");
-  // 降级（作用域超过上限）⇒ 无可开启之物，不显示开关。
-  const degradedByCount = plan.reason === "too-many";
-
-  return (
-    <SettingsGroup id="settings-shortcuts" title={t("shortcuts.settings.title")} variant={variant}>
-      <GroupBody variant={variant}>
-        <SettingsFieldRow
-          className="border-b-0"
-          label={label}
-          description={
-            degradedByCount
-              ? t("shortcuts.settings.degraded", { limit: SCOPE_SHORTCUT_LIMIT })
-              : t("shortcuts.settings.description", {
-                  mod: isMac ? "⌘" : "Ctrl",
-                  n: plan.bindings.size,
-                })
-          }
-          htmlFor="shortcuts-enabled"
-          operational
-        >
-          {degradedByCount ? null : (
-            <Switch
-              id="shortcuts-enabled"
-              checked={enabled}
-              onCheckedChange={(value) => setEnabled(value)}
-              aria-label={label}
-            />
-          )}
-        </SettingsFieldRow>
-      </GroupBody>
-    </SettingsGroup>
-  );
-}
-
-/**
  * 作用域可见性设置 —— **白名单**模型（存可见的作用域）。
  *
  * ## 为什么是应用级设置
@@ -624,7 +553,7 @@ function ShortcutsCard({ variant }: { variant: AppSettingsVariant }) {
  * ## 约束规则（★ 禁用判据必须**方向敏感**，issue #85）
  *
  * - 至少保留 1 个可见：**只有「已可见且是最后一个可见项」**才禁用（关了就空了）；
- * - 当前作用域可见时不可隐藏 —— 它是顶栏选择器与全局键的锚点。
+ * - 当前作用域可见时不可隐藏 —— 它是顶栏选择器的锚点。
  *
  * ## ★★ 为什么禁用判据不能与方向无关（issue #85 真因）
  *
@@ -645,6 +574,8 @@ function ScopeVisibilityCard() {
   const currentScope = scopeOf(product, region);
   const visibleScopes = useVisibleScopes((s) => s.visibleScopes);
   const setVisibleScopes = useVisibleScopes((s) => s.setVisibleScopes);
+  /** 6 个开关默认收起：首屏只显示摘要，需要裁剪作用域时再展开。 */
+  const [open, setOpen] = useState(false);
 
   function toggleScope(scope: Scope) {
     const isCurrentlyVisible = visibleScopes.includes(scope);
@@ -661,63 +592,79 @@ function ScopeVisibilityCard() {
   return (
     <SettingsGroup id="settings-scope-visibility" title={t("appSettings.scopeVisibility.groupTitle")}>
       <CardContent className="space-y-0 p-0">
-        {SCOPES.map((scope) => {
-          const { product: scopeProduct } = scopeParts(scope);
-          const isVisible = visibleScopes.includes(scope);
-          // ★ 方向敏感（issue #85）：只在「关掉它会破坏约束」时禁用。
-          //   - 已可见且是最后一个可见项 ⇒ 不能再关（否则可见集合为空）；
-          //   - 当前作用域**已可见** ⇒ 不可隐藏（顶栏选择器 / 全局键的锚点）。
-          //   未勾选项**一律可点** —— 这正是旧实现缺的那一半，它让关到只剩 1 个之后
-          //   其余 5 个永远打不开。当前作用域若已被隐藏，也必须允许点回来。
-          const disabled = isVisible && (visibleScopes.length === 1 || scope === currentScope);
+        <Collapsible open={open} onOpenChange={setOpen}>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+            <span className="text-xs tabular-nums text-muted-foreground">
+              {t("appSettings.scopeVisibility.summary", {
+                visible: visibleScopes.length,
+                total: SCOPES.length,
+              })}
+            </span>
+            <CollapsibleTrigger className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.04] hover:text-foreground">
+              {open
+                ? t("appSettings.scopeVisibility.collapse")
+                : t("appSettings.scopeVisibility.customize")}
+              <ChevronDown className={cn("size-3.5 transition-transform", open && "rotate-180")} />
+            </CollapsibleTrigger>
+          </div>
+          <CollapsibleContent className="border-t border-border/60">
+            {SCOPES.map((scope) => {
+              const { product: scopeProduct } = scopeParts(scope);
+              const isVisible = visibleScopes.includes(scope);
+              // ★ 方向敏感（issue #85）：只在「关掉它会破坏约束」时禁用。
+              //   - 已可见且是最后一个可见项 ⇒ 不能再关（否则可见集合为空）；
+              //   - 当前作用域**已可见** ⇒ 不可隐藏（顶栏选择器的锚点）。
+              //   未勾选项**一律可点** —— 这正是旧实现缺的那一半，它让关到只剩 1 个之后
+              //   其余 5 个永远打不开。当前作用域若已被隐藏，也必须允许点回来。
+              const disabled = isVisible && (visibleScopes.length === 1 || scope === currentScope);
 
-          return (
-            <SettingsFieldRow
-              key={scope}
-              label={
-                <div className="flex items-center gap-2">
-                  <ScopeMark product={scopeProduct} size={14} className="shrink-0" />
-                  <span>{scopeLabel(t, scope)}</span>
-                </div>
-              }
-              operational
-              htmlFor={`scope-visible-${scope}`}
-            >
-              <Switch
-                id={`scope-visible-${scope}`}
-                checked={isVisible}
-                disabled={disabled}
-                onCheckedChange={() => toggleScope(scope)}
-                aria-label={t("appSettings.scopeVisibility.toggleAria", { scope })}
-              />
-            </SettingsFieldRow>
-          );
-        })}
+              return (
+                <SettingsFieldRow
+                  key={scope}
+                  label={
+                    <div className="flex items-center gap-2">
+                      <ScopeMark product={scopeProduct} size={14} className="shrink-0" />
+                      <span>{scopeLabel(t, scope)}</span>
+                    </div>
+                  }
+                  operational
+                  htmlFor={`scope-visible-${scope}`}
+                >
+                  <Switch
+                    id={`scope-visible-${scope}`}
+                    checked={isVisible}
+                    disabled={disabled}
+                    onCheckedChange={() => toggleScope(scope)}
+                    aria-label={t("appSettings.scopeVisibility.toggleAria", { scope })}
+                  />
+                </SettingsFieldRow>
+              );
+            })}
 
-        {/* 全局提示 */}
-        <p className="border-t border-border/60 px-4 py-3 text-xs text-muted-foreground">
-          {t("appSettings.scopeVisibility.hint")}
-        </p>
+            {/* 全局提示 */}
+            <p className="border-t border-border/60 px-4 py-3 text-xs text-muted-foreground">
+              {t("appSettings.scopeVisibility.hint")}
+            </p>
+          </CollapsibleContent>
+        </Collapsible>
       </CardContent>
     </SettingsGroup>
   );
 }
 
 /**
- * 六个应用级设置块，**门禁与原先设置页逐条对齐**。
+ * 四个应用级设置块，**门禁与原先设置页逐条对齐**。
  *
  * 门禁必须留在这里而不是交给调用方：本模块现在由顶栏 ⚙「应用设置」抽屉里的
  * 「通用设置」弹框渲染（`global-settings-dialogs.tsx`）。把判断写在调用方会让
  * 后续新增出口各写一遍 —— 这正是当初 `settings-primitives` 出现漂移的同一种病。
  *
- * 顺序把**语言放在最前**：它改的是其余所有文案的语言，用户在找「设置」时最可能先要它。
+ * 顺序把**界面放在最前**：语言改的是其余所有文案的语言，用户在找「设置」时最可能先要它。
  */
 export function AppSettingsGroups({ variant = "card" }: { variant?: AppSettingsVariant } = {}) {
   return (
     <>
-      <LanguageCard variant={variant} />
-      <AppearanceCard variant={variant} />
-      <ShortcutsCard variant={variant} />
+      <InterfaceCard variant={variant} />
       {api.isDesktop() || api.isDemoMode() ? <StartupCard variant={variant} /> : null}
       <ScopeVisibilityCard />
       {api.isWebui() && !api.isDemoMode() ? null : <UpdateCard variant={variant} />}

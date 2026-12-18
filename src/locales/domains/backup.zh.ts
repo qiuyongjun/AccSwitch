@@ -13,8 +13,13 @@
 export const zh = {
   // ---- 导出 ----
   "backup.export.title": "导出备份",
-  "backup.export.intro":
-    "一次覆盖全部作用域。默认不含凭据 —— 文件里不会出现任何 token 字段。",
+  "backup.export.intro": "按作用域导出账号、配置与网关，默认全选。",
+  "backup.export.range.label": "导出范围",
+  "backup.export.range.all": "全部作用域 · 账号 / 配置 / 网关",
+  "backup.export.range.custom": "已选 {scopes} 个作用域 · {parts} 个分区",
+  "backup.export.range.none": "未选择任何分区",
+  "backup.export.range.customize": "自定义范围",
+  "backup.export.range.collapse": "收起",
   "backup.export.scopeAria": "全选 {scope}",
   "backup.export.partAria": "{scope} 的{part}",
   "backup.export.part.accounts": "账号",
@@ -31,8 +36,6 @@ export const zh = {
   "backup.export.credsConfirmCancel": "取消",
   "backup.export.estimate":
     "预计 ~{size} KB · {accounts} 个账号 · {scopes} 个作用域 · {parts} 个分区",
-  "backup.export.credentialsOn": "含凭据",
-  "backup.export.credentialsOff": "不含凭据",
   "backup.export.button": "导出为文件…",
   "backup.export.buttonCreds": "导出（含凭据）…",
   "backup.export.emptyHint": "至少勾选一个分区才能导出",
@@ -88,7 +91,7 @@ export const zh = {
   "backup.auto.kind.other": "其他",
   "backup.auto.restore": "从此备份恢复",
   "backup.auto.restoreTitle": "从备份恢复？",
-  "backup.auto.restoreBody": "恢复会覆盖当前数据。导入前会自动快照，可再次回退。",
+  "backup.auto.restoreBody": "恢复会覆盖当前数据。恢复前会自动快照，可再次回退。",
   "backup.auto.restoreOk": "恢复",
   "backup.auto.restoreCancel": "取消",
   "backup.auto.saved": "自动备份设置已保存",

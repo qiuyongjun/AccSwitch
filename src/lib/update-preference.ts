@@ -11,9 +11,8 @@
  * ## 为什么是一个外部 store（而不是 `AppFooter` 自己 `useState`）
  *
  * 这个偏好有**两个消费者**：抽屉里的开关（勾选态）与 `AppFooter` 的轮询（决定开不开）。
- * 各自 `useState` 会出现「设置里关了、轮询还在跑」—— 与 `shortcut-preference.ts`
- * 同一种病（那边是「关掉后全局键不失效」）。因此收敛成一个模块级 store +
- * `useSyncExternalStore`（与 `lib/i18n.ts` / `lib/theme.ts` / `lib/shortcut-preference.ts` 同构）。
+ * 各自 `useState` 会出现「设置里关了、轮询还在跑」。因此收敛成一个模块级 store +
+ * `useSyncExternalStore`（与 `lib/i18n.ts` / `lib/theme.ts` 同构）。
  *
  * ## 默认「开」
  *
@@ -98,7 +97,7 @@ export function setAutoCheckUpdate(enabled: boolean): void {
  * 订阅偏好。返回 `[enabled, setEnabled]`。
  *
  * 服务端快照（`getServerSnapshot`）固定 `true`：本应用是纯客户端，此分支不会被用到，
- * 但给出确定值可避免水合不一致（与 `useShortcutsEnabled` 同）。
+ * 但给出确定值可避免水合不一致。
  */
 export function useAutoCheckUpdate(): [boolean, (value: boolean) => void] {
   const enabled = useSyncExternalStore(subscribe, snapshot, () => true);

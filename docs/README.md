@@ -63,7 +63,7 @@
 | [`P4-MIGRATION-ARCH.md`](specs/P4-MIGRATION-ARCH.md) | 跨作用域迁移向导（三步抽屉） |
 | [`P4-TOOLBAR-ARCH.md`](specs/P4-TOOLBAR-ARCH.md) | 搜索 / 排序 / 分组 / 卡片·表格视图 |
 | [`P5-ARCH.md`](specs/P5-ARCH.md) | 后端收敛：`ProductSpec` + 命令面参数化 + 网关宿主泛化 |
-| [`P6-ARCH.md`](specs/P6-ARCH.md) | 加速器：⌘K 命令面板 / 动态快捷键 / 撤销 toast / 首次引导 |
+| [`P6-ARCH.md`](specs/P6-ARCH.md) | 加速器：⌘K 命令面板 / 撤销 toast / 首次引导（作用域快捷键已移除） |
 | [`P7-ARCH.md`](specs/P7-ARCH.md) | 全局备份与恢复（envelope 契约） |
 | [`P8-ARCH.md`](specs/P8-ARCH.md) | 会话工作台（树 / 关联图 / 状态筛选） |
 | [`P9-ARCH.md`](specs/P9-ARCH.md) | 桌面悬浮窗（独立窗口 + 托盘 + 只读订阅）—— **已下线 2026-11-24，仅存档** |

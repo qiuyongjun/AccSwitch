@@ -84,12 +84,6 @@ export const zh = {
   "palette.action.addAccount": "新增账号",
   "palette.action.openDataDir": "打开数据目录",
 
-  // ---- 键盘快捷键设置（P6 §3.1）----
-  "shortcuts.settings.title": "键盘快捷键",
-  "shortcuts.settings.label": "启用作用域快捷键",
-  "shortcuts.settings.description": "用 {mod} + 1…{n} 直接切换到对应作用域。",
-  "shortcuts.settings.degraded": "当前作用域超过 {limit} 个，已停用数字快捷键。",
-
   // ---- 首次引导（P6 §1.5）----
   "firstRun.title": "快速上手",
   "firstRun.subtitle": "按四步完成账号接入与日常使用",
@@ -116,11 +110,14 @@ export const zh = {
   // ---- 应用级设置（顶栏 ⚙「应用设置」抽屉的全局入口 + 对应弹框）----
   "appSettings.drawer.global": "全局设置",
   "appSettings.global.general": "通用设置",
-  "appSettings.global.generalDesc": "语言、外观、快捷键、启动与更新",
+  "appSettings.global.generalDesc": "界面、启动与更新",
   "appSettings.global.backup": "备份与恢复",
-  "appSettings.global.backupDesc": "导出、导入与自动备份",
+  "appSettings.global.backupDesc": "备份、云同步与缓存清理",
+  "appSettings.global.backupTab.backup": "备份与恢复",
+  "appSettings.global.backupTab.sync": "云同步",
+  "appSettings.global.backupTab.cache": "清除缓存",
 
-  "appSettings.appearance.title": "外观",
+  "appSettings.interface.title": "界面",
   "appSettings.appearance.theme.label": "主题",
   "appSettings.appearance.theme.description": "选择浅色、深色，或跟随系统外观自动切换",
   "appSettings.appearance.theme.aria": "主题",
@@ -128,7 +125,6 @@ export const zh = {
   "appSettings.theme.light": "浅色",
   "appSettings.theme.dark": "深色",
 
-  "appSettings.language.title": "语言",
   "appSettings.language.label": "界面语言",
   "appSettings.language.description": "切换后立即生效；偏好保存在本机，不上传。",
   "appSettings.language.zh": "简体中文",
@@ -418,8 +414,11 @@ export const zh = {
 
   // ---- 作用域可见性设置（app-settings.tsx）----
   "appSettings.scopeVisibility.groupTitle": "作用域显示",
+  "appSettings.scopeVisibility.summary": "已显示 {visible} / {total} 个作用域",
+  "appSettings.scopeVisibility.customize": "管理作用域",
+  "appSettings.scopeVisibility.collapse": "收起",
   "appSettings.scopeVisibility.toggleAria": "{scope} 可见性开关",
-  "appSettings.scopeVisibility.hint": "隐藏的作用域不再出现在顶栏菜单与快捷键中；URL 直达仍可达。",
+  "appSettings.scopeVisibility.hint": "隐藏的作用域不再出现在顶栏菜单中；URL 直达仍可达。",
   "appSettings.scopeVisibility.onlyOneLeft": "只剩一个作用域可见——不能再隐藏更多",
 
   // ---- 通用兜底 ----

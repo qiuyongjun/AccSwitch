@@ -30,6 +30,8 @@ import type { Region } from "./types";
 import {
   type Product,
   type PlatformSlug,
+  DESTINATIONS,
+  type Destination,
   PLATFORM_SLUG,
   SLUG_TO_PRODUCT,
   platformOfPath,
@@ -96,6 +98,22 @@ export function scopeParts(scope: Scope): ScopeParts {
     product: SLUG_TO_PRODUCT[scope.slice(0, i) as PlatformSlug],
     region: scope.slice(i + 1) as Region,
   };
+}
+
+/**
+ * 作用域目标路径：`/s/{scope}/{dest}`。
+ *
+ * 当前目的地缺失或非法（旧路由、根路径）⇒ 回落 `accounts` —— 切作用域时保住
+ * 当前页面的目的地；没有对应新路由时落到账号页，而不是拼出一个不存在的路径。
+ */
+export function scopeDestinationPath(
+  scope: Scope,
+  currentDest: string | null | undefined,
+): string {
+  const dest = (DESTINATIONS as readonly string[]).includes(currentDest ?? "")
+    ? (currentDest as Destination)
+    : "accounts";
+  return `/s/${scope}/${dest}`;
 }
 
 /**

@@ -57,8 +57,6 @@ export interface PaletteItem {
   title: string;
   /** 已 i18n 的副标题（可空）。 */
   subtitle?: string;
-  /** 快捷键提示（如 `"⌘3"`）；**未绑定 / 降级时为 `undefined`**（§3.4 规则 1）。 */
-  shortcutHint?: string;
   /** 已归一的搜索文本（复用 `accountSearchText` 的归一规则）。 */
   searchText: string;
   /** 执行该行（导航 / 动作）。 */
@@ -103,8 +101,6 @@ export interface PaletteContext {
   t: Translate;
   currentScope: Scope;
   scopes: readonly Scope[];
-  /** 作用域 → 快捷键序号；降级时为空 Map（序号提示据此渲染）。 */
-  scopeShortcutIndex: ReadonlyMap<Scope, number>;
   accounts: readonly PaletteAccount[];
   destinations: readonly Destination[];
   navigate: (to: string) => void;
@@ -179,11 +175,9 @@ function accountTitle(account: PaletteAccount): string {
 /**
  * 组装四组条目。**纯函数**：不导航、不取数，`run` 只是闭包（调用方执行）。
  *
- * 三条硬约束落在实现里：
- * 1. **绑定与序号提示同源**（§3.4 规则 1）：`shortcutHint` 只在 `scopeShortcutIndex`
- *    命中时产生 —— 降级（空 Map）时序号提示**自动消失**，绝不出现「显示了 ⌘3、按了没反应」；
- * 2. **空组不渲染**（§1.7）：无账号 ⇒ 不产账号条目；调用方按 `group` 分组后空组自然消失；
- * 3. **动作走扩展点**：`ctx.actions`（含 P6 基础动作 + P7 注册动作），`enabled` 为假则不产条目。
+ * 两条硬约束落在实现里：
+ * 1. **空组不渲染**（§1.7）：无账号 ⇒ 不产账号条目；调用方按 `group` 分组后空组自然消失；
+ * 2. **动作走扩展点**：`ctx.actions`（含 P6 基础动作 + P7 注册动作），`enabled` 为假则不产条目。
  */
 export function buildPaletteItems(ctx: PaletteContext): PaletteItem[] {
   const items: PaletteItem[] = [];
@@ -202,15 +196,12 @@ export function buildPaletteItems(ctx: PaletteContext): PaletteItem[] {
 
   // ── 作用域组：全部作用域（含各自登录态摘要的位置留给调用方）────────
   for (const scope of ctx.scopes) {
-    const index = ctx.scopeShortcutIndex.get(scope);
     const title = scopeLabel(scope, ctx.t);
     items.push({
       id: `scope:${scope}`,
       group: "scope",
       title,
       subtitle: scope === ctx.currentScope ? ctx.t("palette.scope.current") : undefined,
-      // ★ 只有绑定存在时才给提示（降级时 index 为 undefined ⇒ 无提示）。
-      shortcutHint: typeof index === "number" ? `⌘${index}` : undefined,
       searchText: accountSearchText({ name: title, group: scope }),
       run: () => ctx.navigate(`/s/${scope}/accounts`),
     });

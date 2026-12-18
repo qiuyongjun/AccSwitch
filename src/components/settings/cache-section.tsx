@@ -14,10 +14,9 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, HardDrive, Loader2, RefreshCw, Trash2 } from "lucide-react";
+import { HardDrive, Loader2, RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { CardContent } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -221,10 +220,6 @@ export function CacheSection() {
               </div>
             ))}
           </div>
-          <Alert variant="destructive">
-            <AlertTriangle />
-            <AlertDescription>{t("cache.confirmBody", { size: formatBytes(selectedBytes) })}</AlertDescription>
-          </Alert>
           <DialogFooter>
             <Button variant="outline" onClick={() => setConfirmOpen(false)} disabled={clearing}>
               {t("cache.confirmCancel")}

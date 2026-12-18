@@ -1,8 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import { parseScope, scopeOf, scopeParts } from "@/lib/scope";
-import { scopeShortcutTarget } from "@/lib/scope-shortcuts";
+import { parseScope, scopeDestinationPath, scopeOf, scopeParts } from "@/lib/scope";
 import type { TraeRegionId } from "@/lib/trae-types";
 
 /** 承载**区域**的 URL 查询参数名。 */
@@ -74,7 +73,7 @@ export function useTraeVariant(): [TraeRegionId, (next: TraeRegionId) => void] {
       // ① 路径形态：改作用域段，保住当前目的地（不再写 `?line=`，避免第二真值）。
       if (pathRegion !== null) {
         if (next === pathRegion) return;
-        navigate(scopeShortcutTarget(scopeOf("trae", next), destOfPath(location.pathname) ?? "accounts"), {
+        navigate(scopeDestinationPath(scopeOf("trae", next), destOfPath(location.pathname) ?? "accounts"), {
           replace: true,
         });
         return;

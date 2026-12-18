@@ -91,12 +91,6 @@ export const en = {
   "palette.action.addAccount": "Add account",
   "palette.action.openDataDir": "Open data folder",
 
-  // ---- Keyboard shortcuts settings (P6 §3.1) ----
-  "shortcuts.settings.title": "Keyboard shortcuts",
-  "shortcuts.settings.label": "Enable scope shortcuts",
-  "shortcuts.settings.description": "Use {mod} + 1…{n} to switch directly to a scope.",
-  "shortcuts.settings.degraded": "More than {limit} scopes are available, so number shortcuts are disabled.",
-
   // ---- First-run hint (P6 §1.5) ----
   "firstRun.title": "Quick start",
   "firstRun.subtitle": "Four steps to add accounts and start using them",
@@ -123,11 +117,14 @@ export const en = {
   // ---- App-level settings (global entries in the top-bar gear drawer + their dialogs) ----
   "appSettings.drawer.global": "Global settings",
   "appSettings.global.general": "General settings",
-  "appSettings.global.generalDesc": "Language, appearance, shortcuts, startup and updates",
+  "appSettings.global.generalDesc": "Interface, startup and updates",
   "appSettings.global.backup": "Backup & restore",
-  "appSettings.global.backupDesc": "Export, import and automatic backups",
+  "appSettings.global.backupDesc": "Backup, cloud sync and cache cleanup",
+  "appSettings.global.backupTab.backup": "Backup & restore",
+  "appSettings.global.backupTab.sync": "Cloud sync",
+  "appSettings.global.backupTab.cache": "Clear cache",
 
-  "appSettings.appearance.title": "Appearance",
+  "appSettings.interface.title": "Interface",
   "appSettings.appearance.theme.label": "Theme",
   "appSettings.appearance.theme.description":
     "Use light, dark, or follow the system appearance",
@@ -136,7 +133,6 @@ export const en = {
   "appSettings.theme.light": "Light",
   "appSettings.theme.dark": "Dark",
 
-  "appSettings.language.title": "Language",
   "appSettings.language.label": "Interface language",
   "appSettings.language.description":
     "Applies immediately; the preference is stored on this device only.",
@@ -412,8 +408,11 @@ export const en = {
 
   // ---- Scope visibility (app-settings.tsx) ----
   "appSettings.scopeVisibility.groupTitle": "Scope Visibility",
+  "appSettings.scopeVisibility.summary": "{visible} of {total} scopes shown",
+  "appSettings.scopeVisibility.customize": "Manage scopes",
+  "appSettings.scopeVisibility.collapse": "Collapse",
   "appSettings.scopeVisibility.toggleAria": "Toggle visibility for {scope}",
-  "appSettings.scopeVisibility.hint": "Hidden scopes disappear from the top bar and shortcuts; direct URLs remain accessible.",
+  "appSettings.scopeVisibility.hint": "Hidden scopes disappear from the top bar; direct URLs remain accessible.",
   "appSettings.scopeVisibility.onlyOneLeft": "Only one scope left visible — cannot hide more",
 
   // ---- Shared fallbacks ----

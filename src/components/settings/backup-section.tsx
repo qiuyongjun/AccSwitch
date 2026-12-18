@@ -30,6 +30,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ChevronDown,
   Download,
   HardDriveDownload,
   Loader2,
@@ -43,6 +44,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CardContent } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import {
   Dialog,
   DialogContent,
@@ -68,6 +74,8 @@ import {
   estimateBackup,
   hasAnySelection,
   scopeCheckState,
+  selectedPartCount,
+  selectedScopeCount,
   selectionFingerprint,
   selectionStateFingerprint,
   type BackupPart,
@@ -84,6 +92,7 @@ import { useT } from "@/lib/i18n";
 import { refreshCachesAfterImport } from "@/lib/refresh-after-import";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { SCOPES, type Scope } from "@/lib/scope";
+import { cn } from "@/lib/utils";
 import type { AutoBackupEntry, ImportPreviewScopeRow } from "@/lib/types";
 import { useBackupStore } from "@/stores/backup";
 import type { TranslationKey } from "@/locales/zh";
@@ -210,6 +219,8 @@ export function BackupSection() {
   const [savingConfig, setSavingConfig] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [restoreTarget, setRestoreTarget] = useState<AutoBackupEntry | null>(null);
+  /** 导出范围矩阵默认收起（默认全选，绝大多数用户不需要逐分区裁剪）。 */
+  const [rangeOpen, setRangeOpen] = useState(false);
 
   /** 自动备份空态「刷新」按钮的进行中态（该块转 Skeleton 由 `autoLoading` 承担）。 */
   const { busy: autoRefreshBusy, run: runAutoRefresh } = useRefreshAction();
@@ -348,6 +359,15 @@ export function BackupSection() {
 
   const estimate = estimateBackup(selection, creds, stats);
   const canExport = hasAnySelection(selection);
+  const pickedScopes = selectedScopeCount(selection);
+  const pickedParts = selectedPartCount(selection);
+  const allSelected =
+    pickedScopes === SCOPES.length && pickedParts === SCOPES.length * BACKUP_PARTS.length;
+  const rangeSummary = !canExport
+    ? t("backup.export.range.none")
+    : allSelected
+      ? t("backup.export.range.all")
+      : t("backup.export.range.custom", { scopes: pickedScopes, parts: pickedParts });
 
   /* ---- 导出 ---- */
   async function doExport() {
@@ -621,66 +641,83 @@ export function BackupSection() {
             </div>
           )}
 
-          {statsLoading ? (
-            <div className="space-y-2 px-4 py-3">
-              <Skeleton className="h-9 w-full" />
-              <Skeleton className="h-9 w-full" />
-              <Skeleton className="h-9 w-full" />
-              <Skeleton className="h-9 w-full" />
+          {/* 导出范围默认收起为一行摘要（默认全选 D14）；需要逐作用域 / 分区裁剪时再展开。 */}
+          <Collapsible open={rangeOpen} onOpenChange={setRangeOpen}>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="text-[13px] font-medium">{t("backup.export.range.label")}</span>
+                <span className="text-xs tabular-nums text-muted-foreground">{rangeSummary}</span>
+              </div>
+              <CollapsibleTrigger className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.04] hover:text-foreground">
+                {rangeOpen ? t("backup.export.range.collapse") : t("backup.export.range.customize")}
+                <ChevronDown
+                  className={cn("size-3.5 transition-transform", rangeOpen && "rotate-180")}
+                />
+              </CollapsibleTrigger>
             </div>
-          ) : (
-            <div className="divide-y divide-border/50">
-              {SCOPES.map((scope: Scope) => {
-                const tri = scopeCheckState(selection, scope);
-                const parts = selection[scope];
-                const stat = stats[scope];
-                const label = backupScopeLabel(scope, t);
-                return (
-                  <div
-                    key={scope}
-                    className="flex flex-col gap-2 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between"
-                  >
-                    <label className="flex min-w-0 cursor-pointer items-center gap-2.5">
-                      <Checkbox
-                        checked={tri === "all" ? true : tri === "mixed" ? "indeterminate" : false}
-                        onCheckedChange={() => toggleScope(scope)}
-                        aria-checked={tri === "all" ? true : tri === "mixed" ? "mixed" : false}
-                        aria-label={t("backup.export.scopeAria", { scope: label })}
-                      />
-                      <span className="min-w-0 truncate text-[13px] font-medium">{label}</span>
-                    </label>
+            <CollapsibleContent className="border-t border-border/60">
+              {statsLoading ? (
+                <div className="space-y-2 px-4 py-3">
+                  <Skeleton className="h-9 w-full" />
+                  <Skeleton className="h-9 w-full" />
+                  <Skeleton className="h-9 w-full" />
+                  <Skeleton className="h-9 w-full" />
+                </div>
+              ) : (
+                <div className="divide-y divide-border/50">
+                  {SCOPES.map((scope: Scope) => {
+                    const tri = scopeCheckState(selection, scope);
+                    const parts = selection[scope];
+                    const stat = stats[scope];
+                    const label = backupScopeLabel(scope, t);
+                    return (
+                      <div
+                        key={scope}
+                        className="flex flex-col gap-2 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <label className="flex min-w-0 cursor-pointer items-center gap-2.5">
+                          <Checkbox
+                            checked={tri === "all" ? true : tri === "mixed" ? "indeterminate" : false}
+                            onCheckedChange={() => toggleScope(scope)}
+                            aria-checked={tri === "all" ? true : tri === "mixed" ? "mixed" : false}
+                            aria-label={t("backup.export.scopeAria", { scope: label })}
+                          />
+                          <span className="min-w-0 truncate text-[13px] font-medium">{label}</span>
+                        </label>
 
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pl-6 sm:pl-0">
-                      {BACKUP_PARTS.map((part) => {
-                        const count = partCount(part, stat);
-                        return (
-                          <label key={part} className="flex cursor-pointer items-center gap-1.5">
-                            <Checkbox
-                              checked={parts[part]}
-                              onCheckedChange={() => togglePart(scope, part)}
-                              aria-label={t("backup.export.partAria", {
-                                scope: label,
-                                part: t(PART_LABEL_KEY[part]),
-                              })}
-                            />
-                            <span className="text-xs text-muted-foreground">
-                              {t(PART_LABEL_KEY[part])}
-                              {/* §3.4 规则 1：无数据不渲染 —— 0 不显示，避免「网关 0」这种假信息 */}
-                              {count > 0 && (
-                                <span className="ml-1 tabular-nums text-muted-foreground/70">
-                                  {count}
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pl-6 sm:pl-0">
+                          {BACKUP_PARTS.map((part) => {
+                            const count = partCount(part, stat);
+                            return (
+                              <label key={part} className="flex cursor-pointer items-center gap-1.5">
+                                <Checkbox
+                                  checked={parts[part]}
+                                  onCheckedChange={() => togglePart(scope, part)}
+                                  aria-label={t("backup.export.partAria", {
+                                    scope: label,
+                                    part: t(PART_LABEL_KEY[part]),
+                                  })}
+                                />
+                                <span className="text-xs text-muted-foreground">
+                                  {t(PART_LABEL_KEY[part])}
+                                  {/* §3.4 规则 1：无数据不渲染 —— 0 不显示，避免「网关 0」这种假信息 */}
+                                  {count > 0 && (
+                                    <span className="ml-1 tabular-nums text-muted-foreground/70">
+                                      {count}
+                                    </span>
+                                  )}
                                 </span>
-                              )}
-                            </span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </CollapsibleContent>
+          </Collapsible>
 
           <SettingsFieldRow
             className="border-t border-border/60"
@@ -712,14 +749,18 @@ export function BackupSection() {
           )}
 
           <div className="border-t border-border/60 px-4 py-3 text-xs tabular-nums text-muted-foreground">
-            {t("backup.export.estimate", {
-              size: Math.max(1, Math.round(estimate.bytes / 1024)),
-              accounts: estimate.accounts,
-              scopes: estimate.scopes,
-              parts: estimate.parts,
-            })}
-            {" · "}
-            {creds ? t("backup.export.credentialsOn") : t("backup.export.credentialsOff")}
+            {statsLoading ? (
+              /* 导出范围默认收起时，矩阵里的骨架不可见；预估行始终可见，用它承载首次加载态，
+                 避免统计未返回前显示按空统计算出的「0 个账号」占位数字。 */
+              <Skeleton className="h-4 w-56" />
+            ) : (
+              t("backup.export.estimate", {
+                size: Math.max(1, Math.round(estimate.bytes / 1024)),
+                accounts: estimate.accounts,
+                scopes: estimate.scopes,
+                parts: estimate.parts,
+              })
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 border-t border-border/60 px-4 py-3">
@@ -869,10 +910,13 @@ export function BackupSection() {
 
           <div className="flex items-center justify-between border-t border-border/60 px-4 py-2.5">
             <span className="text-[13px] font-medium">{t("backup.auto.listTitle")}</span>
-            <Button size="sm" variant="ghost" disabled={autoLoading} onClick={() => void loadAuto()}>
-              {autoLoading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-              {t("backup.auto.refresh")}
-            </Button>
+            {/* 空态由 EmptyState 的 action 提供刷新出口，这里只在有记录时出现，避免两个刷新按钮并排。 */}
+            {autoBackups.length > 0 && (
+              <Button size="sm" variant="ghost" disabled={autoLoading} onClick={() => void loadAuto()}>
+                {autoLoading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                {t("backup.auto.refresh")}
+              </Button>
+            )}
           </div>
 
           {autoLoading ? (

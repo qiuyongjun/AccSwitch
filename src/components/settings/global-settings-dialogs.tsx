@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useT } from "@/lib/i18n";
 
 /**
@@ -89,9 +90,27 @@ export function BackupRestoreDialog({
       title={t("appSettings.global.backup")}
       description={t("appSettings.global.backupDesc")}
     >
-      <BackupSection />
-      <CloudSyncSection />
-      <CacheSection />
+      <Tabs defaultValue="backup" className="gap-3">
+        <TabsList>
+          <TabsTrigger value="backup">{t("appSettings.global.backupTab.backup")}</TabsTrigger>
+          <TabsTrigger value="sync">{t("appSettings.global.backupTab.sync")}</TabsTrigger>
+          <TabsTrigger value="cache">{t("appSettings.global.backupTab.cache")}</TabsTrigger>
+        </TabsList>
+        {/* 三个面板都常驻挂载（forceMount + CSS 隐藏）：切 Tab 不丢导入预览、表单草稿与已扫描结果。 */}
+        <TabsContent
+          value="backup"
+          forceMount
+          className="space-y-4 pt-1 data-[state=inactive]:hidden"
+        >
+          <BackupSection />
+        </TabsContent>
+        <TabsContent value="sync" forceMount className="pt-1 data-[state=inactive]:hidden">
+          <CloudSyncSection />
+        </TabsContent>
+        <TabsContent value="cache" forceMount className="pt-1 data-[state=inactive]:hidden">
+          <CacheSection />
+        </TabsContent>
+      </Tabs>
     </GlobalSettingsDialog>
   );
 }

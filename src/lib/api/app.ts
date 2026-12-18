@@ -39,7 +39,7 @@ export function relaunchApp(): Promise<void> {
 /**
  * 读取应用级偏好里「宿主也要读」的那一类（目前只有 `close_to_tray`）。
  *
- * 纯渲染层的偏好（主题 / 语言 / 快捷键 / 自动检查更新）**不走这里** ——
+ * 纯渲染层的偏好（主题 / 语言 / 自动检查更新）**不走这里** ——
  * 它们在 `localStorage`，同步可得，见 `lib/update-preference.ts` 等。
  */
 export function getAppPrefs(): Promise<AppPrefs> {
