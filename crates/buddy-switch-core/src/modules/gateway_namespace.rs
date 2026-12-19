@@ -258,8 +258,8 @@ pub fn wb_region_of(spec: &NamespaceSpec) -> Option<Region> {
 
 /// 该命名空间的 **Trae 变体**（非 Trae 命名空间 ⇒ `None`）。
 ///
-/// ★ 一律经 [`variant_for_program`]（`变体 ↔ (区域, 程序位)` 双射，有单测钉住），
-/// **不手搓映射**。
+/// ★ 一律经 [`variant_for_program`] 取得合并版变体（D66 后 `program` 参数被忽略，
+/// 区域 → 合并版变体的映射唯一，有单测钉住），**不手搓映射**。
 pub fn trae_variant_of(spec: &NamespaceSpec) -> Option<TraeVariant> {
     match spec.target {
         NamespaceTarget::Scope(scope) => scope

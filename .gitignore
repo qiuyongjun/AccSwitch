@@ -68,6 +68,15 @@ deliverables/
 .qa-tmp/
 .debug-tmp/
 .playwright-mcp/
+# 本机验收截图与 Playwright 快照（一次性 QA 产物，不入库）
+.screenshots/
+/confirm.yml
+/dlg.yaml
+/s2.yml
+/s3.yml
+/s4.yml
+/scope.yml
+/trae-accounts.yml
 # 本地前端构建备份（dist 的临时副本，随时可重新生成）
 dist.bak-*/
 # 图标设计中间物与 HTML 分享包（一次性产物，最终资产在 docs/images/brand/ 与 src-tauri/icons/）
