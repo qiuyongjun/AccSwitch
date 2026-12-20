@@ -669,10 +669,13 @@ check("★ P3 权限自愈：授权恢复后**自动重试**上次切换（且�
   }
   const m = src.match(/if \(res\.ok\)[\s\S]{0,700}?\n\s{8}\}/);
   if (!m) throw new Error("找不到授权成功的分支（可能已重构，请更新本断言）");
-  if (!/doSwitch\(/.test(m[0])) {
+  if (!/\(lastRestartRef\.current\)/.test(m[0])) {
     throw new Error("授权恢复后没有自动重试切换 —— 用户仍要手动再点一次（P3 违反）");
   }
-  return "恢复即自动重试 + 只一次护栏";
+  if (!/doSwitchRef\.current = doSwitch/.test(src)) {
+    throw new Error("授权重试未取最新一次渲染的 `doSwitch`（会拿旧迁移选择重试）");
+  }
+  return "恢复即自动重试（最新选择闭包）+ 只一次护栏";
 });
 
 check("★ P0-4a 抽屉不再有「切换权限诊断」；「程序位未检测」保持**页面内闭环**（不跳设置）", () => {

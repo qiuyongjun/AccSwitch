@@ -67,7 +67,7 @@ import { attentionOf, needsManualAttention } from "@/lib/account-attention";
 import { accountSearchText } from "@/lib/account-search";
 /** 批量动作的并发口径（与积分刷新同一档削峰）：串行会让 20 个账号的批处理变成 20 次 RTT。 */
 import { mapWithConcurrency } from "@/lib/concurrency";
-import { useSwitchProgress } from "@/lib/switch-progress";
+import { useSwitchProgress, waitForClientRunning } from "@/lib/switch-progress";
 import { readCreditCache } from "@/lib/credit-cache";
 import type { DrawerTab } from "@/lib/drawer-tab-preference";
 import { lastSevenDays, localDateKey } from "@/lib/checkin-history";
@@ -273,8 +273,42 @@ function RegionPanel({ region }: { region: Region }) {
   const [exportTargets, setExportTargets] = useState<AccountMeta[] | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [switchAccount, setSwitchAccount] = useState<AccountMeta | null>(null);
+  /**
+   * 切换向导抽屉的开关（与 `switchAccount` 分开存）。
+   *
+   * 切换一旦开始就关掉向导、把进度交给页头的 `SwitchProgressBanner`（与 Trae / Qoder 一致）；
+   * 权限失败时需要用同一账号重新打开向导展示授权引导，所以关闭时不能清空 `switchAccount`。
+   */
+  const [switchOpen, setSwitchOpen] = useState(false);
   /** 切换 / 启动客户端的长任务状态（页头状态条，见 `switch-progress-banner.tsx`）。 */
   const switchProgress = useSwitchProgress();
+  /** WorkBuddy 其余程序位切换的同步防重入（与桌面切换共用同一条页头状态条）。 */
+  const slotSwitchRef = useRef(false);
+
+  /** 页面级切换是否进行中（桌面主账号切换 + 其余程序位切换共用）。 */
+  function pageSwitchActive(): boolean {
+    const phase = switchProgress.state?.phase;
+    return phase === "switching" || phase === "launching";
+  }
+
+  /** 切换进行中再次点切换入口：提示正在切换并带上当前步骤标题。 */
+  function showSwitchBusyToast() {
+    toast.message(t("wbAccounts.card.switching"), {
+      description: switchProgress.state?.title,
+    });
+  }
+
+  /** 打开切换确认框（所有入口共用：卡片菜单 / 卡片程序位 / 详情抽屉）。 */
+  function openSwitch(account: AccountMeta) {
+    /* 确认框关闭后页面可交互：切换进行中不允许再开第二轮（两个异步流程会互相覆盖回调/句柄）。
+       此时页头状态条正在显示进度，点任何切换入口只提示「切换中」。 */
+    if (pageSwitchActive()) {
+      showSwitchBusyToast();
+      return;
+    }
+    setSwitchAccount(account);
+    setSwitchOpen(true);
+  }
   /**
    * ★ P14 S4a · 插件会话抽屉的目标（`null` = 关闭）。
    *
@@ -1828,9 +1862,146 @@ function RegionPanel({ region }: { region: Region }) {
     [refreshBusy, refreshCredits, region, reconcileAccounts, t],
   );
 
+  /**
+   * WorkBuddy 其余程序位（CodeBuddy CLI / CodeBuddy IDE / VS Code 扩展 / JetBrains 插件）
+   * 的**同一条切换执行**：确认后走页头状态条（与桌面账号切换 / Trae / Qoder 同一套反馈）。
+   *
+   * - 开始即 `switchProgress.begin`，结束时按结果落 `done` / `warning` / `failed`；
+   * - 确实发起了启动（`classifyLaunch().wait`）⇒ 状态条进「正在启动」并轮询直至进程在跑，
+   *   超时如实落警告（登录态已写入，可手动打开），不报失败；
+   * - 关掉了但重开失败（`failed`）⇒ 直接落警告并展示后端整句原因，不冒充成功；
+   * - 未发起启动（CLI 不重开 / 编辑器本来没运行 / 用户取消自动重开）⇒ 完成态，描述用后端 message。
+   */
+  async function runSlotSwitch({
+    account,
+    clientLabel,
+    loadingTitle,
+    loadingDetail,
+    successTitle,
+    failTitle,
+    execute,
+    refresh,
+    successDetail,
+    classifyLaunch,
+  }: {
+    account: AccountMeta;
+    clientLabel: string;
+    loadingTitle: string;
+    loadingDetail: string;
+    successTitle: string;
+    failTitle: string;
+    execute: () => Promise<{ message?: string; account?: string; restarted?: boolean; closedByUs?: boolean }>;
+    refresh: () => Promise<void>;
+    successDetail: (result: { message?: string; account?: string }) => string;
+    classifyLaunch?: (result: { message?: string; restarted?: boolean; closedByUs?: boolean }) => {
+      wait?: boolean;
+      failed?: boolean;
+      probe?: () => Promise<boolean>;
+    };
+  }): Promise<void> {
+    if (slotSwitchRef.current || pageSwitchActive()) return;
+    slotSwitchRef.current = true;
+    const accountName = accountDisplayName(account);
+    const op = switchProgress.begin(loadingTitle, loadingDetail);
+    const toastId = toast.loading(loadingTitle, { description: loadingDetail });
+    try {
+      op.update({ phase: "switching", detail: loadingDetail });
+      const result = await execute();
+      const launch = classifyLaunch?.(result) ?? {};
+      if (launch.failed) {
+        await refresh();
+        const detail =
+          result.message || t("shared.switchProgress.launchTimeout", { client: clientLabel });
+        op.settle({
+          phase: "warning",
+          title: t("shared.switchProgress.switchedNotLaunched", {
+            name: accountName,
+            client: clientLabel,
+          }),
+          detail,
+        });
+        toast.warning(
+          t("shared.switchProgress.switchedNotLaunched", {
+            name: accountName,
+            client: clientLabel,
+          }),
+          { id: toastId, description: detail },
+        );
+        return;
+      }
+      if (launch.wait && launch.probe) {
+        /* 自动拉起：接口返回只代表「已发起启动」；继续等客户端真的在跑再报完成。 */
+        const launchTitle = t("shared.switchProgress.launching", { client: clientLabel });
+        const launchDetail = t("shared.switchProgress.launchingDetail");
+        op.update({ phase: "launching", title: launchTitle, detail: launchDetail });
+        toast.loading(launchTitle, { id: toastId, description: launchDetail });
+        await refresh();
+        const started = await waitForClientRunning(launch.probe, { signal: op.signal });
+        if (op.signal.aborted) {
+          toast.dismiss(toastId);
+          return;
+        }
+        if (started) {
+          op.settle({
+            phase: "done",
+            title: t("shared.switchProgress.doneLaunched", {
+              name: accountName,
+              client: clientLabel,
+            }),
+            detail: result.message,
+          });
+          toast.success(successTitle, {
+            id: toastId,
+            description: result.message || t("shared.switchProgress.clientStarted", { client: clientLabel }),
+          });
+        } else {
+          const timeout = t("shared.switchProgress.launchTimeout", { client: clientLabel });
+          const detail = [timeout, result.message].filter(Boolean).join(t("shared.punct.semicolon"));
+          op.settle({
+            phase: "warning",
+            title: t("shared.switchProgress.switchedNotLaunched", {
+              name: accountName,
+              client: clientLabel,
+            }),
+            detail,
+          });
+          toast.warning(
+            t("shared.switchProgress.switchedNotLaunched", {
+              name: accountName,
+              client: clientLabel,
+            }),
+            { id: toastId, description: detail },
+          );
+        }
+        return;
+      }
+      await refresh();
+      op.settle({
+        phase: "done",
+        title: t("shared.switchProgress.done", { name: accountName }),
+        detail: result.message,
+      });
+      toast.success(successTitle, { id: toastId, description: successDetail(result) });
+    } catch (error) {
+      const description = api.asError(error);
+      op.settle({
+        phase: "failed",
+        title: t("shared.switchProgress.failed"),
+        detail: description,
+      });
+      toast.error(failTitle, { id: toastId, description });
+    } finally {
+      slotSwitchRef.current = false;
+    }
+  }
+
   /** 点「切换 CLI」：先走**统一重启确认**（CLI 例外 —— 不重开，但当前 CLI 会话会中断）。 */
   function onSwitchCodebuddyCli(account: AccountMeta) {
     if (codebuddyCliSwitchingId !== null) return;
+    if (pageSwitchActive()) {
+      showSwitchBusyToast();
+      return;
+    }
     setRestartConfirm({ account, client: "cli" });
   }
 
@@ -1838,20 +2009,19 @@ function RegionPanel({ region }: { region: Region }) {
   async function doSwitchCodebuddyCli(account: AccountMeta) {
     if (codebuddyCliSwitchingId !== null) return;
     setCodebuddyCliSwitchingId(account.id);
-    const toastId = toast.loading(t("wbAccounts.toast.switchCliLoading"), {
-      description: t("wbAccounts.toast.switchCliLoadingDesc", { name: accountDisplayName(account) }),
-    });
     try {
-      const result = await api.switchCodebuddyCliAccount(account.id);
-      await refreshCodebuddyCliStatus();
-      toast.success(t("wbAccounts.toast.switchCliUpdated"), {
-        id: toastId,
-        description: `${accountDisplayName(account)}${t("shared.punct.colon")}${result.message || t("wbAccounts.toast.configUpdated")}`,
-      });
-    } catch (error) {
-      toast.error(t("wbAccounts.toast.switchCliFail"), {
-        id: toastId,
-        description: api.asError(error),
+      const accountName = accountDisplayName(account);
+      await runSlotSwitch({
+        account,
+        clientLabel: t("wbAccounts.program.codebuddyCli"),
+        loadingTitle: t("wbAccounts.toast.switchCliLoading"),
+        loadingDetail: t("wbAccounts.toast.switchCliLoadingDesc", { name: accountName }),
+        successTitle: t("wbAccounts.toast.switchCliUpdated"),
+        failTitle: t("wbAccounts.toast.switchCliFail"),
+        execute: () => api.switchCodebuddyCliAccount(account.id),
+        refresh: refreshCodebuddyCliStatus,
+        successDetail: (result) =>
+          `${accountName}${t("shared.punct.colon")}${result.message || t("wbAccounts.toast.configUpdated")}`,
       });
     } finally {
       setCodebuddyCliSwitchingId(null);
@@ -1861,6 +2031,10 @@ function RegionPanel({ region }: { region: Region }) {
   /** 点「切换到 CodeBuddy IDE」：先走**统一重启确认**（IDE 需重启，默认勾选自动重开）。 */
   function onSwitchCodebuddyCnIde(account: AccountMeta) {
     if (codebuddyCnIdeSwitchingId !== null) return;
+    if (pageSwitchActive()) {
+      showSwitchBusyToast();
+      return;
+    }
     setRestartConfirm({ account, client: "ide" });
   }
 
@@ -1868,25 +2042,28 @@ function RegionPanel({ region }: { region: Region }) {
   async function doSwitchCodebuddyCnIde(account: AccountMeta, restart: boolean) {
     if (codebuddyCnIdeSwitchingId !== null) return;
     setCodebuddyCnIdeSwitchingId(account.id);
-    const toastId = toast.loading(t("wbAccounts.toast.switchIdeLoading"), {
-      // 取消勾选「自动重开」时**不得**说「并重启」—— 那是假承诺（§3.5）。
-      description: restart
-        ? t("wbAccounts.toast.switchIdeLoadingDesc")
-        : t("sessions.restart.switchingNoRestart", {
-            client: t("wbAccounts.program.codebuddyCnIde"),
-          }),
-    });
     try {
-      const result = await api.switchCodebuddyCnIdeAccount(account.id, restart);
-      await refreshCodebuddyCnIdeStatus();
-      toast.success(t("wbAccounts.toast.switchIdeUpdated"), {
-        id: toastId,
-        description: result.message || result.account,
-      });
-    } catch (error) {
-      toast.error(t("wbAccounts.toast.switchIdeFail"), {
-        id: toastId,
-        description: api.asError(error),
+      const clientLabel = t("wbAccounts.program.codebuddyCnIde");
+      await runSlotSwitch({
+        account,
+        clientLabel,
+        loadingTitle: t("wbAccounts.toast.switchIdeLoading"),
+        // 取消勾选「自动重开」时**不得**说「并重启」—— 那是假承诺（§3.5）。
+        loadingDetail: restart
+          ? t("wbAccounts.toast.switchIdeLoadingDesc")
+          : t("sessions.restart.switchingNoRestart", { client: clientLabel }),
+        successTitle: t("wbAccounts.toast.switchIdeUpdated"),
+        failTitle: t("wbAccounts.toast.switchIdeFail"),
+        execute: () => api.switchCodebuddyCnIdeAccount(account.id, restart),
+        refresh: refreshCodebuddyCnIdeStatus,
+        successDetail: (result) => result.message || result.account || accountDisplayName(account),
+        classifyLaunch: (result) =>
+          result.restarted
+            ? {
+                wait: true,
+                probe: async () => (await api.getCodebuddyCnIdeStatus()).running,
+              }
+            : {},
       });
     } finally {
       setCodebuddyCnIdeSwitchingId(null);
@@ -1905,7 +2082,8 @@ function RegionPanel({ region }: { region: Region }) {
    * ## 诚实边界
    *
    * `restart=false`（用户取消「自动重开」）时**不得**说「并重启」：文案改用
-   * `sessions.restart.switchingNoRestart`，如实写「稍后手动打开」。
+   * `sessions.restart.switchingNoRestart`，如实写「稍后手动打开」。后端结果区分
+   * `restarted`（确已重开）/ `closedByUs`（关过但没重开成功）⇒ 状态条据此落完成或警告。
    */
   async function runPluginSwitch(
     account: AccountMeta,
@@ -1913,27 +2091,34 @@ function RegionPanel({ region }: { region: Region }) {
     busyId: string | null,
     setBusy: (id: string | null) => void,
     label: string,
-    doSwitch: (accountId: string, restart: boolean) => Promise<{ message?: string; account?: string }>,
+    doSwitch: (
+      accountId: string,
+      restart: boolean,
+    ) => Promise<{ message?: string; account?: string; restarted?: boolean; closedByUs?: boolean }>,
     refresh: () => Promise<void>,
+    probeRunning: () => Promise<boolean>,
   ) {
     if (busyId !== null) return;
     setBusy(account.id);
-    const toastId = toast.loading(t("wbAccounts.toast.switchPluginLoading", { client: label }), {
-      description: restart
-        ? t("wbAccounts.toast.switchPluginLoadingDesc", { client: label })
-        : t("sessions.restart.switchingNoRestart", { client: label }),
-    });
     try {
-      const result = await doSwitch(account.id, restart);
-      await refresh();
-      toast.success(t("wbAccounts.toast.switchPluginUpdated", { client: label }), {
-        id: toastId,
-        description: result.message || result.account,
-      });
-    } catch (error) {
-      toast.error(t("wbAccounts.toast.switchPluginFail", { client: label }), {
-        id: toastId,
-        description: api.asError(error),
+      await runSlotSwitch({
+        account,
+        clientLabel: label,
+        loadingTitle: t("wbAccounts.toast.switchPluginLoading", { client: label }),
+        loadingDetail: restart
+          ? t("wbAccounts.toast.switchPluginLoadingDesc", { client: label })
+          : t("sessions.restart.switchingNoRestart", { client: label }),
+        successTitle: t("wbAccounts.toast.switchPluginUpdated", { client: label }),
+        failTitle: t("wbAccounts.toast.switchPluginFail", { client: label }),
+        execute: () => doSwitch(account.id, restart),
+        refresh,
+        successDetail: (result) => result.message || result.account || accountDisplayName(account),
+        classifyLaunch: (result) =>
+          result.restarted
+            ? { wait: true, probe: probeRunning }
+            : result.closedByUs
+              ? { failed: true }
+              : {},
       });
     } finally {
       setBusy(null);
@@ -1943,6 +2128,10 @@ function RegionPanel({ region }: { region: Region }) {
   /** 点「切换 VS Code 扩展」：先走**统一重启确认**（写 `state.vscdb` 前 VS Code 必须退出）。 */
   function onSwitchVscodePlugin(account: AccountMeta) {
     if (vscodePluginSwitchingId !== null) return;
+    if (pageSwitchActive()) {
+      showSwitchBusyToast();
+      return;
+    }
     setRestartConfirm({ account, client: "vscode" });
   }
 
@@ -1955,12 +2144,17 @@ function RegionPanel({ region }: { region: Region }) {
       t("wbAccounts.program.vscodeCodebuddyPlugin"),
       api.switchVscodeCodebuddyPluginAccount,
       refreshVscodePluginStatus,
+      async () => (await api.getVscodeCodebuddyPluginStatus()).running,
     );
   }
 
   /** 点「切换 JetBrains 插件」：同上（IDE 运行中写入会被内存态覆盖 ⇒ 必须先关）。 */
   function onSwitchJetbrainsPlugin(account: AccountMeta) {
     if (jetbrainsPluginSwitchingId !== null) return;
+    if (pageSwitchActive()) {
+      showSwitchBusyToast();
+      return;
+    }
     setRestartConfirm({ account, client: "jetbrains" });
   }
 
@@ -1973,6 +2167,7 @@ function RegionPanel({ region }: { region: Region }) {
       t("wbAccounts.program.jetbrainsCodebuddyPlugin"),
       api.switchJetbrainsCodebuddyPluginAccount,
       refreshJetbrainsPluginStatus,
+      async () => (await api.getJetbrainsCodebuddyPluginStatus()).running,
     );
   }
 
@@ -2363,7 +2558,7 @@ function RegionPanel({ region }: { region: Region }) {
         onCompleteTasks={region === "cn" ? () => onCompleteTasks(a) : undefined}
         onRefreshTasks={region === "cn" ? () => onRefreshGrowthHintForCard(a) : undefined}
         refreshingTasks={growthHintRefreshingIds.has(a.id)}
-        onSwitch={() => setSwitchAccount(a)}
+        onSwitch={() => openSwitch(a)}
         growthHint={growthHints[a.id]}
         onExport={() => {
           setExportTargets([a]);
@@ -2777,7 +2972,7 @@ function RegionPanel({ region }: { region: Region }) {
           label: "WorkBuddy",
           current: isWorkbuddyCurrent(detail, current),
           available: true,
-          onSwitch: () => setSwitchAccount(detail),
+          onSwitch: () => openSwitch(detail),
         },
         {
           key: "ide",
@@ -3314,7 +3509,7 @@ function RegionPanel({ region }: { region: Region }) {
                                  `disabled={featuresDisabled || !onSwitch}`，不传就会渲染成
                                  一颗点不动的灰按钮 —— 用户点它 → 落到卡片本体 → 打开详情，
                                  还得在详情里再点一次「切换账号向导」。 */
-                              onSwitch={setSwitchAccount}
+                              onSwitch={openSwitch}
                               codebuddyCliConfigured={codebuddyCli?.configured && !codebuddyCli.migrationRequired && !codebuddyCli.syncPending}
                               codebuddyCliActive={a.id === cliCurrentAccountId}
                               codebuddyCliBusy={codebuddyCliSwitchingId !== null}
@@ -3450,10 +3645,8 @@ function RegionPanel({ region }: { region: Region }) {
       ) : null}
 
       <SwitchAccountDialog
-        open={switchAccount !== null}
-        onOpenChange={(o) => {
-          if (!o) setSwitchAccount(null);
-        }}
+        open={switchOpen}
+        onOpenChange={setSwitchOpen}
         account={switchAccount}
         region={region}
         copySessionsByDefault={Boolean(switchConfig?.copy_sessions_by_default)}
@@ -3629,7 +3822,7 @@ function RegionPanel({ region }: { region: Region }) {
         /* ★ 头部「当前登录」徽章 + 可点「切换到此账号」程序位 + 向导入口（原型 :3475 / :3480-3486）。 */
         current={detailIsCurrent}
         switchTargets={detailSwitchTargets}
-        onWizardSwitch={detail ? () => setSwitchAccount(detail) : undefined}
+        onWizardSwitch={detail ? () => openSwitch(detail) : undefined}
         /* ★ P14 S4a · 插件会话复制入口：只在**有会话仓的程序位已接入**时注入
            （`jetbrains` 刻意不映射 —— 它没有对应的会话树）。 */
         onExtSessions={

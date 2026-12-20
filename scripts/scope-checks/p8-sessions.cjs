@@ -415,6 +415,44 @@ check("★ P8 T03 所有客户端切换走**同一条**确认流程（WorkBuddy 
   return "SD(WorkBuddy) + AccountsPage(IDE/CLI) + TraeAccountsPage(Trae) 同一条流程";
 });
 
+check("★ 2026-12-19 WorkBuddy 其余程序位切换接入页面状态条与启动等待（CLI / IDE / 插件）", () => {
+  /* 主桌面切换（SwitchAccountDialog）已在页头 `SwitchProgressBanner` 呈现进度；
+     CodeBuddy IDE / CLI / VS Code 扩展 / JetBrains 插件四个程序位此前只有 toast，
+     同页两套反馈。本断言锁住它们统一走 `runSlotSwitch`：
+       - 开始 / 结束落页头状态条（`switchProgress.begin` + `op.settle`）；
+       - 确已发起启动时进入 launching 并 `waitForClientRunning(launch.probe)`；
+       - 关掉但重开失败落 warning（`launch.failed`），不冒充成功；
+       - 切换进行中再次点任何程序位入口被 `pageSwitchActive()` 拦下（页面关框后可交互）。 */
+  const ap = readCode(WB_PAGE);
+  if (!/async function runSlotSwitch\(/.test(ap)) throw new Error("缺 `runSlotSwitch`（其余程序位未接入统一执行）");
+  if (!/switchProgress\.begin\(/.test(ap)) throw new Error("其余程序位切换未写页头状态条（switchProgress.begin）");
+  if (!/waitForClientRunning\(launch\.probe,\s*\{\s*signal:\s*op\.signal\s*\}\)/.test(ap)) {
+    throw new Error("其余程序位切换未在发起启动后等客户端真的在跑（launch.probe）");
+  }
+  if (!/phase:\s*"warning"/.test(ap) || !/switchedNotLaunched/.test(ap)) {
+    throw new Error("其余程序位切换缺警告态（启动失败 / 超时不得冒充完成）");
+  }
+  if (!/const slotSwitchRef = useRef\(false\)/.test(ap)) {
+    throw new Error("缺 `slotSwitchRef` 同步防重入（四个程序位共用）");
+  }
+  const slotCalls = (ap.match(/await runSlotSwitch\(\{/g) || []).length;
+  if (slotCalls < 3) {
+    throw new Error(`只有 ${slotCalls} 处走 runSlotSwitch（CLI / IDE / 插件统一实现应 ≥3）`);
+  }
+  for (const fn of ["onSwitchCodebuddyCli", "onSwitchCodebuddyCnIde", "onSwitchVscodePlugin", "onSwitchJetbrainsPlugin"]) {
+    if (!new RegExp(`function ${fn}\\([\\s\\S]{0,240}?pageSwitchActive\\(\\)`).test(ap)) {
+      throw new Error(`\`${fn}\` 未在切换进行中拦截再次进入（会并发两轮切换）`);
+    }
+    if (!new RegExp(`function ${fn}\\([\\s\\S]{0,300}?setRestartConfirm\\(`).test(ap)) {
+      throw new Error(`\`${fn}\` 未先走统一确认框`);
+    }
+  }
+  if (!/classifyLaunch[\s\S]{0,400}?closedByUs/.test(ap)) {
+    throw new Error("插件切换未按 `restarted` / `closedByUs` 区分完成与重开失败警告");
+  }
+  return `runSlotSwitch ×${slotCalls} · 页头状态条 + 启动等待 + 警告态 + 进行中拦截`;
+});
+
 check("★ P8 T03 重启确认**无客户端 Tab / 选择器**（客户端 1 项 ⇒ 加 Tab 即变红，决策 #7）", () => {
   /* 变异②（落点 = restart-confirm-dialog.tsx）：给确认框加客户端 Tab / 选择器 ⇒ 本条变红。
      依据（§3.15.1 / 决策 #7）：目标客户端由调用方给定（**单客户端**）⇒ 单选项的切换器是假控件；
@@ -471,7 +509,7 @@ check("★ P8 侧栏徽章：**只读已加载 store** + 三枚（账号/网关/
 });
 
 /* ──────────────────────────────────────────────────────────────────────────
- * P4 跨作用域迁移向导（T05 独立验证新增 · 2026-10-07）
+ * P4 迁移能力（原三步向导；2026-12-19 方案 A 起收进统一确认框的可选折叠区）
  *
  * 依据：`docs/specs/P4-MIGRATION-ARCH.md` §1.3（能力边界）/ §1.5（如实汇总）/
  * §4 T05 / §6 决策记录（#1 收窄为 WB 内跨 region · #2 来源只限当前账号 · #4 不可逆提示 · #5 抽屉）。
@@ -483,8 +521,8 @@ check("★ P8 侧栏徽章：**只读已加载 store** + 三枚（账号/网关/
  *   ④ 确认页如实汇总（zh+en 文案 + 数字取自同一 `stats`）；
  *   ⑤ 既有行为未因向导化丢失（doSwitch / 重启确认 / 权限自愈 / 进度双通道）；
  *   ⑥ 来源账号只限「各 scope 当前账号」（决策 #2，不许任选账号）；
- *   ⑦ 迁入 `Sheet`（Radix Dialog ⇒ 焦点陷阱/aria-modal/Esc/焦点归还），不手写；
- *   ⑧ 三步向导结构（step 1/2/3 + 步骤条 + next/back/run/cross）。
+ *   ⑦ 复用统一确认框（`RestartConfirmDialog` / Radix Dialog），不另起抽屉或手写模态；
+ *   ⑧ 默认简单确认 + 迁移折叠区默认收起（`migrationOpen` 门控，不展开不迁移）。
  *
  * ⚠️ ⑦ 只锚**结构**（Sheet ← @radix-ui/react-dialog）—— **不证明**运行时的焦点陷阱 /
  * 焦点归还行为（那需要真实浏览器，见 T05 报告的人工步骤）。**本条如实描述其能力边界**。
@@ -632,8 +670,11 @@ check("★ P4-MIGRATION 既有行为未因向导化丢失（doSwitch / 重启确
   if (iMig < 0) throw new Error("`doSwitch` 丢了 `migrateAccountData`（记忆 / 连接器迁移）");
   if (iSwitch < 0) throw new Error("`doSwitch` 丢了 `switchAccount`（切换 / 会话复制）");
   if (!(iMig < iSwitch)) throw new Error("`migrateAccountData` 未在 `switchAccount` 之前（执行顺序变了）");
-  if (!/copySessionIds:\s*copySessions\s*\?\s*\[\.\.\.selected\]\s*:\s*undefined/.test(d)) {
-    throw new Error("`switchAccount` 未按 `copySessions` 传 `copySessionIds`（会话选择未接线）");
+  if (!/copySessionIds:\s*wantSessions\s*\?\s*\[\.\.\.selected\]\s*:\s*undefined/.test(d)) {
+    throw new Error("`switchAccount` 未按 `wantSessions` 传 `copySessionIds`（会话选择未接线）");
+  }
+  if (!/const wantSessions = migrationOpen && copySessions && selected\.size > 0/.test(d)) {
+    throw new Error("迁移区收起时仍可能带上会话复制（`wantSessions` 未被 `migrationOpen` 门控）");
   }
   if (!/<RestartConfirmDialog\b/.test(d)) throw new Error("丢了 `<RestartConfirmDialog>`（统一重启确认）");
   if (!/isCli=\{false\}/.test(d)) {
@@ -675,37 +716,55 @@ check("★ P4-MIGRATION 来源账号只限「各 scope 当前账号」（决策 
   return "来源 = getStatus().current；无 getAccounts / accountId 选择";
 });
 
-check("★ P4-MIGRATION 迁入 `Sheet`（Radix Dialog ⇒ 焦点陷阱 / aria-modal / Esc / 焦点归还），不手写", () => {
-  /* ⚠️ 本条只锚**结构**：Sheet 基于 `@radix-ui/react-dialog`（焦点陷阱为默认能力）。
-     **不证明**运行时焦点行为 —— 见 T05 报告的人工步骤。 */
+check("★ P4-MIGRATION 迁移区复用统一确认框（RestartConfirmDialog / Radix Dialog），不另起抽屉或手写模态", () => {
+  /* 2026-12-19 方案 A：WorkBuddy 默认走统一重启确认框（与 Trae / Qoder 同一枚），
+     迁移收进确认框内默认收起的折叠区；旧的 Sheet 三步向导已删除 ⇒ 本条随之改为锚
+     「复用统一确认框 + 不手写模态」，并反查不得回潮出第二个 Sheet 遮罩层。 */
   const d = readCode(SWITCH_ACCOUNT_DIALOG);
-  if (!/<Sheet\b/.test(d) || !/<SheetContent\b/.test(d)) throw new Error("向导未用 `Sheet`（抽屉）");
-  if (!/from\s*"@\/components\/ui\/sheet"/.test(d)) throw new Error("`Sheet` 不是来自 `ui/sheet` 原语");
-  if (/role="dialog"|aria-modal/.test(d)) throw new Error("向导手写了 dialog 语义（应与 `ui/sheet` 漂移）");
-  const sheet = fs.readFileSync(path.join(ROOT, "src/components/ui/sheet.tsx"), "utf8");
-  if (!/@radix-ui\/react-dialog/.test(sheet)) {
-    throw new Error("`ui/sheet` 未基于 `@radix-ui/react-dialog`（无焦点陷阱保证）");
+  if (!/<RestartConfirmDialog\b/.test(d)) throw new Error("WorkBuddy 切换未复用统一确认框");
+  if (/<Sheet\b|<SheetContent\b/.test(d)) throw new Error("仍在用旧 `Sheet` 向导抽屉（应折进统一确认框）");
+  if (/role="dialog"|aria-modal/.test(d)) throw new Error("手写了 dialog 语义（应与 `ui/dialog` 漂移）");
+  const restart = readCode(RESTART_CONFIRM_DIALOG);
+  if (!/from\s*"@\/components\/ui\/dialog"/.test(restart)) {
+    throw new Error("`RestartConfirmDialog` 未使用 `ui/dialog` 原语");
   }
-  return "Sheet ← @radix-ui/react-dialog（结构锚；运行时焦点行为需人工验证）";
+  const dialog = fs.readFileSync(path.join(ROOT, "src/components/ui/dialog.tsx"), "utf8");
+  if (!/@radix-ui\/react-dialog/.test(dialog)) {
+    throw new Error("`ui/dialog` 未基于 `@radix-ui/react-dialog`（无焦点陷阱保证）");
+  }
+  return "RestartConfirmDialog ← ui/dialog ← @radix-ui/react-dialog（结构锚；运行时焦点行为需人工验证）";
 });
 
-check("★ P4-MIGRATION 三步向导结构（step 1/2/3 + 步骤条 + next/back/run/cross）", () => {
-  /* 变异⑧：删掉任一步的条件渲染 / 步骤条 / 前进后退按钮 ⇒ 本条变红。 */
+check("★ P4-MIGRATION 默认简单确认 + 迁移折叠区默认收起（不展开不迁移）", () => {
+  /* 2026-12-19 方案 A：用户通常只换登录态、不迁移内容 ⇒ 打开确认框即简单切换；
+     迁移区必须默认收起、且 `doSwitch` 的迁移参数被 `migrationOpen` 门控（折叠 = 不迁移，
+     即使此前展开勾选过又折回去）。变异：把 `migrationOpen` 初值改 true / 去掉门控 / 恢复三步 ⇒ 变红。 */
   const d = readCode(SWITCH_ACCOUNT_DIALOG);
-  if (!/const \[step,\s*setStep\]\s*=\s*useState<WizardStep>\(1\)/.test(d)) {
-    throw new Error("无 `step` 状态（初值应为 1）");
+  if (!/const \[migrationOpen,\s*setMigrationOpen\]\s*=\s*useState\(false\)/.test(d)) {
+    throw new Error("迁移区未默认收起（`migrationOpen` 初值应为 false）");
   }
-  if (!/<WizardSteps\b/.test(d)) throw new Error("未渲染步骤条 `<WizardSteps>`");
-  for (const s of ["step === 1", "step === 2", "step === 3"]) {
-    if (!d.includes(s)) throw new Error(`缺 ${s} 的条件渲染`);
+  if (!/data-act="wiz-migration-toggle"/.test(d)) {
+    throw new Error("缺迁移折叠区开关 `data-act=\"wiz-migration-toggle\"`");
   }
-  for (const act of ["wiz-next", "wiz-back", "wiz-run"]) {
-    if (!new RegExp(`data-act="${act}"`).test(d)) throw new Error(`缺 \`data-act="${act}"\``);
+  if (!/aria-expanded=\{migrationOpen\}/.test(d)) {
+    throw new Error("迁移折叠开关未声明 `aria-expanded`");
+  }
+  if (!/migrationOpen && account \?/.test(d)) {
+    throw new Error("迁移选项未按 `migrationOpen` 条件渲染（收起时仍会挂载）");
+  }
+  if (!/const wantSessions = migrationOpen && copySessions && selected\.size > 0/.test(d)) {
+    throw new Error("`wantSessions` 未被 `migrationOpen` 门控");
+  }
+  if (!/const wantMemory = migrationOpen && migrateMemory/.test(d) || !/const wantConnectors = migrationOpen && migrateConnectors/.test(d)) {
+    throw new Error("记忆 / 连接器迁移未被 `migrationOpen` 门控");
+  }
+  if (/<WizardSteps|data-act="wiz-next"|data-act="wiz-back"|data-act="wiz-run"/.test(d)) {
+    throw new Error("仍残留旧三步向导结构（步骤条 / 上一步 / 下一步 / 执行切换）");
   }
   if (!/data-act="wiz-cross"/.test(readCode(SOURCE_ACCOUNT_PICKER))) {
-    throw new Error("缺跨作用域入口 `wiz-cross`（原型 B1 断言 2）");
+    throw new Error("缺跨作用域入口 `wiz-cross`（迁移展开后仍需要）");
   }
-  return "step 1/2/3 + WizardSteps + next/back/run/cross";
+  return "默认收起 + aria-expanded + want* 受 migrationOpen 门控 + 无旧三步结构";
 });
 
 check("★ P4-MIGRATION 三层会话树（类型 → 目录 → 会话，**跑真代码**）", () => {

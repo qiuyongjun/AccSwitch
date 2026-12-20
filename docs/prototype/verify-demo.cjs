@@ -240,19 +240,25 @@ function check(name, fn) {
     if (!text("#drawer-body").includes("账号信息")) throw new Error("抽屉内容不符");
     return true;
   });
-  check("抽屉内可进入三步切换向导", () => {
+  check("抽屉内可进入切换账号确认（默认简单切换、迁移收起）", () => {
     click('[data-act^="wizard|"]');
-    if (!text("#drawer-body").includes("目标程序位")) throw new Error("向导第一步未渲染");
+    const t = text("#drawer-body");
+    if (!t.includes("目标账号")) throw new Error("默认确认未渲染目标账号");
+    if (!t.includes("同时迁移内容（可选）") || !t.includes("不迁移（仅切换账号）")) {
+      throw new Error("默认未标明不迁移 / 迁移区收起");
+    }
     return true;
   });
-  click('[data-act="wiz-next"]');
-  check("向导第二步 = 迁移内容", () => {
-    if (!text("#drawer-body").includes("迁移内容")) throw new Error("第二步未渲染");
+  click('[data-act="wiz-migration-toggle"]');
+  check("展开迁移折叠区 = 迁移内容与来源选择", () => {
+    const t = text("#drawer-body");
+    if (!t.includes("要一并迁移哪些内容")) throw new Error("展开后未渲染迁移内容");
     return true;
   });
-  click('[data-act="wiz-next"]');
-  check("向导第三步 = 确认页", () => {
-    if (!text("#drawer-body").includes("影响")) throw new Error("确认页未渲染");
+  click('[data-act="wiz-opt|sessions"]');
+  check("勾选复制会话后出现会话树与确认信息", () => {
+    const t = text("#drawer-body");
+    if (!t.includes("已选") || !t.includes("影响")) throw new Error("会话树 / 确认信息未渲染");
     return true;
   });
   click("#drawer-close");

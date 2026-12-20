@@ -1,28 +1,29 @@
 /**
- * 跨作用域迁移向导（P4 T04）—— **抽屉内的三步向导**。
+ * WorkBuddy 账号切换：**默认简单确认 + 可选的「同时迁移内容」折叠区**。
  *
- * ## 为什么从「单页模态」改成「抽屉内三步向导」（`P4-MIGRATION-ARCH.md` §3.5）
+ * ## 形态（2026-12-19 用户决定，方案 A）
  *
- * 改造前是**单页模态 `Dialog`**：来源版本 Tabs + 复制会话开关 + 记忆 / 连接器开关 +
- * 三层会话树，**一步到底**。用户看不出「现在在配哪一段、还剩几步」，也**没有确认步**
- * （迁移会写目标账号数据，不可逆）。原型要求「切换账号 = 抽屉内三步向导
- * （目标与来源 → 迁移内容 → 确认）」。
+ * 此前是「抽屉内三步迁移向导（来源 → 迁移内容 → 确认）」，但绝大多数切换只是换登录态、
+ * 不迁移任何内容 —— 三步向导把简单操作拖长，也让它与 Trae / Qoder 的「一次确认」
+ * 体验不一致。现在：
  *
- * ## 抽屉而不是模态（§3.11 / 决策 #5）
+ * 1. 打开即是一枚**统一重启确认框**（`RestartConfirmDialog`，与 Trae / Qoder 同一个），
+ *    默认只显示目标账号与重启风险；
+ * 2. 迁移收进默认**收起**的「同时迁移内容（可选）」折叠区；展开后才出现来源作用域、
+ *    会话树、记忆 / 连接器开关与如实汇总。不展开 ⇒ 不请求任何迁移、也不带会话复制；
+ * 3. 「复制会话常开」配置只在**第一次展开迁移区**时套用默认勾选，不再影响普通切换。
  *
- * 用 Radix `Sheet`（`@radix-ui/react-dialog` 的侧滑封装）—— `role="dialog"` +
- * `aria-modal` + **焦点陷阱** + `Esc` + 关闭后**焦点归还**都是它的默认能力，
- * **不手写**（手写必然与 `ui/dialog.tsx` 漂移）。
- *
- * ## ★ 保留既有行为（不许因向导化而弄丢）
+ * ## 保留的既有行为（不许因简化而弄丢）
  *
  * - `doSwitch`：先 `migrateAccountData`（记忆 / 连接器）再 `switchAccount`（会话复制）；
- * - **统一重启确认**（`RestartConfirmDialog`，§3.15.3）—— 点「执行切换」不直接执行；
+ * - **统一重启确认**（`RestartConfirmDialog`，`isCli={false}`）—— WorkBuddy 桌面是「需重启」客户端；
  * - **权限自愈**：结构化错误码 `permission.denied` ⇒ 每 2s 轮询授权状态并自动恢复；
- * - 进度提示（桌面走 Tauri 事件、webui 走 HTTP 轮询）；
- * - 「复制会话常开」的一次性初始化（`defaultsRef`）。
+ * - **进度统一在账号页主界面**：确认后本弹窗立即关闭，迁移 / 切换 / 启动 / 结果全部走
+ *   `SwitchProgressBanner`（见 `lib/switch-progress.ts`），弹窗内不再有进度遮罩；
+ * - **权限失败重开**：带着原迁移展开状态、勾选与会话选择重开确认框展示授权引导，
+ *   授权恢复后自动重试原选择。
  *
- * ## 能力边界（§1.3 / §3.5 红线）
+ * ## 能力边界（`P4-MIGRATION-ARCH.md` §1.3 / §3.5 红线）
  *
  * 会话复制的来源 = 源 region 的**当前登录账号**（后端 `switchAccount` 无 `sourceAccountId`）；
  * 跨产品（WB→Trae）会话复制**后端不支持** ⇒ 来源只列各作用域**当前账号**，
@@ -30,21 +31,13 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { ExternalLink, Inbox, Loader2 } from "lucide-react";
+import { ChevronDown, ChevronRight, ExternalLink, Inbox } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { accountIdentity, accountDisplayName, identityDisplayName } from "@/components/account-card";
@@ -56,7 +49,6 @@ import {
   SourceAccountPicker,
   type SourceOption,
 } from "@/components/switch-account/source-account-picker";
-import { WizardSteps, type WizardStep } from "@/components/switch-account/wizard-steps";
 import * as api from "@/lib/api";
 import { decodeError } from "@/lib/error-code";
 import { hasCapability } from "@/lib/platforms/registry";
@@ -94,36 +86,21 @@ interface Props {
   /**
    * 「复制会话常开」（设置页 → 账号切换）。
    *
-   * 由调用方注入而不是本组件自己读配置：调用方已经为了置顶读过一次，
-   * 再读一次会出现两个页面各自缓存的配置互相打架。
+   * 只在用户**首次展开**「同时迁移内容」时决定「复制会话」的初值；默认不迁移时完全不生效。
    */
   copySessionsByDefault?: boolean;
   /**
    * 页面级切换状态条控制器（`useSwitchProgress`）。
    *
-   * 抽屉内的遮罩只覆盖「切换正在抽屉里执行」这一段；切换成功后抽屉关闭、
-   * 客户端还在启动 —— 那段时间由页面状态条继续显示，见 `switch-progress-banner.tsx`。
+   * 确认切换后弹窗立即关闭，**所有阶段**（迁移 / 关闭客户端 / 写入 / 启动 / 结果）
+   * 都由账号页主界面的这条状态条呈现（与 Trae / Qoder 一致）。
    */
   switchProgress?: SwitchProgressController;
   /** 轮询确认 WorkBuddy 进程已启动后调用（页面据此刷新顶栏运行态）。 */
   onClientStarted?: () => void;
 }
 
-/**
- * 「复制会话常开」的一次性初始化状态。
- *
- * 会话加载 effect 同时被 `sourceRegion` 变化触发，因此必须把「打开时套用默认值」
- * 与「每次重取会话都重来」区分开：否则用户手动取消勾选之后，只要切一下来源版本，
- * 勾选就会被悄悄恢复成全选。
- */
-interface SwitchDefaults {
-  /** 本次打开是否已经套用过默认值。 */
-  applied: boolean;
-  /** 会话回来后是否还要补一次「全选」（消费后置 false）。 */
-  selectAll: boolean;
-}
-
-/** 迁移向导：WorkBuddy 桌面客户端的三步切换（目标与来源 → 迁移内容 → 确认）。 */
+/** 可选迁移区的折叠状态与默认值在每次**全新打开**时复位；权限失败重开则原样保留。 */
 export function SwitchAccountDialog({
   open,
   onOpenChange,
@@ -135,7 +112,7 @@ export function SwitchAccountDialog({
   onClientStarted,
 }: Props) {
   const t = useT();
-  const [step, setStep] = useState<WizardStep>(1);
+  const [migrationOpen, setMigrationOpen] = useState(false);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [copySessions, setCopySessions] = useState(false);
@@ -152,17 +129,10 @@ export function SwitchAccountDialog({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   /** 展开的节点：类型 / 目录。默认全部展开（三层都可见）。 */
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [busy, setBusy] = useState(false);
-  /**
-   * 统一重启确认框是否打开（P8 T03 / §3.15.3）。
-   *
-   * 切换 WorkBuddy 会**先关再开**，且可能**丢失未保存的文件** ⇒ 点「执行切换」不再直接执行，
-   * 而是先走**同一条**重启确认流程。真正的切换在 `RestartConfirmDialog` 的 `onConfirm` 里发生。
-   */
-  const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
   const [error, setError] = useState("");
   const [currentUid, setCurrentUid] = useState<string | null>(null);
-  const [progress, setProgress] = useState("");
+  /** 「自动重开」勾选初值：全新打开默认 true；权限失败重开时对齐用户上次选择。 */
+  const [defaultAutoReopen, setDefaultAutoReopen] = useState(true);
   /* ★ 权限自愈的**自动重试**：记住用户上次选的 `restart`（它来自确认框回调、**不是 state**），
      授权恢复后**自动重试那次切换** —— 原型 P3 要求「恢复即自动重试」，否则用户得手动再点一次。
      ⚠️ `permissionRetriedRef` 保证**只重试一次**：否则重试又失败 ⇒ 又触发轮询 ⇒ **无限循环**。 */
@@ -170,8 +140,20 @@ export function SwitchAccountDialog({
   const permissionRetriedRef = useRef(false);
   /** 当前切换操作的句柄：进度事件（桌面）与轮询（webui）都写同一份页面状态条。 */
   const opRef = useRef<SwitchProgressHandle | null>(null);
+  /** 同步防重入：确认框回调同一帧连点两次时，`switchProgress.state` 尚未更新，靠 ref 拦住。 */
+  const switchingRef = useRef(false);
+  /** 指向最新一次渲染的 `doSwitch`：授权轮询 effect 只依赖 `[error, t]`，不能捕获旧选择闭包。 */
+  const doSwitchRef = useRef<((restart: boolean) => Promise<void>) | null>(null);
   /** 已进入「等待客户端启动」：后端收尾事件不该再把状态条改回「切换中」。 */
   const launchingRef = useRef(false);
+  /**
+   * 权限失败后**重开确认框**的标记：切换一开始弹窗就关闭（进度统一在账号页状态条），
+   * 权限失败则带着原选择重开并展示授权引导；重开时不能走全新打开的复位
+   * （否则已选的迁移项与会话勾选会被清掉，授权恢复后的自动重试就少迁移了内容）。
+   */
+  const reopenAtConfirmRef = useRef(false);
+  /** 本次打开是否已套用过「复制会话常开」初值（只在首次展开迁移区时套用一次）。 */
+  const migrationOpenedRef = useRef(false);
   /** 降级 / 异常提示（索引库不可读、扫描结果不完整）。普通场景为 null。 */
   const [sessionWarning, setSessionWarning] = useState<string | null>(null);
   /**
@@ -183,26 +165,18 @@ export function SwitchAccountDialog({
   const [sessionSource, setSessionSource] = useState<string | null>(null);
   /**
    * 数据**来源**版本（会话 / 记忆 / 连接器取自哪一版的当前登录账号）。
-   * 缺省等于目标 `region` —— 即同版本内切换，行为与改造前完全一致。
+   * 缺省等于目标 `region` —— 即同版本内迁移，行为与改造前完全一致。
    */
   const [sourceRegion, setSourceRegion] = useState<Region>(region ?? "cn");
-  /** 「从其他作用域选择…」开关（原型 `wiz-cross`）。关时只列当前作用域。 */
+  /** 「从其他作用域选择…」开关。关时只列当前作用域。 */
   const [crossScope, setCrossScope] = useState(false);
-  /** 各 region 的**当前登录账号**展示名（第 1 步「来源账号」用）。 */
+  /** 各 region 的**当前登录账号**展示名（来源账号选择用）。 */
   const [scopeCurrent, setScopeCurrent] = useState<Record<Region, string | null>>({
     cn: null,
     global: null,
   });
-  const defaultsRef = useRef<SwitchDefaults>({ applied: false, selectAll: false });
-
-  // 关闭时清掉本次打开的一次性状态，下次打开重新按配置初始化。
-  useEffect(() => {
-    if (!open) {
-      defaultsRef.current = { applied: false, selectAll: false };
-      // 顺带关掉重启确认框：父抽屉被外部关掉时，别把它单独留在屏幕上。
-      setRestartConfirmOpen(false);
-    }
-  }, [open]);
+  /** 权限自检结果文字（授权引导区用）。 */
+  const [permCheck, setPermCheck] = useState<string | null>(null);
 
   // 监听后端切换进度：桌面端走 Tauri 事件，webui 走 HTTP 轮询
   useEffect(() => {
@@ -210,7 +184,6 @@ export function SwitchAccountDialog({
       const timer = setInterval(() => {
         void api.switchProgress().then((p) => {
           if (p.progress && !launchingRef.current) {
-            setProgress(p.progress);
             opRef.current?.update({ detail: p.progress });
           }
         });
@@ -220,7 +193,6 @@ export function SwitchAccountDialog({
     let unlisten: (() => void) | undefined;
     listen<{ message: string }>("switch-progress", (e) => {
       if (launchingRef.current) return;
-      setProgress(e.payload.message);
       opRef.current?.update({ detail: e.payload.message });
     }).then((fn) => {
       unlisten = fn;
@@ -231,7 +203,7 @@ export function SwitchAccountDialog({
   }, []);
 
   /**
-   * 打开抽屉时复位一次性状态 —— 其中包含「数据来源版本回到目标版本」与「回到第 1 步」。
+   * 打开时复位一次性状态。
    *
    * ★ **`sourceRegion` 绝不能出现在本 effect 的依赖里**：本 effect 会把来源版本重置成
    * 目标版本，一旦被 `sourceRegion` 触发，用户刚点的「国际版」会在下一帧被弹回
@@ -240,31 +212,50 @@ export function SwitchAccountDialog({
    */
   useEffect(() => {
     if (!open) return;
-    setStep(1);
-    setCrossScope(false);
+    if (reopenAtConfirmRef.current) {
+      // 权限失败后的重开：保留迁移展开状态、勾选与会话选择，只展示错误引导。
+      return;
+    }
+    setMigrationOpen(false);
+    setCopySessions(false);
     setMigrateMemory(false);
     setMigrateConnectors(false);
     setSelected(new Set());
     setExpanded(new Set());
     setError("");
+    setCrossScope(false);
     setSourceRegion(region ?? "cn");
     setSessionSource(null);
+    setSessionWarning(null);
+    setSessions([]);
+    setCurrentUid(null);
+    setPermCheck(null);
+    migrationOpenedRef.current = false;
+    setDefaultAutoReopen(true);
+    /* 全新打开：清掉上一次确认留下的重启选择 / 重试标记，避免本次会话列表等
+       别的 `permission.denied` 错误误触发对旧操作的自动重试。权限失败重开时上面已提前 return。 */
+    lastRestartRef.current = null;
+    permissionRetriedRef.current = false;
   }, [open, account, region]);
 
-  // 加载会话：打开时取一次；此后每次改「数据来源版本」都要重取。
+  // 加载会话：迁移区展开就取（开关「复制会话」要等列表回来才可用）；改来源版本也要重取。
   useEffect(() => {
     if (!open || !account) return;
-    if (!defaultsRef.current.applied) {
-      defaultsRef.current.applied = true;
-      defaultsRef.current.selectAll = copySessionsByDefault;
-      setCopySessions(copySessionsByDefault);
+    if (reopenAtConfirmRef.current) {
+      // 权限失败重开：不清空已选会话、也不重新套默认值；消费掉标记。
+      reopenAtConfirmRef.current = false;
+      return;
     }
+    if (!migrationOpen) return;
     // 换了来源版本后，已勾选的 id 属于**另一个版本**的数据，必须清空
-    // （否则会拿 A 版的会话 id 去 B 版复制）。
+    // （否则会拿 A 版的会话 id 去 B 版复制）；旧版本的会话列表也不能留着——
+    // 若本次加载失败，残留的旧列表会被误当成新来源的可选项。
     setSelected(new Set());
+    setSessions([]);
+    setCurrentUid(null);
+    setSessionWarning(null);
+    setSessionSource(null);
     setLoadingSessions(true);
-    // 首次进入时 `sourceRegion` 可能还是上一次的选择，复位后会再跑一次本 effect；
-    // 用 cancelled 丢弃那次过期请求，避免短暂显示「另一个版本」的会话。
     let cancelled = false;
     api
       .listSessions(sourceRegion)
@@ -277,11 +268,6 @@ export function SwitchAccountDialog({
         // 默认全部展开：类型层与目录层一次可见，用户一眼看到「三层」结构。
         const tree = buildSessionTree(res.sessions, t);
         setExpanded(new Set(tree.flatMap((node) => [node.key, ...node.dirs.map((dir) => dir.key)])));
-        // 「复制会话常开」：默认全选，用户仍可逐条取消。
-        if (defaultsRef.current.selectAll) {
-          defaultsRef.current.selectAll = false;
-          setSelected(new Set(res.sessions.map((session) => session.id)));
-        }
       })
       .catch((e) => {
         if (!cancelled) setError(api.asError(e));
@@ -292,28 +278,36 @@ export function SwitchAccountDialog({
     return () => {
       cancelled = true;
     };
-    // 刻意**不**把 `copySessionsByDefault` 放进依赖：它决定的是「打开瞬间的初值」，
-    // 任何在抽屉开着时发生的值变化都不该反过来改动用户当前的选择。
+    // 刻意**不**把 `copySessionsByDefault` 放进依赖：它决定的是「首次展开的初值」，
+    // 任何在面板开着时发生的值变化都不该反过来改动用户当前的选择。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, account, sourceRegion]);
+  }, [open, account, sourceRegion, migrationOpen]);
+
+  // 权限错误状态下用户主动关闭确认框：清掉错误 ⇒ 停止授权轮询，避免「取消后仍自动重试」。
+  // （切换开始时由 doSwitch 自己关框，此时 error 已是空串，这里不会介入。）
+  useEffect(() => {
+    if (!open && error) {
+      setError("");
+      setPermCheck(null);
+    }
+  }, [open, error]);
 
   /**
-   * 取「各 region 当前登录账号」的展示名（第 1 步「来源账号」用）。
+   * 取「各 region 当前登录账号」的展示名（只在迁移区展开时才需要）。
    *
    * 只读 `getStatus`：**来源账号 = 该 region 的当前登录账号**（§1.3 结论 1）——
    * 因此这里**只**需要当前账号的名字，不需要账号库列表（也就不会出现「让用户任选账号」的误导）。
    * 跨作用域开关打开时顺带取另一个 WB region；Trae 侧不可选，无需取名。
    */
   useEffect(() => {
-    if (!open) return;
+    if (!open || !migrationOpen) return;
     let cancelled = false;
     const regions: Region[] = crossScope ? [...REGIONS] : [region ?? "cn"];
     void Promise.all(
       regions.map(async (r): Promise<[Region, string | null]> => {
         try {
           const status = await api.getStatus(r);
-          const name =
-            identityDisplayName(status.current) || null;
+          const name = identityDisplayName(status.current) || null;
           return [r, name];
         } catch {
           return [r, null];
@@ -330,7 +324,7 @@ export function SwitchAccountDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, crossScope, region]);
+  }, [open, migrationOpen, crossScope, region]);
 
   /* ── 派生值 ───────────────────────────────────────────────── */
 
@@ -374,6 +368,15 @@ export function SwitchAccountDialog({
   const programLabel = t("wbAccounts.wizard.programWorkbuddy");
 
   /* ── 交互 ─────────────────────────────────────────────────── */
+
+  function toggleMigrationOpen() {
+    const next = !migrationOpen;
+    setMigrationOpen(next);
+    if (next && !migrationOpenedRef.current) {
+      migrationOpenedRef.current = true;
+      if (copySessionsByDefault) setCopySessions(true);
+    }
+  }
 
   function toggleSession(id: string) {
     setSelected((prev) => {
@@ -419,26 +422,26 @@ export function SwitchAccountDialog({
     if (!next) setSourceRegion(targetRegion);
   }
 
-  function goNext() {
-    setStep((prev) => (prev < 3 ? ((prev + 1) as WizardStep) : prev));
-  }
-
-  function goBack() {
-    setStep((prev) => (prev > 1 ? ((prev - 1) as WizardStep) : prev));
-  }
-
   async function doSwitch(restart: boolean) {
     if (!account) return;
+    /* 同一时刻只允许一轮切换：弹窗关闭后页面仍可操作，防止两轮异步切换互相覆盖
+       `opRef` / `launchingRef` 与页面状态条（页面入口已拦，这里再兜一层）。 */
+    const activePhase = switchProgress?.state?.phase;
+    if (switchingRef.current || activePhase === "switching" || activePhase === "launching") return;
+    switchingRef.current = true;
     const nickname = accountDisplayName(account);
+    /* 迁移区收起 ⇒ 视为什么都不迁移（即使此前展开勾选过又折叠回去）；
+       勾了「复制会话」但一个会话都没选 ⇒ 不发送复制参数。 */
+    const wantSessions = migrationOpen && copySessions && selected.size > 0;
+    const wantMemory = migrationOpen && migrateMemory;
+    const wantConnectors = migrationOpen && migrateConnectors;
     launchingRef.current = false;
-    setBusy(true);
-    setProgress(t("wbAccounts.dialog.switchProgress"));
     setError("");
     /**
      * 页面级状态条：从「开始切换」一直跟到「客户端进程真的在跑」。
      *
-     * 抽屉遮罩只覆盖切换本身；接口返回后客户端往往**还在启动**（后端只是 `spawn` 了进程），
-     * 此时抽屉关闭、遮罩消失 —— 没有状态条的话，用户会以为切换已经结束或根本没成功。
+     * ★ 切换进度**统一显示在账号页主界面**（与 Trae / Qoder 同一条 `SwitchProgressBanner`）：
+     * 确认切换后弹窗立即关闭，页面状态条接管全部阶段，用户始终看着账号列表就知道切到哪一步。
      */
     const op =
       switchProgress?.begin(
@@ -446,6 +449,7 @@ export function SwitchAccountDialog({
         t("shared.switchProgress.preparing"),
       ) ?? null;
     opRef.current = op;
+    onOpenChange(false);
     const parts: string[] = [];
     const warnings: string[] = [];
     try {
@@ -454,20 +458,18 @@ export function SwitchAccountDialog({
       // 且目标账号此刻不是登录账号，其文件不会被占用，故在切换前做最安全。
       // 至少勾选一个迁移范围时才发请求：后端对空范围返回 400「未指定任何迁移范围」，
       // 两者都关时**完全不要调用**，否则用户会看到一个莫名其妙的错误。
-      if (migrateMemory || migrateConnectors) {
-        setProgress(t("wbAccounts.dialog.migrateProgress"));
+      if (wantMemory || wantConnectors) {
         op?.update({ detail: t("wbAccounts.dialog.migrateProgress") });
         // 只请求勾选的分区；未请求的分区不会出现在响应里（见 summarizeMigration）。
         const mig = await api.migrateAccountData(account.id, {
           region,
           sourceRegion,
-          memory: migrateMemory,
-          connectors: migrateConnectors,
+          memory: wantMemory,
+          connectors: wantConnectors,
         });
         parts.push(...summarizeMigration(mig, warnings, t));
       }
 
-      setProgress(t("wbAccounts.dialog.switchProgress"));
       op?.update({
         phase: "switching",
         detail: t("wbAccounts.dialog.switchProgress"),
@@ -479,10 +481,10 @@ export function SwitchAccountDialog({
         // 无论勾选与否，后端都会先关闭 WorkBuddy（运行中写入会被客户端判为
         // 存储被篡改并登出）；`restart=false` 只是切换完成后不再自动拉起。
         restart,
-        // 只有「跨版本」时才显式带来源版本：同版本时它由后端缺省为目标 region，
-        // 少传一个字段就少一处与后端默认值漂移的机会。
-        sourceRegion: sourceRegion === region ? undefined : sourceRegion,
-        copySessionIds: copySessions ? [...selected] : undefined,
+        // 只有「跨版本」且迁移区展开时才显式带来源版本：同版本 / 收起迁移区时由后端按目标
+        // region 处理，避免「折叠前点过的来源」在看不见的情况下继续生效。
+        sourceRegion: migrationOpen && sourceRegion !== region ? sourceRegion : undefined,
+        copySessionIds: wantSessions ? [...selected] : undefined,
       });
       if (res.sessionCopy?.copied.length) {
         parts.push(t("wbAccounts.dialog.copiedSessions", { n: res.sessionCopy.copied.length }));
@@ -501,15 +503,13 @@ export function SwitchAccountDialog({
 
       const separator = t("wbAccounts.dialog.listSeparator");
       if (restart) {
-        /* ★ 自动重开：接口返回只代表「已发起启动」，客户端窗口可能还要十几秒才出现。
-           抽屉先关 / 列表先刷新，状态条继续显示「正在启动」，直到进程探测确认真的在跑。 */
+        /* ★ 自动拉起：接口返回只代表「已发起启动」，客户端窗口可能还要十几秒才出现。
+           列表先刷新，状态条继续显示「正在启动」，直到进程探测确认真的在跑。 */
         const launchText = t("shared.switchProgress.launching", { client: WORKBUDDY_LABEL });
         const launchDetail = t("shared.switchProgress.launchingDetail");
         launchingRef.current = true;
         op?.update({ phase: "launching", title: launchText, detail: launchDetail });
-        setProgress(launchText);
         const toastId = toast.loading(launchText, { description: launchDetail });
-        onOpenChange(false);
         onDone?.();
 
         const started = await waitForClientRunning(
@@ -588,7 +588,6 @@ export function SwitchAccountDialog({
       } else {
         toast.success(t("wbAccounts.dialog.switchedOk", { name: nickname }), { description });
       }
-      onOpenChange(false);
       onDone?.();
     } catch (e) {
       const description = api.asError(e);
@@ -598,13 +597,25 @@ export function SwitchAccountDialog({
         detail: description,
       });
       setError(description);
+      if (permissionDenied(description)) {
+        /* 弹窗在切换开始时已关闭；权限失败要让用户看到授权引导（并保留原选择，
+           授权恢复后按原样自动重试）⇒ 重新打开确认框并保留迁移区展开状态。 */
+        setDefaultAutoReopen(lastRestartRef.current ?? true);
+        reopenAtConfirmRef.current = true;
+        onOpenChange(true);
+      } else {
+        /* 弹窗已关闭，失败不能只写在弹窗里 —— 主界面状态条 + toast 同时给出。 */
+        toast.error(t("shared.switchProgress.failed"), { description });
+      }
     } finally {
       launchingRef.current = false;
       opRef.current = null;
-      setBusy(false);
-      setProgress("");
+      switchingRef.current = false;
     }
   }
+
+  // 始终指向本次渲染的 doSwitch（含最新的迁移展开 / 勾选 / 来源选择），供授权轮询重试使用。
+  doSwitchRef.current = doSwitch;
 
   /** 打开系统设置授权面板（默认完全磁盘访问），供小白一键跳转。 */
   async function openPermissionSettings() {
@@ -617,7 +628,6 @@ export function SwitchAccountDialog({
   }
 
   /** 权限自检：确认完全磁盘访问是否生效。 */
-  const [permCheck, setPermCheck] = useState<string | null>(null);
   async function runPermissionCheck() {
     setPermCheck(t("wbAccounts.dialog.permissionChecking"));
     try {
@@ -662,7 +672,7 @@ export function SwitchAccountDialog({
                只重试**一次**（`permissionRetriedRef`），否则重试再失败 ⇒ 又进轮询 ⇒ **无限循环**。 */
             if (!permissionRetriedRef.current && lastRestartRef.current !== null) {
               permissionRetriedRef.current = true;
-              void doSwitch(lastRestartRef.current);
+              void doSwitchRef.current?.(lastRestartRef.current);
             }
           }
           return;
@@ -680,259 +690,229 @@ export function SwitchAccountDialog({
   }, [error, t]);
 
   const targetName =
-    (account ? accountDisplayName(account) : t("wbAccounts.common.unknownAccount"));
-  const sourceName = scopeCurrent[sourceRegion] ?? null;
-  const runDisabled = busy || (copySessions && selected.size === 0);
+    account ? accountDisplayName(account) : t("wbAccounts.common.unknownAccount");
 
-  return (
-    <>
-      <Sheet open={open} onOpenChange={onOpenChange}>
-        <SheetContent
-          showCloseButton={!busy}
-          className="flex w-full flex-col gap-0 sm:max-w-lg"
-          // 切换进行中不允许用遮罩 / Esc 关掉 —— 否则会留下「半途切换」的窗口。
-          onInteractOutside={(e) => {
-            if (busy) e.preventDefault();
-          }}
-          onEscapeKeyDown={(e) => {
-            if (busy) e.preventDefault();
-          }}
+  const permissionGuide =
+    error && needsPermission ? (
+      <Alert variant="warning" className="min-w-0 break-all">
+        <AlertDescription className="min-w-0 break-all">
+          <div className="min-w-0 break-all">{error}</div>
+          <div className="mt-2 space-y-2">
+            <div className="rounded-md border bg-muted/60 p-3 text-xs text-muted-foreground">
+              <p className="mb-1 font-medium text-foreground">
+                {t("wbAccounts.dialog.permissionTitle")}
+              </p>
+              <ol className="list-decimal space-y-1 pl-4">
+                <li>{t("wbAccounts.dialog.permissionStep1")}</li>
+                <li>{t("wbAccounts.dialog.permissionStep2")}</li>
+                <li>{t("wbAccounts.dialog.permissionStep3")}</li>
+              </ol>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" onClick={openPermissionSettings}>
+                <ExternalLink />
+                {t("wbAccounts.dialog.openFullDisk")}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void api.revealAppInFinder()}
+              >
+                {t("wbAccounts.dialog.showInFinder")}
+              </Button>
+              <Button variant="secondary" size="sm" onClick={runPermissionCheck}>
+                {t("wbAccounts.dialog.checkNow")}
+              </Button>
+            </div>
+          </div>
+          {permCheck && <div className="mt-2 text-xs">{permCheck}</div>}
+        </AlertDescription>
+      </Alert>
+    ) : null;
+
+  const notice = (
+    <div className="space-y-3">
+      {permissionGuide}
+      {/* 会话列表加载等弹窗内错误（非权限）：必须可见，不能只靠底部提示猜原因。 */}
+      {error && !needsPermission ? (
+        <Alert variant="destructive" className="min-w-0 break-all">
+          <AlertDescription className="min-w-0 break-all">{error}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {/* 目标账号：默认（迁移收起）时也让用户一眼确认切到谁。 */}
+      <div className="rounded-md border px-3 py-2.5">
+        <div className="text-xs text-muted-foreground">{t("wbAccounts.wizard.confirmTarget")}</div>
+        <div className="mt-0.5 flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <span className="text-sm font-medium">{targetName}</span>
+          {account ? (
+            <span className="min-w-0 break-all text-xs text-muted-foreground">
+              {accountIdentity(account)}
+            </span>
+          ) : null}
+        </div>
+      </div>
+
+      {/* 可选迁移区：默认收起，不展开就完全不迁移。 */}
+      <div className="rounded-md border">
+        <button
+          type="button"
+          data-act="wiz-migration-toggle"
+          aria-expanded={migrationOpen}
+          onClick={toggleMigrationOpen}
+          className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm hover:bg-accent/40"
         >
-          {busy && (
-            <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-background/85 backdrop-blur-sm">
-              <Loader2 className="size-8 animate-spin text-primary" />
-              <p className="text-sm font-medium">
-                {progress || t("wbAccounts.dialog.switchProgress")}
-              </p>
-              <p className="max-w-xs text-center text-xs text-muted-foreground">
-                {t("wbAccounts.dialog.switchProcessing")}
-              </p>
-            </div>
+          {migrationOpen ? (
+            <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           )}
+          <span className="min-w-0 flex-1 font-medium">
+            {t("wbAccounts.wizard.migrationToggle")}
+          </span>
+          {!migrationOpen ? (
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {t("wbAccounts.wizard.migrationOff")}
+            </span>
+          ) : null}
+        </button>
 
-          <SheetHeader className="shrink-0 gap-2">
-            <SheetTitle>{t("wbAccounts.dialog.switchTitle", { name: targetName })}</SheetTitle>
-            <SheetDescription>{t("wbAccounts.dialog.switchDesc")}</SheetDescription>
-            <div className="pt-1">
-              <WizardSteps step={step} />
-            </div>
-          </SheetHeader>
+        {migrationOpen && account ? (
+          <div className="space-y-4 border-t p-3">
+            <SourceAccountPicker
+              options={sourceOptions}
+              selectedScope={selectedScope}
+              crossScope={crossScope}
+              programLabel={programLabel}
+              onPick={pickSource}
+              onToggleCross={toggleCross}
+            />
 
-          <div className="min-h-0 flex-1 space-y-4 overflow-x-hidden overflow-y-auto p-5">
-            {step === 1 && (
-              <SourceAccountPicker
-                options={sourceOptions}
-                selectedScope={selectedScope}
-                crossScope={crossScope}
-                programLabel={programLabel}
-                onPick={pickSource}
-                onToggleCross={toggleCross}
-              />
-            )}
+            <section className="space-y-2">
+              <h4 className="text-sm font-medium">{t("wbAccounts.wizard.contentTitle")}</h4>
+              <div className="space-y-1.5">
+                <MigrateOption
+                  active={copySessions}
+                  disabled={loadingSessions || sessions.length === 0}
+                  dataAct="wiz-opt|sessions"
+                  title={t("wbAccounts.dialog.copySessions")}
+                  desc={copyHint}
+                  warn={sessionsEmpty}
+                  onToggle={() => setCopySessions((v) => !v)}
+                />
+                <MigrateOption
+                  active={migrateMemory}
+                  dataAct="wiz-opt|memory"
+                  title={t("wbAccounts.dialog.migrateMemory")}
+                  desc={
+                    crossRegion
+                      ? t("wbAccounts.dialog.migrateMemoryDescCross", {
+                          from: regionLabel(sourceRegion),
+                          to: regionLabel(targetRegion),
+                        })
+                      : t("wbAccounts.dialog.migrateMemoryDescSame")
+                  }
+                  onToggle={() => setMigrateMemory((v) => !v)}
+                />
+                <MigrateOption
+                  active={migrateConnectors}
+                  dataAct="wiz-opt|connectors"
+                  title={t("wbAccounts.dialog.migrateConnectors")}
+                  desc={
+                    crossRegion
+                      ? t("wbAccounts.dialog.migrateConnectorsDescCross", {
+                          from: regionLabel(sourceRegion),
+                          to: regionLabel(targetRegion),
+                        })
+                      : t("wbAccounts.dialog.migrateConnectorsDescSame")
+                  }
+                  onToggle={() => setMigrateConnectors((v) => !v)}
+                />
+              </div>
+              {/* 降级警告：索引库不可读 / 不完整。仍允许勾选（降级扫描已列出
+                  projects 下的 jsonl），但必须明确告诉用户数据可能缺失。 */}
+              {sessionWarning && <div className="text-xs text-warning">{sessionWarning}</div>}
+            </section>
 
-            {step === 2 && (
-              <>
-                <section className="space-y-2">
-                  <h4 className="text-sm font-medium">{t("wbAccounts.wizard.contentTitle")}</h4>
-                  <div className="space-y-1.5">
-                    <MigrateOption
-                      active={copySessions}
-                      disabled={loadingSessions || sessions.length === 0}
-                      dataAct="wiz-opt|sessions"
-                      title={t("wbAccounts.dialog.copySessions")}
-                      desc={copyHint}
-                      warn={sessionsEmpty}
-                      onToggle={() => setCopySessions((v) => !v)}
-                    />
-                    <MigrateOption
-                      active={migrateMemory}
-                      dataAct="wiz-opt|memory"
-                      title={t("wbAccounts.dialog.migrateMemory")}
-                      desc={
-                        crossRegion
-                          ? t("wbAccounts.dialog.migrateMemoryDescCross", {
-                              from: regionLabel(sourceRegion),
-                              to: regionLabel(targetRegion),
-                            })
-                          : t("wbAccounts.dialog.migrateMemoryDescSame")
-                      }
-                      onToggle={() => setMigrateMemory((v) => !v)}
-                    />
-                    <MigrateOption
-                      active={migrateConnectors}
-                      dataAct="wiz-opt|connectors"
-                      title={t("wbAccounts.dialog.migrateConnectors")}
-                      desc={
-                        crossRegion
-                          ? t("wbAccounts.dialog.migrateConnectorsDescCross", {
-                              from: regionLabel(sourceRegion),
-                              to: regionLabel(targetRegion),
-                            })
-                          : t("wbAccounts.dialog.migrateConnectorsDescSame")
-                      }
-                      onToggle={() => setMigrateConnectors((v) => !v)}
+            {copySessions && (
+              <section>
+                {loadingSessions ? (
+                  /* 区块加载 ⇒ 骨架（不是「加载中」文字）。 */
+                  <div className="space-y-2" aria-busy="true">
+                    <Skeleton className="h-4 w-40" />
+                    <Skeleton className="h-8 w-full" />
+                    <Skeleton className="h-8 w-full" />
+                    <Skeleton className="h-8 w-5/6" />
+                  </div>
+                ) : sessions.length === 0 ? (
+                  /* 空态四要素（含出口）：出口 = 「跳过会话复制」，即用户此刻能做的下一步。 */
+                  <EmptyState
+                    icon={Inbox}
+                    title={
+                      currentUid
+                        ? t("wbAccounts.dialog.noSessionsCurrent")
+                        : t("wbAccounts.dialog.noSessionsNoCurrent")
+                    }
+                    description={copyHint}
+                    action={
+                      <Button variant="outline" size="sm" onClick={() => setCopySessions(false)}>
+                        {t("wbAccounts.wizard.emptyExit")}
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <div className="max-h-64 overflow-y-auto pr-1">
+                    <SessionTree
+                      tree={tree}
+                      selected={selected}
+                      expanded={expanded}
+                      stats={stats}
+                      onToggleSession={toggleSession}
+                      onToggleType={handleToggleType}
+                      onToggleDir={handleToggleDir}
+                      onToggleExpanded={toggleExpanded}
+                      onSelectAll={handleSelectAll}
                     />
                   </div>
-                  {/* 降级警告：索引库不可读 / 不完整。仍允许勾选（降级扫描已列出
-                      projects 下的 jsonl），但必须明确告诉用户数据可能缺失。 */}
-                  {sessionWarning && (
-                    <div className="text-xs text-warning">
-                      {sessionWarning}
-                    </div>
-                  )}
-                </section>
-
-                {copySessions && (
-                  <section>
-                    {loadingSessions ? (
-                      /* 区块加载 ⇒ 骨架（不是「加载中」文字）。 */
-                      <div className="space-y-2" aria-busy="true">
-                        <Skeleton className="h-4 w-40" />
-                        <Skeleton className="h-8 w-full" />
-                        <Skeleton className="h-8 w-full" />
-                        <Skeleton className="h-8 w-5/6" />
-                      </div>
-                    ) : sessions.length === 0 ? (
-                      /* 空态四要素（含出口）：出口 = 「跳过会话复制」，即用户此刻能做的下一步。 */
-                      <EmptyState
-                        icon={Inbox}
-                        title={
-                          currentUid
-                            ? t("wbAccounts.dialog.noSessionsCurrent")
-                            : t("wbAccounts.dialog.noSessionsNoCurrent")
-                        }
-                        description={copyHint}
-                        action={
-                          <Button variant="outline" size="sm" onClick={() => setCopySessions(false)}>
-                            {t("wbAccounts.wizard.emptyExit")}
-                          </Button>
-                        }
-                      />
-                    ) : (
-                      <SessionTree
-                        tree={tree}
-                        selected={selected}
-                        expanded={expanded}
-                        stats={stats}
-                        onToggleSession={toggleSession}
-                        onToggleType={handleToggleType}
-                        onToggleDir={handleToggleDir}
-                        onToggleExpanded={toggleExpanded}
-                        onSelectAll={handleSelectAll}
-                      />
-                    )}
-                  </section>
                 )}
-              </>
+              </section>
             )}
 
-            {step === 3 && account && (
-              <MigrationSummary
-                target={account}
-                targetIdentity={accountIdentity(account)}
-                sourceName={sourceName}
-                sourceScopeLabel={scopeLabel(selectedScope, t)}
-                programLabel={programLabel}
-                stats={stats}
-                migrate={{
-                  sessions: copySessions,
-                  memory: migrateMemory,
-                  connectors: migrateConnectors,
-                }}
-              />
-            )}
-
-            {error && (
-              <Alert
-                variant={needsPermission ? "warning" : "destructive"}
-                className="min-w-0 break-all"
-              >
-                <AlertDescription className="min-w-0 break-all">
-                  <div className="min-w-0 break-all">{error}</div>
-                  {needsPermission && (
-                    <div className="mt-2 space-y-2">
-                      <div className="rounded-md border bg-muted/60 p-3 text-xs text-muted-foreground">
-                        <p className="mb-1 font-medium text-foreground">
-                          {t("wbAccounts.dialog.permissionTitle")}
-                        </p>
-                        <ol className="list-decimal space-y-1 pl-4">
-                          <li>{t("wbAccounts.dialog.permissionStep1")}</li>
-                          <li>{t("wbAccounts.dialog.permissionStep2")}</li>
-                          <li>{t("wbAccounts.dialog.permissionStep3")}</li>
-                        </ol>
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        <Button variant="outline" size="sm" onClick={openPermissionSettings}>
-                          <ExternalLink />
-                          {t("wbAccounts.dialog.openFullDisk")}
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => void api.revealAppInFinder()}
-                        >
-                          {t("wbAccounts.dialog.showInFinder")}
-                        </Button>
-                        <Button variant="secondary" size="sm" onClick={runPermissionCheck}>
-                          {t("wbAccounts.dialog.checkNow")}
-                        </Button>
-                      </div>
-                    </div>
-                  )}
-                  {permCheck && <div className="mt-2 text-xs">{permCheck}</div>}
-                </AlertDescription>
-              </Alert>
-            )}
+            <MigrationSummary
+              target={account}
+              targetIdentity={accountIdentity(account)}
+              sourceName={scopeCurrent[sourceRegion] ?? null}
+              sourceScopeLabel={scopeLabel(selectedScope, t)}
+              programLabel={programLabel}
+              stats={stats}
+              migrate={{
+                sessions: copySessions,
+                memory: migrateMemory,
+                connectors: migrateConnectors,
+              }}
+            />
           </div>
+        ) : null}
+      </div>
+    </div>
+  );
 
-          <SheetFooter className="shrink-0">
-            <div className="flex items-center gap-2">
-              <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
-                {t("wbAccounts.dialog.cancel")}
-              </Button>
-              <div className="flex-1" />
-              {step > 1 && (
-                <Button variant="outline" data-act="wiz-back" onClick={goBack} disabled={busy}>
-                  {t("wbAccounts.wizard.back")}
-                </Button>
-              )}
-              {step < 3 && (
-                <Button data-act="wiz-next" onClick={goNext} disabled={busy}>
-                  {t("wbAccounts.wizard.next")}
-                </Button>
-              )}
-              {/* ★ 不再直接切换：先走**统一重启确认**（§3.15.3），由确认框决定是否重启。 */}
-              {step === 3 && (
-                <Button
-                  data-act="wiz-run"
-                  onClick={() => setRestartConfirmOpen(true)}
-                  disabled={runDisabled}
-                >
-                  {busy ? <Loader2 className="animate-spin" /> : null}
-                  {busy ? t("wbAccounts.card.switching") : t("wbAccounts.wizard.run")}
-                </Button>
-              )}
-            </div>
-          </SheetFooter>
-        </SheetContent>
-      </Sheet>
-
-      {/* 统一重启确认（P8 T03）：WorkBuddy 桌面是「需重启」客户端 ⇒ `isCli = false`。
-          真正的切换在 `onConfirm` 里发生（先关本框，再由本抽屉的遮罩显示进度）。 */}
-      <RestartConfirmDialog
-        open={restartConfirmOpen}
-        onOpenChange={setRestartConfirmOpen}
-        clientLabel={WORKBUDDY_LABEL}
-        isCli={false}
-        onConfirm={(restart) => {
-          setRestartConfirmOpen(false);
-          // ★ 记住这次的选择 + 重置「已自动重试」标记 ⇒ 授权恢复后可自动重试这一回。
-          lastRestartRef.current = restart;
-          permissionRetriedRef.current = false;
-          void doSwitch(restart);
-        }}
-      />
-    </>
+  return (
+    <RestartConfirmDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      clientLabel={WORKBUDDY_LABEL}
+      isCli={false}
+      width={migrationOpen ? "wide" : "default"}
+      defaultAutoReopen={defaultAutoReopen}
+      notice={notice}
+      onConfirm={(restart) => {
+        // ★ 记住这次的选择 + 重置「已自动重试」标记 ⇒ 授权恢复后可自动重试这一回。
+        lastRestartRef.current = restart;
+        permissionRetriedRef.current = false;
+        void doSwitch(restart);
+      }}
+    />
   );
 }
 

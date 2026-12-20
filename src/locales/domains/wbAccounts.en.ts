@@ -194,12 +194,9 @@ export const en = {
   "wbAccounts.detail.checkedIn": "Checked in today",
 
   // ---- Switch account dialog ----
-  "wbAccounts.dialog.switchTitle": "Switch to \"{name}\"",
-  "wbAccounts.dialog.switchDesc": "Switching closes and restarts WorkBuddy; the auth file is written to the target account.",
   "wbAccounts.dialog.switchProgress": "Switching account…",
   "wbAccounts.dialog.migrateProgress": "Migrating account data…",
   "wbAccounts.dialog.listSeparator": "; ",
-  "wbAccounts.dialog.switchProcessing": "Processing, please don't close this window",
   "wbAccounts.dialog.copySessions": "Copy sessions to target account",
   "wbAccounts.dialog.copyHintLoading": "Loading sessions…",
   "wbAccounts.dialog.copyHintErrorEmpty": "Can't load the session list; copying is unavailable",
@@ -252,15 +249,11 @@ export const en = {
   "wbAccounts.dialog.copiedSessions": "Copied {n} sessions",
   "wbAccounts.dialog.skippedSessions": "Skipped {n} existing copies",
 
-  // ---- Switch account: cross-scope migration wizard (P4 · 3-step wizard in a sheet) ----
+  // ---- Switch account: optional migration section (2026-12-19 moved into a collapsed section) ----
   // ⚠️ State the capability boundary honestly (§1.3 / §3.5 red line): cross-product
   //    (WB→Trae) session copy is NOT supported by the backend ⇒ cross-product sources are
   //    disabled with a reason; NEVER claim "WB→Trae now works".
-  "wbAccounts.wizard.stepsAria": "Migration steps",
-  "wbAccounts.wizard.stepTarget": "Target & source",
-  "wbAccounts.wizard.stepContent": "What to migrate",
-  "wbAccounts.wizard.stepConfirm": "Confirm",
-  // This wizard only switches the WorkBuddy desktop client ⇒ the program is a single value.
+  // This section only switches the WorkBuddy desktop client ⇒ the program is a single value.
   "wbAccounts.wizard.programLabel": "Target program",
   "wbAccounts.wizard.programWorkbuddy": "WorkBuddy desktop",
   // Step 1: source account (only each scope's current account, §1.3 conclusion 1).
@@ -272,6 +265,9 @@ export const en = {
   "wbAccounts.wizard.sourceBadge": "Source",
   "wbAccounts.wizard.sourceUnsupported": "This platform doesn't support session copy (session copy relies on WorkBuddy's session store and cloud ownership)",
   "wbAccounts.wizard.sourceUnsupportedBadge": "Session copy unsupported",
+  // Optional migration section (collapsed by default; collapsed = switch login state only).
+  "wbAccounts.wizard.migrationToggle": "Also migrate content (optional)",
+  "wbAccounts.wizard.migrationOff": "Nothing (switch only)",
   // Step 2: what to migrate (sessions / memory / connectors, sibling switches) + the tree.
   "wbAccounts.wizard.contentTitle": "What else to migrate?",
   "wbAccounts.wizard.treeTitle": "Select sessions to copy",
@@ -296,10 +292,6 @@ export const en = {
   "wbAccounts.wizard.impact": "Impact",
   "wbAccounts.wizard.impactText": "The client will restart; unsaved editor content may be lost.",
   "wbAccounts.wizard.irreversible": "Migration writes to the target account's data; this cannot be undone.",
-  // Navigation.
-  "wbAccounts.wizard.back": "Back",
-  "wbAccounts.wizard.next": "Next",
-  "wbAccounts.wizard.run": "Switch",
 
   // ---- Import accounts dialog ----
   "wbAccounts.dialog.importTitle": "Import accounts",

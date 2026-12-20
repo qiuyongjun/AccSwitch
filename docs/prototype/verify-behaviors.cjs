@@ -713,20 +713,53 @@ async function boot(query) {
 
   /* ══════════ 第二轮（B1~B5）独立核实 ══════════ */
 
-  /* B1 · 向导：来源账号 + 三层会话树 */
+  /* B1 · 切换账号（2026-12-19 方案 A）：默认简单确认 + 迁移折叠区默认收起 */
   const domW = await boot("dest=accounts&open=wizard:a1&hint=0");
   const dW = domW.window.document;
-  check("B1 第 1 步有「来源账号」选择（不再隐含当前账号）", () => {
+  const qW = (sel) => dW.querySelector(sel);
+  const toggleW = () => {
+    const t = qW('[data-act="wiz-migration-toggle"]');
+    if (!t) throw new Error("没有迁移折叠区开关");
+    t.click();
+  };
+  check("B1 默认简单确认：迁移折叠区收起（不显示来源 / 会话树）", () => {
     const t = dW.querySelector("#drawer-body").textContent;
-    if (!t.includes("从哪里迁移")) throw new Error("第 1 步没有来源选择：" + t.slice(0, 80));
+    if (!t.includes("切换") || !t.includes("目标账号")) throw new Error("默认确认未显示目标账号：" + t.slice(0, 120));
+    if (!t.includes("同时迁移内容（可选）") || !t.includes("不迁移（仅切换账号）")) {
+      throw new Error("默认未标明「不迁移（仅切换账号）」：" + t.slice(0, 160));
+    }
+    const tg = qW('[data-act="wiz-migration-toggle"]');
+    if (!tg || tg.getAttribute("aria-expanded") !== "false") throw new Error("折叠区未默认收起（aria-expanded）");
+    if (qW('[data-act="wiz-cross"]') || qW('[data-act="wiz-opt|sessions"]')) {
+      throw new Error("折叠区收起时仍渲染了来源选择 / 迁移开关");
+    }
     return true;
   });
-  check("B1 跨作用域入口存在（打通 WB→Trae 迁移）", () => {
-    if (!dW.querySelector('[data-act="wiz-cross"]')) throw new Error("没有跨作用域入口");
+  toggleW();
+  check("B1 展开折叠区后才出现来源选择与跨作用域入口", () => {
+    const t = dW.querySelector("#drawer-body").textContent;
+    if (!t.includes("从哪里迁移")) throw new Error("展开后没有来源选择：" + t.slice(0, 80));
+    if (qW('[data-act="wiz-migration-toggle"]').getAttribute("aria-expanded") !== "true") {
+      throw new Error("展开后 aria-expanded 不为 true");
+    }
+    if (!qW('[data-act="wiz-cross"]')) throw new Error("没有跨作用域入口");
     return true;
   });
-  dW.querySelector('[data-act="wiz-next"]').click();
-  check("B1 第 2 步是三层的会话树 + 「已选 N / M」计数", () => {
+  qW('[data-act="wiz-cross"]').click();
+  check("B1 跨作用域展开：跨产品来源禁用并如实说明原因", () => {
+    const t = dW.querySelector("#drawer-body").textContent;
+    if (!t.includes("不支持会话复制")) throw new Error("跨产品来源未说明不支持：" + t.slice(0, 160));
+    const off = [...dW.querySelectorAll("#drawer-body [aria-disabled='true']")];
+    if (!off.length) throw new Error("跨产品来源未以禁用态渲染（避免假承诺）");
+    return true;
+  });
+  const sessOpt = () => {
+    const n = qW('[data-act="wiz-opt|sessions"]');
+    if (!n) throw new Error("没有「复制会话」开关");
+    n.click();
+  };
+  sessOpt();
+  check("B1 勾选复制会话后是三层会话树 + 「已选 N / M」计数", () => {
     const t = dW.querySelector("#drawer-body").textContent;
     if (!/已选 \d+ \/ \d+/.test(t)) throw new Error("没有「已选 N / M」计数");
     if (!t.includes("对话") && !t.includes("工作区")) throw new Error("没有类型层");
@@ -746,11 +779,22 @@ async function boot(query) {
     if (Number(m[1]) !== Number(m[2])) throw new Error(`全选后 ${m[1]} != ${m[2]}`);
     return `全不选 0 → 全选 ${m[2]}`;
   });
-  dW.querySelector('[data-act="wiz-next"]').click();
-  check("B1 确认页如实汇总「已选 N 个会话 / M 个目录」", () => {
+  check("B1 确认区如实汇总「已选 N 个会话 / M 个目录」+ 影响 + 不可逆", () => {
     const t = dW.querySelector("#drawer-body").textContent;
-    if (!/已选 \d+ 个会话/.test(t)) throw new Error("确认页没有如实汇总：" + t.slice(0, 120));
-    if (!t.includes("影响")) throw new Error("确认页缺少「影响」说明");
+    if (!/已选 \d+ 个会话/.test(t)) throw new Error("确认区没有如实汇总：" + t.slice(0, 160));
+    if (!t.includes("影响")) throw new Error("确认区缺少「影响」说明");
+    if (!t.includes("不可逆")) throw new Error("确认区缺少「不可逆」提示");
+    return true;
+  });
+  toggleW();
+  check("B1 折叠回默认再确认：不迁移任何内容（折叠即不迁移）", () => {
+    if (qW('[data-act="wiz-migration-toggle"]').getAttribute("aria-expanded") !== "false") {
+      throw new Error("折叠后 aria-expanded 不为 false");
+    }
+    qW('[data-act="wiz-run"]').click();
+    const t = [...dW.querySelectorAll(".toast")].map((x) => x.textContent).join(" | ");
+    if (!t.includes("仅切换登录态")) throw new Error("默认确认未按简单切换处理：" + t);
+    if (t.includes("已复制")) throw new Error("折叠后仍执行了迁移：t" + t);
     return true;
   });
 
@@ -2245,12 +2289,12 @@ async function boot(query) {
     return shown.length + " 行";
   });
 
-  check("★ 固定底栏 = 抽屉唯一的流程出口（用向导切换），不跟正文按钮打架", () => {
+  check("★ 固定底栏 = 抽屉唯一的流程出口（切换账号），不跟正文按钮打架", () => {
     const foot = dD.querySelector("#drawer-foot");
     if (!foot || !foot.classList.contains("show")) throw new Error("抽屉没有固定底栏");
     const btns = [...foot.querySelectorAll("button")];
     if (btns.length !== 1) throw new Error(`底栏按钮 ${btns.length} 个，应为 1 个（多放就又成了两套按钮）`);
-    if (!btns[0].dataset.act.startsWith("wizard|")) throw new Error("底栏不是「带迁移的切换」：" + btns[0].dataset.act);
+    if (!btns[0].dataset.act.startsWith("wizard|")) throw new Error("底栏不是「切换账号」：" + btns[0].dataset.act);
     const bodyActs = [...drawerBody().querySelectorAll("[data-act]")].map((n) => n.dataset.act);
     if (bodyActs.includes(btns[0].dataset.act)) throw new Error("底栏动作在正文里又出现了一次");
     return true;

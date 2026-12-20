@@ -320,7 +320,7 @@ demo 拦截为预期）/ Esc 关抽屉 / **添加抽屉**（本机导入 + PAT�
 | 新 hook | `useSwitchProgress`（操作代次 + 自动收尾）+ `waitForClientRunning`（进程探测轮询，可中止） | `lib/switch-progress.ts` |
 | `QoderAccountsPage` | 切换全程上报状态；自动重开后轮询 `qoder_program_status` 直到桌面版 `running`；超时如实提示 | 卡片 / 抽屉同一条 `doSwitch` |
 | `TraeAccountsPage` | 同上；`launch` 步骤 ok 后轮询 `get_trae_variants`；失败 / 跳过（没装）落警告态 | 卡片的 `doSwitchTo` |
-| `switch-account-dialog`（WB） | 向导进度同步到页面状态条；抽屉关闭后继续显示「正在启动 WorkBuddy」，轮询 `get_status` | 复用同一组件与 hook |
+| `switch-account-dialog`（WB） | 默认走统一重启确认框（与 Trae / Qoder 一致）；迁移内容为确认框内默认收起的折叠区；确认后弹窗立即关闭，迁移 / 关闭 / 写入 / 启动全程由账号页主界面状态条呈现，轮询 `get_status`；权限失败时带着原选择重开确认框展示授权引导 | 复用同一组件与 hook |
 
 **诚实边界**：进度条是**不确定**的（不编百分比）；启动等待超时（60s）落「警告」而不是
 「失败」——登录态确实已经切换，只是客户端没在预期时间内出现，文案明确写「可手动打开客户端」。

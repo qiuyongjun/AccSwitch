@@ -250,13 +250,10 @@ export const zh = {
      它们与上面的 `tokenExpiry` 同属于**凭据**，只是不在「概览」的账号信息里。 */
 
   // ---- 切换账号弹窗 ----
-  "wbAccounts.dialog.switchTitle": "切换到「{name}」",
-  "wbAccounts.dialog.switchDesc": "切换会关闭并重启 WorkBuddy，认证文件将写入目标账号。",
   "wbAccounts.dialog.switchProgress": "正在切换账号…",
   "wbAccounts.dialog.migrateProgress": "正在迁移账号数据…",
   /** 切换结果摘要里多条片段的分隔符（中文用全角分号，英文用逗号）。 */
   "wbAccounts.dialog.listSeparator": "；",
-  "wbAccounts.dialog.switchProcessing": "正在处理中，请勿关闭窗口",
   "wbAccounts.dialog.copySessions": "复制会话到目标账号",
   "wbAccounts.dialog.copyHintLoading": "正在加载会话…",
   "wbAccounts.dialog.copyHintErrorEmpty": "无法加载会话列表，暂不能复制",
@@ -309,13 +306,9 @@ export const zh = {
   "wbAccounts.dialog.copiedSessions": "已复制 {n} 个会话",
   "wbAccounts.dialog.skippedSessions": "跳过 {n} 个已存在副本",
 
-  // ---- 切换账号：跨作用域迁移向导（P4 · 抽屉内三步向导）----
+  // ---- 切换账号：可选迁移区（原跨作用域迁移向导；2026-12-19 收进确认框的折叠区）----
   // ⚠️ 能力边界如实说（§1.3 / §3.5 红线）：跨产品（WB→Trae）会话复制**后端不支持** ⇒
   //    跨产品来源 disabled + 原因；**绝不**写「已打通 WB→Trae」这类假承诺。
-  "wbAccounts.wizard.stepsAria": "迁移步骤",
-  "wbAccounts.wizard.stepTarget": "目标与来源",
-  "wbAccounts.wizard.stepContent": "迁移内容",
-  "wbAccounts.wizard.stepConfirm": "确认",
   // 本向导只切换 WorkBuddy 桌面客户端 ⇒ 程序位是**单值**（只读展示，不做假选择器）。
   "wbAccounts.wizard.programLabel": "目标程序位",
   "wbAccounts.wizard.programWorkbuddy": "WorkBuddy 桌面",
@@ -328,6 +321,9 @@ export const zh = {
   "wbAccounts.wizard.sourceBadge": "来源",
   "wbAccounts.wizard.sourceUnsupported": "该平台不支持会话复制（会话复制依赖 WorkBuddy 的会话存储与云端归属）",
   "wbAccounts.wizard.sourceUnsupportedBadge": "不支持会话复制",
+  // 迁移内容折叠区（默认收起；不展开 = 只切登录态，不迁移）。
+  "wbAccounts.wizard.migrationToggle": "同时迁移内容（可选）",
+  "wbAccounts.wizard.migrationOff": "不迁移（仅切换账号）",
   // 第 2 步：迁移内容（会话 / 记忆 / 连接器平级开关）+ 三层会话树。
   "wbAccounts.wizard.contentTitle": "要一并迁移哪些内容？",
   "wbAccounts.wizard.treeTitle": "选择要复制的会话",
@@ -352,10 +348,6 @@ export const zh = {
   "wbAccounts.wizard.impact": "影响",
   "wbAccounts.wizard.impactText": "客户端将被重启，未保存的编辑器内容可能丢失。",
   "wbAccounts.wizard.irreversible": "迁移会写入目标账号的数据，此操作不可逆。",
-  // 导航。
-  "wbAccounts.wizard.back": "上一步",
-  "wbAccounts.wizard.next": "下一步",
-  "wbAccounts.wizard.run": "执行切换",
 
   // ---- 导入账号弹窗 ----
   "wbAccounts.dialog.importTitle": "导入账号",

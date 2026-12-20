@@ -18,7 +18,7 @@
  * ## 状态语言（§3.6）
  *
  * 本组件是**纯确认**（无异步加载、无列表）：没有区块加载态 / 空态可言 ——
- * 切换进行中的 `<Loader2>` 由调用方的遮罩层承担（如 `switch-account-dialog`），
+ * 切换进行中的进度由调用方接到页头状态条（`SwitchProgressBanner`）呈现，
  * 因此这里**刻意不摆**一个永远转不起来的假 spinner。
  */
 
@@ -97,6 +97,17 @@ export interface RestartConfirmDialogProps {
   /** 非 CLI 动作可替换确认文案，继续复用关闭风险提示与自动重开选择。 */
   copy?: Pick<RestartConfirmCopy, "titleKey" | "descriptionKey" | "warningKey" | "confirmKey">;
   /**
+   * 弹窗宽度档位：默认 `default`（420px）；`notice` 里嵌了可展开的迁移面板等
+   * 内容型区块时由调用方传 `wide`（620px），避免把会话树挤成窄条。
+   */
+  width?: "default" | "wide";
+  /**
+   * 「自动重开」勾选的初值（每次打开时套用；默认 `true`）。
+   * 权限失败重开确认框时传入用户上次实际选择，避免勾选框显示默认值与自动重试口径不一致。
+   * CLI 例外（`copy.autoReopen === false`）忽略此值：不渲染勾选、`restart` 恒为 false。
+   */
+  defaultAutoReopen?: boolean;
+  /**
    * 用户确认。`restart` 为最终选择（**CLI 恒 `false`**）。
    *
    * 调用方拿到后**先关闭本框**再执行切换 —— 切换进行中的进度由调用方自己的遮罩承担。
@@ -121,24 +132,28 @@ export function RestartConfirmDialog({
   isCli,
   notice,
   copy: customCopy,
+  width = "default",
+  defaultAutoReopen = true,
   onConfirm,
 }: RestartConfirmDialogProps) {
   const t = useT();
   const copy = { ...restartConfirmCopy(isCli), ...(!isCli ? customCopy : undefined) };
-  /** 「自动重开」勾选；非 CLI 场景默认勾选（每次打开复位）。 */
+  /** 「自动重开」勾选；非 CLI 场景每次打开按 `defaultAutoReopen` 复位。 */
   const [autoReopen, setAutoReopen] = useState(true);
 
-  // 每次打开都复位成默认「自动重开」：上次取消勾选不该影响下一次确认。
+  // 每次打开都按调用方给的初值复位：默认 true；权限失败重开时是用户上次的真实选择，
+  // 保证勾选框与「授权恢复后自动重试」使用的 restart 口径一致。
   useEffect(() => {
-    if (open) setAutoReopen(true);
-  }, [open]);
+    if (open) setAutoReopen(defaultAutoReopen);
+  }, [open, defaultAutoReopen]);
 
   // CLI 不重开 ⇒ restart 恒 false；非 CLI 由勾选决定。
   const restart = copy.autoReopen ? autoReopen : false;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      {/* 长内容（如 WorkBuddy 展开的迁移面板 / 会话树）在视口内滚动，标题与动作条不被顶出屏幕。 */}
+      <DialogContent width={width} className="max-h-[88vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{t(copy.titleKey, { client: clientLabel })}</DialogTitle>
           <DialogDescription>{t(copy.descriptionKey, { client: clientLabel })}</DialogDescription>

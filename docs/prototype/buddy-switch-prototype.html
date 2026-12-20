@@ -5688,7 +5688,7 @@ function accountDrawerBody(a, tab, editing) {
 
 /** 抽屉底栏：**全抽屉唯一的动作出口** —— 带迁移的切换（正文里的程序位按钮已上移到卡片）。 */
 function accountDrawerFoot(a) {
-  return `<button class="btn primary" data-act="wizard|${a.id}">${ICON.arrowRight}用向导切换（可选迁移内容）</button>`;
+  return `<button class="btn primary" data-act="wizard|${a.id}">${ICON.arrowRight}切换账号</button>`;
 }
 
 function drawerAccount(id, editing) {
@@ -5715,10 +5715,7 @@ function drawerAccount(id, editing) {
   if (editing) setTimeout(() => { const i = $("#remark-input"); if (i) { i.focus(); if (i.select) i.select(); } }, 40);
 }
 
-/* 切换向导：三步。第二步的会话迁移从「布尔」升级为可展开的三层会话树
-   （类型 → 目录 → 会话）。来源账号可显式指定，含跨作用域。
-   opts: { program, source:{scope,id}, pickCross, sessions, memory, connectors,
-           treeSel:Set<"ti/di/si">, openTree:Set<"t0"/"t0/d1"> } */
+/* 切换账号（2026-12-19 方案 A）：默认简单确认；迁移收进默认收起的折叠区。 */
 function sourceAccount(opts) {
   const s = SCOPES[opts.source.scope];
   return s ? s.accounts.find((a) => a.id === opts.source.id) || null : null;
@@ -5754,7 +5751,9 @@ function wizardDefaultOpts(a) {
   const srcAcc = SCOPES[source.scope].accounts.find((x) => x.id === source.id) || null;
   return {
     program: p.programs.find((pg) => pg.installed).id,
-    source, pickCross: false, sessions: true, memory: false, connectors: false,
+    source, pickCross: false,
+    /* 2026-12-19 方案 A：默认只做简单切换；迁移折叠区收起时三个开关一律不生效。 */
+    migrationOpen: false, sessions: false, memory: false, connectors: false,
     openTree: allTreeOpen(srcAcc),
     treeSel: defaultTreeSel(srcAcc),
   };
@@ -5798,94 +5797,99 @@ function treeDirNode(d, ti, di, opts) {
   </div>`;
 }
 
-function drawerWizard(id, step, opts) {
+/* 切换账号（2026-12-19 方案 A）：默认简单确认；迁移收进默认收起的折叠区。
+   opts: { program, source:{scope,id}, pickCross, migrationOpen,
+           sessions, memory, connectors, treeSel:Set<"ti/di/si">, openTree:Set<"t0"/"t0/d1"> } */
+function drawerWizard(id, _step, opts) {
   const a = curScope().accounts.find((x) => x.id === id);
   if (!a) return;
   const p = curPlatform();
-  step = step || 1;
   opts = opts || wizardDefaultOpts(a);
-  state.drawer = { kind: "wizard", id, step, opts };
+  state.drawer = { kind: "wizard", id, opts };
 
-  const stepBar = `<div class="steps">
-    ${[1, 2, 3].map((n, i) => `${i ? '<span class="line"></span>' : ""}
-      <span class="s${step >= n ? " on" : ""}"><i>${n}</i>${["目标程序位", "迁移内容", "确认"][n - 1]}</span>`).join("")}
-  </div>`;
+  const srcAcc = sourceAccount(opts);
+  const tree = srcAcc ? srcAcc.sessionTree : [];
+  const stats = treeStats(tree, opts.treeSel);
+  const srcScopes = opts.pickCross ? Object.keys(SCOPES) : [state.scope];
+  const pg = p.programs.find((x) => x.id === opts.program) || p.programs[0];
 
-  let body = "";
-  if (step === 1) {
-    const srcScopes = opts.pickCross ? Object.keys(SCOPES) : [state.scope];
-    const accRow = (acc, sid) => {
-      const on = opts.source.scope === sid && opts.source.id === acc.id;
-      return `<button class="opt${on ? " on" : ""}" data-act="wiz-src|${sid}|${acc.id}">
-        <span class="avatar" style="width:28px;height:28px;border-radius:8px;font-size:11px;background:${avatarTone(acc.name)}">${initials(acc.name)}</span>
-        <span class="t"><b>${esc(acc.name)}</b><span>${esc(maskEmail(acc.email) || acc.remark || "")}</span></span>
-        ${on ? `<span class="badge info">来源</span>` : ""}
-      </button>`;
-    };
-    body = `
-      <div class="dsec"><h4>把哪个客户端切到 ${esc(a.name)}？</h4>
-        ${p.programs.map((pg) => `<button class="opt${opts.program === pg.id ? " on" : ""}" ${pg.installed ? "" : "disabled"} data-act="wiz-prog|${pg.id}">
-          <span class="ico">${p.mark}</span>
-          <span class="t"><b>${esc(pg.label)}</b><span>${pg.installed ? "已检测到客户端" : "未检测到，需先在设置中接入"}</span></span>
-          ${opts.program === pg.id ? `<span class="badge info">已选</span>` : ""}
-        </button>`).join("")}
-      </div>
-      <div class="dsec">
-        <h4>从哪里迁移内容？</h4>
-        <p class="tiny muted" style="margin:0">默认是当前登录账号；可换成作用域内任一账号，或从其他作用域选择。</p>
-        ${srcScopes.map((sid) => `${srcScopes.length > 1 ? `<div class="tiny muted" style="margin-top:6px">${esc(scopeLabel(sid))}</div>` : ""}
-          ${SCOPES[sid].accounts.length ? SCOPES[sid].accounts.map((acc) => accRow(acc, sid)).join("")
-            : `<div class="tiny muted">该作用域暂无账号</div>`}`).join("")}
-        <button class="btn ghost sm" data-act="wiz-cross">${opts.pickCross ? "仅看当前作用域" : "从其他作用域选择…"}</button>
-      </div>`;
-  } else if (step === 2) {
-    const srcAcc = sourceAccount(opts);
-    const tree = srcAcc ? srcAcc.sessionTree : [];
-    const stats = treeStats(tree, opts.treeSel);
-    const items = [["sessions", "复制会话", "把来源账号的会话按下方选择带过去"], ["memory", "迁移记忆", "同步记忆库内容"], ["connectors", "迁移连接器", "同步 MCP / 连接器配置"]];
-    body = `<div class="dsec"><h4>要一并迁移哪些内容？</h4>
-      ${items.map(([k, l, d]) => `<button class="opt${opts[k] ? " on" : ""}" data-act="wiz-opt|${k}">
-        <span class="ico">${opts[k] ? ICON.check : ICON.arrowRight}</span>
-        <span class="t"><b>${l}</b><span>${d}</span></span>
-        <span class="badge ${opts[k] ? "info" : ""}">${opts[k] ? "迁移" : "跳过"}</span>
-      </button>`).join("")}
-      ${!opts.sessions ? `<p class="tiny muted" style="margin:2px 0 0">不迁移会话时，目标账号保持自己的既有会话。</p>` : ""}
-    </div>
-    ${opts.sessions ? `<div class="dsec">
-      <div class="row"><h4 style="margin:0">选择要复制的会话</h4><div class="grow"></div><span class="tiny muted">已选 ${stats.selected} / ${stats.total}</span></div>
-      <div class="row" style="gap:6px">
-        <button class="btn xs" data-act="wiz-tree-all|1">全选</button>
-        <button class="btn xs" data-act="wiz-tree-all|0">全不选</button>
-        <div class="grow"></div>
-        <span class="tiny muted">来源：${esc(srcAcc ? srcAcc.name : "—")}</span>
-      </div>
-      <div class="tree">${tree.map((t, ti) => treeTypeNode(t, ti, opts)).join("")}</div>
-    </div>` : ""}`;
-  } else {
-    const pg = p.programs.find((x) => x.id === opts.program);
-    const srcAcc = sourceAccount(opts);
-    const stats = treeStats(srcAcc ? srcAcc.sessionTree : [], opts.treeSel);
-    const mig = [];
+  const mig = [];
+  if (opts.migrationOpen) {
     if (opts.sessions) mig.push(stats.selected ? `会话（已选 ${stats.selected} 个会话 / ${stats.dirsSelected} 个目录）` : "会话（未选择任何会话）");
     if (opts.memory) mig.push("记忆");
     if (opts.connectors) mig.push("连接器");
-    body = `<div class="dsec"><h4>确认</h4>
-      <div class="kv"><span class="k">目标账号</span><span class="v"><b>${esc(a.name)}</b> ${esc(maskEmail(a.email) || "")}</span></div>
-      <div class="kv"><span class="k">来源账号</span><span class="v">${srcAcc ? `${esc(srcAcc.name)} · ${esc(scopeLabel(opts.source.scope))}` : "—"}</span></div>
-      <div class="kv"><span class="k">程序位</span><span class="v">${esc(pg.label)}</span></div>
-      <div class="kv"><span class="k">迁移内容</span><span class="v">${mig.join("、") || "不迁移"}</span></div>
-      <div class="kv"><span class="k">影响</span><span class="v">客户端将被重启，未保存的编辑器内容可能丢失</span></div>
-    </div>
-    <div class="dsec"><button class="btn primary" data-act="wiz-run">${ICON.check}执行切换</button></div>`;
+  }
+  const migText = opts.migrationOpen && mig.length ? mig.join("、") : "不迁移";
+
+  let migrationBody = "";
+  if (opts.migrationOpen) {
+    const items = [["sessions", "复制会话", "把来源账号的会话按下方选择带过去"], ["memory", "迁移记忆", "同步记忆库内容"], ["connectors", "迁移连接器", "同步 MCP / 连接器配置"]];
+    migrationBody = `
+      <div class="dsec">
+        <h4>从哪里迁移内容？</h4>
+        <p class="tiny muted" style="margin:0">默认是当前登录账号；来源只限各作用域的当前账号。</p>
+        ${srcScopes.map((sid) => {
+          const sp = PLATFORMS[SCOPES[sid].platform];
+          const sup = sp.capabilities.includes("sessionCopy");
+          const curAcc = currentAccount(sid);
+          if (!sup) return `<div class="opt is-off" aria-disabled="true">
+            <span class="ico">${sp.mark}</span>
+            <span class="t"><b>${esc(scopeLabel(sid))}</b><span>该平台不支持会话复制（会话复制依赖 WorkBuddy 的会话存储与云端归属）</span></span>
+          </div>`;
+          const on = opts.source.scope === sid;
+          return `<button class="opt${on ? " on" : ""}" data-act="wiz-src|${sid}|${curAcc ? curAcc.id : ""}">
+            <span class="ico">${sp.mark}</span>
+            <span class="t"><b>${esc(scopeLabel(sid))}</b><span>${curAcc ? esc(curAcc.name) : "当前登录账号"}</span></span>
+            ${on ? `<span class="badge info">来源</span>` : ""}
+          </button>`;
+        }).join("")}
+        <button class="btn ghost sm" data-act="wiz-cross">${opts.pickCross ? "仅看当前作用域" : "从其他作用域选择…"}</button>
+      </div>
+      <div class="dsec"><h4>要一并迁移哪些内容？</h4>
+        ${items.map(([k, l, d]) => `<button class="opt${opts[k] ? " on" : ""}" data-act="wiz-opt|${k}">
+          <span class="ico">${opts[k] ? ICON.check : ICON.arrowRight}</span>
+          <span class="t"><b>${l}</b><span>${d}</span></span>
+          <span class="badge ${opts[k] ? "info" : ""}">${opts[k] ? "迁移" : "跳过"}</span>
+        </button>`).join("")}
+        ${!opts.sessions ? `<p class="tiny muted" style="margin:2px 0 0">不迁移会话时，目标账号保持自己的既有会话。</p>` : ""}
+      </div>
+      ${opts.sessions ? `<div class="dsec">
+        <div class="row"><h4 style="margin:0">选择要复制的会话</h4><div class="grow"></div><span class="tiny muted">已选 ${stats.selected} / ${stats.total}</span></div>
+        <div class="row" style="gap:6px">
+          <button class="btn xs" data-act="wiz-tree-all|1">全选</button>
+          <button class="btn xs" data-act="wiz-tree-all|0">全不选</button>
+          <div class="grow"></div>
+          <span class="tiny muted">来源：${esc(srcAcc ? srcAcc.name : "—")}</span>
+        </div>
+        <div class="tree">${tree.map((t, ti) => treeTypeNode(t, ti, opts)).join("")}</div>
+      </div>` : ""}
+      <div class="dsec"><h4>确认</h4>
+        <div class="kv"><span class="k">来源账号</span><span class="v">${srcAcc ? `${esc(srcAcc.name)} · ${esc(scopeLabel(opts.source.scope))}` : "—"}</span></div>
+        <div class="kv"><span class="k">迁移内容</span><span class="v">${esc(migText)}</span></div>
+        <div class="kv"><span class="k">影响</span><span class="v">客户端将被重启，未保存的编辑器内容可能丢失</span></div>
+        <p class="tiny muted" style="margin:6px 0 0">迁移会写入目标账号的数据，此操作不可逆。</p>
+      </div>`;
   }
 
-  openDrawer(`${stepBar}
-    ${body}
+  openDrawer(`
+    <div class="dsec">
+      <h4>目标账号</h4>
+      <div class="kv"><span class="k">账号</span><span class="v"><b>${esc(a.name)}</b> ${esc(maskEmail(a.email) || "")}</span></div>
+      <div class="kv"><span class="k">程序位</span><span class="v">${esc(pg.label)}</span></div>
+      <p class="tiny muted" style="margin:6px 0 0">切换会关闭并重新打开 ${esc(p.label)}；未保存的文件可能丢失，请先保存。</p>
+    </div>
+    <div class="dsec">
+      <button class="opt" data-act="wiz-migration-toggle" aria-expanded="${opts.migrationOpen}">
+        <span class="ico">${opts.migrationOpen ? "▾" : "▸"}</span>
+        <span class="t"><b>同时迁移内容（可选）</b><span>${opts.migrationOpen ? "展开后可选择来源、会话 / 记忆 / 连接器" : "不迁移（仅切换账号）"}</span></span>
+        <span class="badge ${opts.migrationOpen ? "info" : ""}">${opts.migrationOpen ? "已展开" : "不迁移"}</span>
+      </button>
+    </div>
+    ${migrationBody}
     <div class="row" style="margin-top:auto;padding-top:12px;border-top:1px solid var(--border)">
       <button class="btn ghost sm" data-act="wizard|${id}">返回详情</button>
       <div class="grow"></div>
-      ${step > 1 ? `<button class="btn sm" data-act="wiz-back">上一步</button>` : ""}
-      ${step < 3 ? `<button class="btn primary sm" data-act="wiz-next">下一步</button>` : ""}
+      <button class="btn primary" data-act="wiz-run">${ICON.check}确认切换</button>
     </div>`, `切换账号 · ${a.name}`);
 }
 
@@ -7514,27 +7518,32 @@ document.addEventListener("click", (e) => {
         } });
       break;
     }
-    case "wizard": stop(); drawerWizard(a1, 1); break;
-    case "wiz-prog": stop(); state.drawer.opts.program = a1; drawerWizard(state.drawer.id, state.drawer.step, state.drawer.opts); break;
+    case "wizard": stop(); drawerWizard(a1); break;
     case "wiz-src": {
       stop();
       const o = state.drawer.opts;
       o.source = { scope: a1, id: a2 };
       o.treeSel = defaultTreeSel(sourceAccount(o));
       o.openTree = allTreeOpen(sourceAccount(o));
-      drawerWizard(state.drawer.id, state.drawer.step, o); break;
+      drawerWizard(state.drawer.id, 0, o); break;
     }
-    case "wiz-cross": stop(); state.drawer.opts.pickCross = !state.drawer.opts.pickCross; drawerWizard(state.drawer.id, state.drawer.step, state.drawer.opts); break;
+    case "wiz-cross": stop(); state.drawer.opts.pickCross = !state.drawer.opts.pickCross; drawerWizard(state.drawer.id, 0, state.drawer.opts); break;
+    case "wiz-migration-toggle": {
+      stop();
+      state.drawer.opts.migrationOpen = !state.drawer.opts.migrationOpen;
+      drawerWizard(state.drawer.id, 0, state.drawer.opts);
+      break;
+    }
     case "wiz-opt": {
       stop();
       const o = state.drawer.opts; o[a1] = !o[a1];
-      drawerWizard(state.drawer.id, 2, o); break;
+      drawerWizard(state.drawer.id, 0, o); break;
     }
     case "wiz-collapse": {
       stop();
       const o = state.drawer.opts;
       o.openTree.has(a1) ? o.openTree.delete(a1) : o.openTree.add(a1);
-      drawerWizard(state.drawer.id, 2, o); break;
+      drawerWizard(state.drawer.id, 0, o); break;
     }
     case "wiz-tree": {
       stop();
@@ -7547,7 +7556,7 @@ document.addEventListener("click", (e) => {
       else { keys.push(a2); }
       const allOn = keys.length > 0 && keys.every((k) => o.treeSel.has(k));
       keys.forEach((k) => allOn ? o.treeSel.delete(k) : o.treeSel.add(k));
-      drawerWizard(state.drawer.id, 2, o); break;
+      drawerWizard(state.drawer.id, 0, o); break;
     }
     case "wiz-tree-all": {
       stop();
@@ -7556,24 +7565,24 @@ document.addEventListener("click", (e) => {
       const tree = src ? src.sessionTree : [];
       if (a1 === "1") tree.forEach((t, ti) => t.dirs.forEach((d, di) => d.sessions.forEach((_, si) => o.treeSel.add(`${ti}/${di}/${si}`))));
       else o.treeSel.clear();
-      drawerWizard(state.drawer.id, 2, o); break;
+      drawerWizard(state.drawer.id, 0, o); break;
     }
-    case "wiz-next": stop(); drawerWizard(state.drawer.id, state.drawer.step + 1, state.drawer.opts); break;
-    case "wiz-back": stop(); drawerWizard(state.drawer.id, state.drawer.step - 1, state.drawer.opts); break;
     case "wiz-run": {
       stop();
       const a = curScope().accounts.find((x) => x.id === state.drawer.id);
       const o = state.drawer.opts, p = curPlatform();
       const srcAcc = sourceAccount(o);
       const stats = treeStats(srcAcc ? srcAcc.sessionTree : [], o.treeSel);
+      /* 迁移折叠区收起 ⇒ 即使之前展开勾选过也一律不迁移（与真实实现 `migrationOpen` 门控一致）。 */
+      const migrated = Boolean(o.migrationOpen);
       p.programs.forEach((x) => { a.programs[x.id] = x.id === o.program; });
       closeDrawer(); renderAll();
       const parts = [];
-      if (o.sessions) parts.push(`已复制 ${stats.selected} 个会话 / ${stats.dirsSelected} 个目录`);
-      if (o.memory) parts.push("记忆已迁移");
-      if (o.connectors) parts.push("连接器已同步");
+      if (migrated && o.sessions) parts.push(`已复制 ${stats.selected} 个会话 / ${stats.dirsSelected} 个目录`);
+      if (migrated && o.memory) parts.push("记忆已迁移");
+      if (migrated && o.connectors) parts.push("连接器已同步");
       toast("ok", `已把 ${p.programs.find((x) => x.id === o.program).label} 切到 ${a.name}`,
-        `来源 ${srcAcc ? srcAcc.name : "—"} · ${parts.join("、") || "未迁移额外内容"}`);
+        parts.length ? `来源 ${srcAcc ? srcAcc.name : "—"} · ${parts.join("、")}` : "仅切换登录态，未迁移内容");
       break;
     }
     case "add-account": stop(); drawerAdd(); break;
