@@ -22,8 +22,9 @@
  * 渲染层 `CreditDivergingBar` 按数据自动决定单/双向（P3 决策 #1），不需要平台分支。
  */
 
-import type { CreditExpiry, TokenStatsGroup, TokenStatsSource } from "@/lib/types";
+import type { CreditExpiry, CreditResource, TokenStatsGroup, TokenStatsSource } from "@/lib/types";
 import type {
+  TraeCreditPackage,
   TraeDailySnapshot,
   TraeTokenBucket,
   TraeTokenStatistics,
@@ -104,35 +105,64 @@ export function traeCreditBars(
 }
 
 /**
- * 积分 · 到期分布数据源：把**合并后的行**（`{ credits, expireAt }`）并成 `CreditExpiry` 形状，
+ * 积分 · 到期分布数据源：优先按**逐包明细**（`row.packages`）构造 `CreditExpiry.resources`，
  * 交给共用的 `expiryBuckets()`（完整 30 天轴、已过期剔除）。
+ *
+ * 只有旧缓存（没有 `packages`）才回退到账号级（`{ credits, expireAt }`）——
+ * 账号级会把整份余额归到最早到期日，**高估**临期积分。
  *
  * ⚠️ 输入是**行**而不是「`uid → 秒` 映射」：合并态下行键已带区域前缀
  * （见 `trae-credits-merge.ts`），用映射会按 uid 折叠两个区域的账号。
  *
- * ⚠️ 行里的 `expireAt` 是**秒**，而 `CreditResource.expireAt` 是**毫秒**（WB 侧同口径）——
+ * ⚠️ 行 / 包里的 `expireAt` 是**秒**，而 `CreditResource.expireAt` 是**毫秒**（WB 侧同口径）——
  * 不换算会让「D+1」变成「D+0.00001」而被当成已过期剔除，**静默少算**。
  */
 export function traeCreditExpiry(
-  rows: readonly { credits: number | null; expireAt: number | null }[],
+  rows: readonly {
+    credits: number | null;
+    expireAt: number | null;
+    packages?: readonly TraeCreditPackage[];
+  }[],
   now: number = Date.now(),
 ): CreditExpiry {
-  const resources = rows
-    .filter((row): row is { credits: number; expireAt: number | null } => row.credits !== null)
-    .map((row) => {
-      const expireAt = row.expireAt !== null && row.expireAt > 0 ? row.expireAt * 1000 : null;
-      return {
-        packageCode: null,
-        packageName: null,
-        total: row.credits,
-        remaining: row.credits,
-        used: 0,
-        status: null,
-        expireAt,
-        expired: expireAt !== null && expireAt <= now,
-        expiringSoon: expireAt !== null && expireAt > now && expireAt - now <= 7 * 86_400_000,
-      };
+  const resources: CreditResource[] = [];
+  const toMs = (expireAt: number | null): number | null =>
+    expireAt !== null && expireAt > 0 ? expireAt * 1000 : null;
+  for (const row of rows) {
+    const packages = row.packages ?? [];
+    if (packages.length > 0) {
+      for (const pack of packages) {
+        const expireAt = toMs(pack.expireAt);
+        const expired = pack.expired || (expireAt !== null && expireAt <= now);
+        resources.push({
+          packageCode: pack.packageCode,
+          packageName: pack.packageName,
+          total: pack.total,
+          remaining: pack.remaining,
+          used: pack.used,
+          status: null,
+          expireAt,
+          expired,
+          expiringSoon:
+            !expired && expireAt !== null && expireAt - now <= 7 * 86_400_000,
+        });
+      }
+      continue;
+    }
+    if (row.credits === null) continue;
+    const expireAt = toMs(row.expireAt);
+    resources.push({
+      packageCode: null,
+      packageName: null,
+      total: row.credits,
+      remaining: row.credits,
+      used: 0,
+      status: null,
+      expireAt,
+      expired: expireAt !== null && expireAt <= now,
+      expiringSoon: expireAt !== null && expireAt > now && expireAt - now <= 7 * 86_400_000,
     });
+  }
   return { ok: true, resources };
 }
 

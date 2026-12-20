@@ -177,12 +177,12 @@ export const en = {
   "qoder.page.usage.creditsView.value": "{remaining} / {total}",
   "qoder.page.usage.creditsView.exceeded": "Exceeded",
   "qoder.page.usage.creditsView.plan": "Plan {plan}",
-  "qoder.page.usage.creditsView.note": "This is a **live balance snapshot** (queried upstream), not daily usage; quota resets by upstream rules.",
+  "qoder.page.usage.creditsView.overviewAria": "Credit balance overview",
+  "qoder.page.usage.creditsView.note": "This is a live balance snapshot (queried upstream), not daily usage; quota resets by upstream rules.",
   "qoder.page.usage.creditsView.empty": "No accounts in this region yet — import one on the Accounts page to see balances.",
   "qoder.page.usage.creditsView.loadFailed": "Couldn't read balances",
   "qoder.page.usage.creditsView.rowFailed": "Failed: {error}",
   "qoder.page.usage.creditsView.partial": "{n} accounts failed (others shown as usual)",
-  "qoder.page.usage.creditsView.reload": "Query again",
 
   // ── OAuth device authorization (added 2026-10-15: the capability was declared long ago) ──
   "qoder.page.accounts.oauth.title": "Device-code sign-in",

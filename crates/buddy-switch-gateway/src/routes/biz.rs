@@ -29,8 +29,8 @@
 //! ⇒ 其余（选号 / 换号 / 熔断 / 账本）**完全共用** —— 这正是 `RelayKind` 的用途。
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use buddy_switch_core::modules::biz_allowlist::is_allowed_path;
@@ -45,6 +45,7 @@ use crate::state::GatewayState;
 pub async fn handler(
     State(state): State<GatewayState>,
     Path(path): Path<String>,
+    RawQuery(query): RawQuery,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
@@ -73,7 +74,35 @@ pub async fn handler(
         state.key_usage.clone(),
         "wb",
     ));
-    biz_for_region(state, record.region, path, body, biz_method, Some(actor)).await
+    let content_type = content_type_of(&headers);
+    biz_for_region(
+        state,
+        record.region,
+        path,
+        query,
+        content_type,
+        body,
+        biz_method,
+        Some(actor),
+    )
+    .await
+}
+
+/// 业务转发要透传的客户端 `Content-Type`（只接受可打印 ASCII 且 ≤128；否则 `None`，
+/// 由出站层按 body 形态回落 `application/json`）。统一网关的 `/biz` 也走这里，保证口径一致。
+pub fn content_type_of(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+        })
+        .map(str::to_string)
 }
 
 /// 客户端方法 → 出站方法（**只允许 GET / POST**，其余明确 405）。
@@ -92,11 +121,15 @@ pub fn biz_method_of(method: &Method) -> Option<BizMethod> {
 /// 一趟业务转发（**认证之后的全部逻辑**）—— 产品线入口与统一网关**共用**这一份实现。
 ///
 /// `state` **按值**传入（`Arc` 句柄，克隆极廉价）⇒ 函数体内既有的 `&state` 写法一行都不用改。
-/// 不接收 `headers`：认证之后一律用网关自己的账号凭据重建出站头（见 `build_auth_headers`）。
+/// 不接收整份 `headers`：认证之后一律用网关自己的账号凭据重建出站头（见 `build_auth_headers`），
+/// 只额外透传客户端 `Content-Type`（`content_type`）与原始查询串（`query`）。
+#[allow(clippy::too_many_arguments)]
 pub async fn biz_for_region(
     state: GatewayState,
     region: Region,
     path: String,
+    query: Option<String>,
+    content_type: Option<String>,
     body: Bytes,
     method: BizMethod,
     // ★ issue #76：调用方的 `KeyActor`（`None` = 无 Key 的本地/测试调用 ⇒ 不判配额、不记账）。
@@ -143,8 +176,11 @@ pub async fn biz_for_region(
         );
     }
 
-    // ③ body **原样透传**（空体合法：签到等就是 POST 空体）。
-    let prepared_body = String::from_utf8_lossy(&body).to_string();
+    // ③ body / query **原样透传**（二进制安全：不做 UTF-8 转换、不解析不改写；
+    //    空体合法：签到等就是 POST 空体；查询串由 `RawQuery` 原样拼回上游 URL）。
+    let query = query
+        .map(|query| query.trim().to_string())
+        .filter(|query| !query.is_empty());
 
     // ④ 走 `relay`（**复用治理层**），`kind = Biz`。
     let outcome = relay::relay(
@@ -154,10 +190,13 @@ pub async fn biz_for_region(
             kind: RelayKind::Biz {
                 path: full_path.clone(),
                 method,
+                query,
+                body,
+                content_type,
             },
             // 业务请求没有「模型」概念：传空串 ⇒ 冷却/熔断按「无模型」维度记，**不与 LLM 混淆**。
             model: String::new(),
-            prepared_body,
+            prepared_body: String::new(),
             // 业务请求不走出站改写管线（body 原样透传）⇒ 脱敏位恒 false，
             // 也就永远不会被降级门误判成「内容前缀拦截」。
             sanitized: false,

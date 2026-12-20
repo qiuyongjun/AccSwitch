@@ -33,6 +33,7 @@ import { ChartFrame } from "@/components/usage/chart-frame";
 import { StatTiles, type StatTile } from "@/components/usage/stat-tiles";
 import * as api from "@/lib/api";
 import { formatCredits } from "@/components/usage/format";
+import { displayText } from "@/lib/display-text";
 import { formatDate } from "@/lib/format";
 import { useAutoRefreshWhenVisible, CREDIT_REFRESH_INTERVAL_MS } from "@/lib/use-auto-refresh";
 import { useT } from "@/lib/i18n";
@@ -76,36 +77,48 @@ export default function QoderCreditsPage() {
   const { busy, run } = useRefreshAction();
   useAutoRefreshWhenVisible(lastRefreshAt, revalidate);
   const refreshButton = (
-    <Button size="sm" variant="outline" disabled={busy || pending} onClick={() => void run(refresh)}>
+    <Button
+      size="sm"
+      variant="outline"
+      disabled={busy || pending}
+      title={t("wbStats.usage.refresh.upstreamHint")}
+      onClick={() => void run(refresh)}
+    >
       <RefreshCw className={busy || pending ? "animate-spin" : undefined} />
-      {t("qoder.page.usage.creditsView.reload")}
+      {busy || pending
+        ? t("wbStats.usage.refresh.upstreamBusy")
+        : t("wbStats.usage.refresh.upstream")}
     </Button>
   );
 
   const tiles = useMemo<StatTile[]>(() => {
     if (!data) return [];
+    /* 一个账号都没读成功时，后端汇总的 remaining / total 是按「成功账号求和」得到的 0，
+       不能把它当成「余额确实为 0」—— 显示 `—`，由「读取失败」tile 说明原因。 */
+    const noOkAccount = data.summary.okAccounts === 0;
     return [
       {
         icon: Coins,
         label: t("qoder.page.usage.creditsView.remaining"),
-        value: formatCredits(data.summary.remaining),
+        value: noOkAccount ? "—" : formatCredits(data.summary.remaining),
         hint: t("qoder.page.usage.unit.credits"),
       },
       {
         icon: Hash,
         label: t("qoder.page.usage.creditsView.total"),
-        value: formatCredits(data.summary.total),
+        value: noOkAccount ? "—" : formatCredits(data.summary.total),
       },
       {
         icon: Users,
         label: t("qoder.page.usage.creditsView.okAccounts"),
-        value: formatCredits(data.summary.okAccounts),
+        value: String(data.summary.okAccounts),
       },
       {
         icon: AlertTriangle,
         label: t("qoder.page.usage.creditsView.failedAccounts"),
         /* 0 个失败是「正常」而不是「未知」⇒ 照实显示 0（这里不该用 `—`）。 */
-        value: formatCredits(data.summary.failedAccounts),
+        value: String(data.summary.failedAccounts),
+        tone: data.summary.failedAccounts > 0 ? "warn" : undefined,
       },
     ];
   }, [data, t]);
@@ -168,13 +181,13 @@ export default function QoderCreditsPage() {
         <span>{t("shared.credit.autoEvery", { n: REFRESH_INTERVAL_MINUTES })}</span>
         {lastRefreshAt > 0 && (
           <span className="tabular-nums">
-            {t("shared.credit.lastRefresh", { time: formatDate(lastRefreshAt) })}
+            {t("wbStats.usage.refresh.updatedAt", { time: formatDate(lastRefreshAt) })}
           </span>
         )}
         <div className="ml-auto">{refreshButton}</div>
       </div>
 
-      <StatTiles tiles={tiles} />
+      <StatTiles tiles={tiles} ariaLabel={t("qoder.page.usage.creditsView.overviewAria")} />
 
       <ChartFrame
         title={t("qoder.page.usage.creditsView.perAccount")}
@@ -183,7 +196,7 @@ export default function QoderCreditsPage() {
       >
         <div className="space-y-3">
           {data.accounts.map((row) => {
-            const name = row.name || row.uid;
+            const name = displayText(row.name) || row.uid;
             if (!row.ok) {
               return (
                 <div key={row.uid} className="flex items-start justify-between gap-3">

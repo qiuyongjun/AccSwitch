@@ -81,7 +81,7 @@ async fn paused_model_gate_returns_503_with_retry_after_instead_of_401() {
     let _guard = guard();
     let home = isolated_home("pause");
     let state = GatewayState::new(GatewayConfig::default());
-    let (_record, key) = state.keys.create("e2e-gate".into(), Region::Cn);
+    let (_record, key) = state.keys.create("e2e-gate".into(), Region::Cn).unwrap();
     let app = router(state.clone());
 
     let model = "glm-5.3";
@@ -203,7 +203,7 @@ async fn single_account_model_cooldown_returns_503_instead_of_401() {
     let _guard = guard();
     let home = isolated_home("single-cooled");
     let state = GatewayState::new(GatewayConfig::default());
-    let (_record, key) = state.keys.create("e2e-single".into(), Region::Cn);
+    let (_record, key) = state.keys.create("e2e-single".into(), Region::Cn).unwrap();
     let app = router(state.clone());
 
     let model = "glm-5.3";
@@ -320,7 +320,7 @@ async fn abandoned_probe_is_returned_when_the_request_has_no_model_verdict() {
         },
         ..Default::default()
     });
-    let (_record, key) = state.keys.create("e2e-probe".into(), Region::Cn);
+    let (_record, key) = state.keys.create("e2e-probe".into(), Region::Cn).unwrap();
     let app = router(state.clone());
 
     let model = "glm-5.3";

@@ -33,7 +33,7 @@ async fn main() {
 
     // 临时 Key：用 pid 命名，避免与用户自己的 Key 混淆；跑完删。
     let name = format!("live-check-{}", std::process::id());
-    let (record, plaintext) = store.create(name.clone(), TraeVariant::default());
+    let (record, plaintext) = store.create(name.clone(), TraeVariant::default()).unwrap();
     println!("[setup] 已创建临时 Key「{name}」前缀 {}", record.prefix);
 
     let result = run_checks(&state, &plaintext).await;

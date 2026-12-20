@@ -13,11 +13,10 @@
 //! - `pool`：账号池参数属于**各产品线自己的配置**（WB / Trae 各一份）。统一入口不持池，
 //!   它只做「按命名空间把请求交给对应产品线的中继」⇒ 池的治理参数仍由各自那份配置决定。
 //!
-//! ## 独有的两个键
+//! ## 独有的键
 //!
 //! - `namespaces`：本入口**启用**哪些命名空间。未列出的：不解析、不列清单、调用返回 400。
-//! - `default_namespace`：裸模型名落到哪个命名空间。**默认 `None` = 拒绝** ——
-//!   统一入口下没有前缀就没有来源，静默挑一个是「看起来在工作、实际打错上游」的典型。
+//!   裸模型名没有前缀就没有来源，一律拒绝 —— 不提供「默认落哪个命名空间」的兜底。
 
 use std::path::PathBuf;
 
@@ -54,8 +53,6 @@ pub struct UnifiedGatewayConfig {
     pub log_keep: usize,
     /// 是否记录请求体（默认关）。
     pub log_bodies: bool,
-    /// 每把 Key 的限流（每分钟；`None` = 不限）。
-    pub per_key_rate_limit: Option<u32>,
     /// 单轮最大换号次数。
     pub max_rotate: usize,
     /// 是否做出站指纹脱敏。
@@ -70,8 +67,6 @@ pub struct UnifiedGatewayConfig {
     pub max_body_mb: usize,
     /// 启用的命名空间 id 列表。
     pub namespaces: Vec<String>,
-    /// 裸模型名的默认命名空间；`None` = 拒绝。
-    pub default_namespace: Option<String>,
 }
 
 impl Default for UnifiedGatewayConfig {
@@ -83,7 +78,6 @@ impl Default for UnifiedGatewayConfig {
             allow_non_loopback: false,
             log_keep: 200,
             log_bodies: false,
-            per_key_rate_limit: None,
             max_rotate: 3,
             sanitize_fingerprints: true,
             prompt_mode: "passthrough".to_string(),
@@ -95,7 +89,6 @@ impl Default for UnifiedGatewayConfig {
             namespaces: gateway_namespace::default_specs()
                 .map(|spec| spec.id.to_string())
                 .collect(),
-            default_namespace: None,
         }
     }
 }
@@ -128,7 +121,7 @@ impl UnifiedGatewayConfig {
         core_config::atomic_write(&file, &content).map_err(|error| error.to_string())
     }
 
-    /// 校验：命名空间 id 必须在册、`default_namespace` 同理。
+    /// 校验：命名空间 id 必须在册。
     ///
     /// ★ **保存时拒绝**（而不是静默丢弃）：用户填了一个拼错的 id，静默丢弃会让他
     /// 「明明加了却没生效」；明确报错并给出在册清单，一次就说清。
@@ -141,15 +134,24 @@ impl UnifiedGatewayConfig {
                 ));
             }
         }
-        if let Some(default) = &self.default_namespace {
-            if gateway_namespace::parse(default).is_none() {
-                return Err(format!(
-                    "默认命名空间「{default}」不在册。当前在册：{}",
-                    known_ids().join(" / ")
-                ));
-            }
-        }
         Ok(())
+    }
+
+    /// 生效启用集的**唯一计算点**（返回 `(列表, 是否回落到默认集)`）。
+    ///
+    /// 空列表、或列表里全是已退役 / 不在册的 id（过滤后为空）⇒ 回落默认集。
+    /// 「展示」（[`Self::enabled_namespaces`]）与「判定」（[`Self::is_enabled`]）必须
+    /// 共用本函数 —— 各按一套口径时，空配置会出现「`/v1/models` 列出 6 条、每个请求
+    /// 却 400 `namespace_not_enabled`」的自相矛盾（2026-12-20 审查）。
+    fn enabled_specs_with_fallback(&self) -> (Vec<&'static NamespaceSpec>, bool) {
+        let enabled: Vec<&'static NamespaceSpec> = gateway_namespace::all_specs()
+            .iter()
+            .filter(|spec| self.namespaces.iter().any(|id| id == spec.id))
+            .collect();
+        if enabled.is_empty() {
+            return (gateway_namespace::default_specs().collect(), true);
+        }
+        (enabled, false)
     }
 
     /// 本入口**实际启用**的命名空间（按命名空间表的展示顺序，不是配置文件里数组的顺序）。
@@ -162,23 +164,25 @@ impl UnifiedGatewayConfig {
     /// 中途保存过一次空配置就自锁了。UI 已经禁止取消最后一条，这里对**手改配置文件**
     /// 也做同样的兜底，并打一行说明（不静默）。
     pub fn enabled_namespaces(&self) -> Vec<&'static NamespaceSpec> {
-        let enabled: Vec<&'static NamespaceSpec> = gateway_namespace::all_specs()
-            .iter()
-            .filter(|spec| self.namespaces.iter().any(|id| id == spec.id))
-            .collect();
-        if enabled.is_empty() {
+        let (enabled, fell_back) = self.enabled_specs_with_fallback();
+        if fell_back {
             eprintln!(
-                "[unified-gateway] namespaces 为空 ⇒ 回落默认集（{}），否则统一入口会变成「怎么调都 400」的死入口",
+                "[unified-gateway] namespaces 为空（或全是不在册的 id）⇒ 回落默认集（{}），否则统一入口会变成「怎么调都 400」的死入口",
                 known_ids().join(" / ")
             );
-            return gateway_namespace::default_specs().collect();
         }
         enabled
     }
 
-    /// 是否启用了某个命名空间（不做「空列表回落」——调用方应先经 [`Self::enabled_namespaces`]）。
+    /// 是否启用了某个命名空间。
+    ///
+    /// **与 [`Self::enabled_namespaces`] 同一条规则**（含空列表回落默认集）——
+    /// 调用方（`guard_namespace` / `/biz`）拿它做请求准入，不能比对外展示的那份窄。
     pub fn is_enabled(&self, id: &str) -> bool {
-        self.namespaces.iter().any(|item| item == id)
+        self.enabled_specs_with_fallback()
+            .0
+            .iter()
+            .any(|spec| spec.id == id)
     }
 }
 
@@ -228,14 +232,12 @@ mod tests {
         let mut expected = vec![
             "allow_non_loopback",
             "bind_addr",
-            "default_namespace",
             "enabled",
             "log_bodies",
             "log_keep",
             "max_body_mb",
             "max_rotate",
             "namespaces",
-            "per_key_rate_limit",
             "prompt_file",
             "prompt_mode",
             "port",
@@ -272,7 +274,6 @@ mod tests {
         assert_eq!(config.bind_addr, default.bind_addr);
         assert_eq!(config.max_body_mb, DEFAULT_MAX_BODY_MB);
         assert_eq!(config.sticky_ttl_ms, default.sticky_ttl_ms);
-        assert!(config.default_namespace.is_none(), "裸名默认必须是拒绝");
         assert_eq!(config.namespaces, default.namespaces);
     }
 
@@ -330,28 +331,38 @@ mod tests {
         let error = config.validate().expect_err("不在册的 id 必须被拒绝");
         assert!(error.contains("wb-cnx"), "应回显出错的那个 id：{error}");
         assert!(error.contains("wb-cn"), "应给出在册清单：{error}");
-
-        // 默认命名空间同理
-        // 变体标识，不是命名空间
-        let config = UnifiedGatewayConfig {
-            default_namespace: Some("trae".into()),
-            ..Default::default()
-        };
-        assert!(
-            config.validate().is_err(),
-            "变体标识不该被接受为默认命名空间"
-        );
     }
 
-    /// `is_enabled` 只看配置本身（不做空列表回落 —— 那由 `enabled_namespaces` 负责）。
+    /// ★★ `is_enabled` 与 `enabled_namespaces` 必须是**同一条规则**（含空列表回落）。
+    ///
+    /// 回归背景（2026-12-20 审查）：改造前两者各说各话 —— 空 `namespaces` 时
+    /// `/v1/models` 按回落集列出 6 条、每个 `guard_namespace` 却用原始列表判成
+    /// 「全未启用」，统一入口变成「怎么调都 400」的死入口。
+    ///
+    /// 可证伪：把 `is_enabled` 改回 `self.namespaces.iter().any(...)` ⇒ 前两条断言红。
     #[test]
-    fn is_enabled_reads_the_raw_list() {
+    fn is_enabled_shares_the_empty_list_fallback_with_enabled_namespaces() {
         let mut config = UnifiedGatewayConfig::default();
         config.namespaces.clear();
-        assert!(!config.is_enabled("wb-cn"));
+        assert!(
+            config.is_enabled("wb-cn"),
+            "空列表必须与 enabled_namespaces 一样回落默认集"
+        );
+        assert!(config.is_enabled("trae-global"));
+        assert!(
+            !config.is_enabled("traework-cn"),
+            "已退役 id 不得被回落集放行"
+        );
+
+        // 全是已退役/不在册 id ⇒ 过滤后为空，同样回落默认集（与 enabled_namespaces 一致）
         config.namespaces = vec!["traework-cn".into()];
-        assert!(config.is_enabled("traework-cn"));
-        assert!(!config.is_enabled("traework-global"));
+        assert!(config.is_enabled("wb-cn"));
+        assert!(!config.is_enabled("traework-cn"));
+
+        // 非空且含在册 id ⇒ 只认显式列出的那几条
+        config.namespaces = vec!["wb-cn".into()];
+        assert!(config.is_enabled("wb-cn"));
+        assert!(!config.is_enabled("trae-cn"));
     }
 
     /// 落盘文件名是**对外事实**（文档与用户手改文件都用它）⇒ 钉住文件名，不是断言

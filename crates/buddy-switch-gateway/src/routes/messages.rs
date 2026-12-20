@@ -86,6 +86,22 @@ pub async fn messages_for_region(
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
 
+    // ★ 独立端口收到「看起来是统一网关命名空间前缀」的模型名 ⇒ 400 `namespace_not_parsed_here`
+    //   （§4.3-⑤ / D6）。Anthropic 错误体形状。
+    if matches!(
+        policy,
+        crate::routes::chat::PrefixPolicy::RegionPrefix { .. }
+    ) {
+        let port = state.config_snapshot().await.port;
+        if let Some(error) = crate::routes::reject_unified_namespace_on_legacy_port(
+            &requested_model,
+            port,
+            "WorkBuddy 网关",
+        ) {
+            return anthropic_error(error);
+        }
+    }
+
     // 模型名前缀路由：与 `/v1/chat/completions` **同一策略对象**（见 `PrefixPolicy`）——
     // 统一入口传 `AlreadyResolved`，此处**不再**解析 `cn:` / `global:`。
     let model = match policy {

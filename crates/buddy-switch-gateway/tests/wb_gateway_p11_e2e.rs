@@ -103,7 +103,7 @@ async fn wb_disabled_model_is_hidden_from_models_and_rejected_on_call() {
     let _guard = guard();
     let home = isolated_home("disable");
     let state = GatewayState::new(GatewayConfig::default());
-    let (_record, key) = state.keys.create("e2e-wb".into(), Region::Cn);
+    let (_record, key) = state.keys.create("e2e-wb".into(), Region::Cn).unwrap();
     let app = router(state.clone());
 
     // 目标模型必须在**内置兜底清单**里，否则「少一条」无从谈起。
@@ -180,8 +180,11 @@ async fn wb_disabled_in_one_region_does_not_hide_the_other() {
     let _guard = guard();
     let home = isolated_home("region-iso");
     let state = GatewayState::new(GatewayConfig::default());
-    let (_cn_rec, cn_key) = state.keys.create("e2e-wb-cn".into(), Region::Cn);
-    let (_gl_rec, global_key) = state.keys.create("e2e-wb-global".into(), Region::Global);
+    let (_cn_rec, cn_key) = state.keys.create("e2e-wb-cn".into(), Region::Cn).unwrap();
+    let (_gl_rec, global_key) = state
+        .keys
+        .create("e2e-wb-global".into(), Region::Global)
+        .unwrap();
     let app = router(state.clone());
 
     // CN 与 Global 的内置清单都含 `glm-5.3`（前提）。

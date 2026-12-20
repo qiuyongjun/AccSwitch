@@ -38,6 +38,8 @@ export interface CachedResource<T> {
   pending: boolean;
   /** 已经格式化过的错误文案（用 `api.asError`，与页面改造前的 `setError` 同源）。 */
   error: string | null;
+  /** 最后一次成功写入快照的时刻（ms）；`0` = 尚未成功取到过。 */
+  updatedAt: number;
   /** 强制取一次新值并等待完成。**变更操作之后必须调用它**，否则界面停在变更前。 */
   refresh: () => Promise<void>;
   /**
@@ -144,6 +146,7 @@ export function useCachedResource<T>(
     loading: key !== null && data === undefined && entry?.error == null,
     pending: entry?.pending === true,
     error: entry?.error == null ? null : asError(entry.error),
+    updatedAt: entry?.at ?? 0,
     refresh,
     refreshWithResult,
     revalidate,

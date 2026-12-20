@@ -50,6 +50,22 @@ pub enum GatewayError {
     },
     /// 请求参数不合法 → 400
     BadRequest(String),
+    /// 模型名带**统一网关命名空间前缀**（`wb-cn:` 这类），却打到了不解析命名空间的
+    /// 产品线独立端口 → 400 `namespace_not_parsed_here`（§4.3-⑤ / D6）。
+    ///
+    /// 不加这条的话，`wb-cn:x` 会被原样转发上游 ⇒ 用户只看到「模型不存在」，
+    /// 联想不到是端口用错了。
+    NamespaceNotParsed {
+        /// 客户端实际填写的模型名（回显，方便用户对照）。
+        model: String,
+        /// 当前监听端口。
+        port: u16,
+        /// 产品线展示名（WorkBuddy / Trae / Qoder 网关）。
+        product: &'static str,
+        /// 统一网关当前端口（取自统一网关配置，缺省 57892）—— 提示文案不能写死默认端口，
+        /// 改过端口的用户会被引到错误的地址。
+        unified_port: u16,
+    },
     /// 模型被用户禁用 → **403**（明确拒绝，不是笼统 4xx 里的 400；P11 §3.18.1）。
     ///
     /// 与 `/v1/models` 的过滤**同源**（读同一份 `disabled` 存储 + 同一个 [`crate::disabled_models::is_disabled`]）——
@@ -257,7 +273,7 @@ impl GatewayError {
                 UpstreamErrorKind::Server => 502,
                 UpstreamErrorKind::Client => 400,
             },
-            GatewayError::BadRequest(_) => 400,
+            GatewayError::BadRequest(_) | GatewayError::NamespaceNotParsed { .. } => 400,
             // 403 = 明确拒绝（凭据有效、请求合法，但该模型被用户禁用）。
             GatewayError::ModelDisabled { .. } => 403,
             // 503 = 并发占满。凭据正常、几秒内自愈 ⇒ 让客户端退避重试，别去改登录态。
@@ -307,6 +323,7 @@ impl GatewayError {
                 UpstreamErrorKind::Client => "client",
             },
             GatewayError::BadRequest(_) => "bad_request",
+            GatewayError::NamespaceNotParsed { .. } => "namespace_not_parsed_here",
             GatewayError::ModelDisabled { .. } => "model_disabled",
             GatewayError::PoolBusy { .. } => "pool_busy",
             GatewayError::ModelGatePaused { .. } => "model_gate_paused",
@@ -333,6 +350,15 @@ impl GatewayError {
             //   「上游只发了这么多」与「网关截掉了」（issue #67 因此无法核对上游原文）。
             GatewayError::Upstream { message, .. } => truncate_upstream_message(message),
             GatewayError::BadRequest(message) => message.clone(),
+            GatewayError::NamespaceNotParsed {
+                model,
+                port,
+                product,
+                unified_port,
+            } => format!(
+                "模型名 `{model}` 看起来是统一网关的命名空间前缀，但本端口（{port}，{product}）不解析命名空间。\
+                 请改用统一网关 http://127.0.0.1:{unified_port}/v1，或去掉前缀后重试"
+            ),
             // 与 Trae 侧共用同一句文案（`disabled_models::disabled_message`），避免两处漂移。
             GatewayError::ModelDisabled { scope, model } => {
                 crate::disabled_models::disabled_message(*scope, model)

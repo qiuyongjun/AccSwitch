@@ -26,13 +26,15 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use buddy_switch_core::modules::qoder::region::QoderRegion;
 
 /* ★ issue #76：策略类型**直接复用** WorkBuddy 侧那一套（`crate::apikey`）。
-三条产品线的 Key 策略语义完全相同，各定义一份必然漂移。 */
-use crate::apikey::{KeyPolicy, QuotaMode, QuotaPeriod, QuotaUnit, ScopeMode};
+三条产品线的 Key 策略语义完全相同，各定义一份必然漂移。
+鉴权比较也复用同一份实现（常量时间比较 + sha256），安全属性只定义一次。 */
+use crate::apikey::{
+    constant_time_eq, sha256_hex, KeyPolicy, QuotaMode, QuotaPeriod, QuotaUnit, ScopeMode,
+};
 
 /// 新 Key 的前缀字面量（创建时 `sk-qoder-<secret 前 4 位>`）。
 ///
@@ -145,13 +147,6 @@ impl QoderApiKeyRecord {
     }
 }
 
-/// `sha256` 十六进制小写。
-fn sha256_hex(value: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(value.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
-
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -202,11 +197,31 @@ impl QoderApiKeyStore {
         &self.path
     }
 
-    /// 读取 Key 列表（文件缺失 / 损坏 ⇒ 空表）。
+    /// 读取 Key 列表（文件缺失 / 损坏 ⇒ 空表）—— 只供展示与鉴权（空表 = 全部拒绝）。
     pub fn load(&self) -> Vec<QoderApiKeyRecord> {
         match std::fs::read_to_string(&self.path) {
             Ok(text) => serde_json::from_str::<Vec<QoderApiKeyRecord>>(&text).unwrap_or_default(),
             Err(_) => Vec::new(),
+        }
+    }
+
+    /// 读账本并区分「不存在 / 可读 / 损坏」—— **所有写路径的唯一入口**。
+    ///
+    /// 损坏时 `load()` 容错成空表只可给展示与鉴权；写路径若也走它，`create` 会
+    /// 「空表 + 新记录」整库覆盖 ⇒ 永久抹掉全部旧 Key。
+    fn load_checked(&self) -> Result<Vec<QoderApiKeyRecord>, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => serde_json::from_str::<Vec<QoderApiKeyRecord>>(&text).map_err(|error| {
+                format!(
+                    "Qoder API Key 台账损坏，已拒绝写入以免覆盖原数据（{}）：{error}",
+                    self.path.display()
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(format!(
+                "读取 Qoder API Key 台账失败，已拒绝写入以免覆盖原数据（{}）：{error}",
+                self.path.display()
+            )),
         }
     }
 
@@ -254,7 +269,7 @@ impl QoderApiKeyStore {
             scope_accounts: Vec::new(),
             scope_groups: Vec::new(),
         };
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         records.push(record.clone());
         self.save(&records)?;
         Ok((record, secret))
@@ -266,11 +281,11 @@ impl QoderApiKeyStore {
         if trimmed.is_empty() {
             return None;
         }
-        let hash = sha256_hex(trimmed);
+        let digest = sha256_hex(trimmed);
         let records = self.load();
-        let record = records
-            .iter()
-            .find(|record| record.hash == hash && !record.is_revoked())?;
+        let record = records.iter().find(|record| {
+            constant_time_eq(record.hash.as_bytes(), digest.as_bytes()) && !record.is_revoked()
+        })?;
         self.touch(&record.id);
         Some(record.clone())
     }
@@ -278,7 +293,14 @@ impl QoderApiKeyStore {
     /// 记录一次使用（写盘失败**忽略** —— 使用时间戳是统计信息，不能阻断请求）。
     pub fn touch(&self, id: &str) {
         let _guard = self.guard();
-        let mut records = self.load();
+        // 损坏 / 不可读 ⇒ 跳过（不覆盖原台账；使用时间是统计信息，不该阻断请求）。
+        let mut records = match self.load_checked() {
+            Ok(records) => records,
+            Err(error) => {
+                eprintln!("[qoder-gateway] {error}（跳过 lastUsedAt 回写）");
+                return;
+            }
+        };
         if let Some(record) = records.iter_mut().find(|record| record.id == id) {
             record.last_used_at = Some(now_ms());
             let _ = self.save(&records);
@@ -292,7 +314,7 @@ impl QoderApiKeyStore {
     pub fn update_policy(&self, id: &str, policy: KeyPolicy) -> Result<(), String> {
         let policy = policy.normalized()?;
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let mut found = false;
         for record in records.iter_mut() {
             if record.id == id {
@@ -315,7 +337,7 @@ impl QoderApiKeyStore {
 
     pub fn revoke(&self, id: &str) -> Result<(), String> {
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let record = records
             .iter_mut()
             .find(|record| record.id == id)
@@ -330,7 +352,7 @@ impl QoderApiKeyStore {
     /// 恢复吊销（清 `revoked_at`；未吊销 ⇒ 可读错误）。
     pub fn restore(&self, id: &str) -> Result<(), String> {
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let record = records
             .iter_mut()
             .find(|record| record.id == id)
@@ -345,7 +367,7 @@ impl QoderApiKeyStore {
     /// 删除（**仅已吊销可删** —— 未吊销必须先吊销，防误删在用凭据）。
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let _guard = self.guard();
-        let records = self.load();
+        let records = self.load_checked()?;
         let record = records
             .iter()
             .find(|record| record.id == id)
@@ -613,6 +635,45 @@ mod tests {
             Ok(true),
             "闸门释放后吊销必须成功"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ★★ 台账损坏时写路径必须**拒绝写入**（不覆盖原文件），而不是容错成空表再整库覆盖。
+    ///
+    /// 改造前 `create` 走 `load()`（损坏 ⇒ 空表）→ push → save：一次 JSON 损坏就永久
+    /// 抹掉全部旧 Key。可证伪：把写路径改回 `self.load()` ⇒ 本用例红。
+    #[test]
+    fn corrupt_ledger_is_never_overwritten_by_writes() {
+        let (store, path) = temp_store();
+        let corrupt = r#"[{"id":"broken","name":"x""#;
+        std::fs::write(&path, corrupt).unwrap();
+
+        let error = store
+            .create("新".into(), QoderRegion::Cn)
+            .expect_err("台账损坏时 create 必须失败，不能覆盖原文件");
+        assert!(error.contains("损坏"), "错误要可读地点明台账损坏：{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            corrupt,
+            "失败的 create 不得改写原台账"
+        );
+
+        for error in [
+            store.revoke("any").unwrap_err(),
+            store.restore("any").unwrap_err(),
+            store.delete("any").unwrap_err(),
+            store
+                .update_policy("any", KeyPolicy::default())
+                .unwrap_err(),
+        ] {
+            assert!(
+                error.contains("损坏"),
+                "写操作应报台账损坏而不是「找不到该 Key」：{error}"
+            );
+        }
+        // touch 是统计信息：损坏时静默跳过，但同样不得覆盖原文件
+        store.touch("any");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
         let _ = std::fs::remove_file(&path);
     }
 }

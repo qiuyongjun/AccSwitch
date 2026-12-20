@@ -104,6 +104,20 @@ pub async fn chat_for_region(
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
 
+    // ★ 独立端口收到「看起来是统一网关命名空间前缀」的模型名 ⇒ 400 `namespace_not_parsed_here`
+    //   （§4.3-⑤ / D6）：不解析命名空间的端口原样转发只会让用户看到「模型不存在」。
+    //   统一网关转来的请求（`AlreadyResolved`）不做此检查，否则可能误伤二次前缀形态的模型名。
+    if matches!(policy, PrefixPolicy::RegionPrefix { .. }) {
+        let port = state.config_snapshot().await.port;
+        if let Some(error) = crate::routes::reject_unified_namespace_on_legacy_port(
+            &requested_model,
+            port,
+            "WorkBuddy 网关",
+        ) {
+            return openai_error(error);
+        }
+    }
+
     // 模型名前缀路由（`cn:` / `global:`）。默认只剥离「同域」前缀（纯归一化，不改路由）；
     // 跨域前缀需显式开关，否则返回可诊断的 400 —— 静默改名会让上游报「模型不存在」，
     // 把「配置没开」误报成「模型名写错」，排查成本极高。
@@ -304,6 +318,7 @@ pub async fn chat_for_region(
                         &account,
                         &uid,
                         &model,
+                        key.as_deref(),
                         envelope,
                     )
                     .await;
@@ -362,6 +377,7 @@ async fn envelope_error_response(
     account: &str,
     uid: &str,
     model: &str,
+    key: Option<&crate::apikey::KeyActor>,
     envelope: crate::protocol::error_sniffer::SniffedError,
 ) -> Response {
     use crate::error::GatewayError;
@@ -374,11 +390,9 @@ async fn envelope_error_response(
     state.log.record(
         RequestMeta {
             endpoint: "/v1/chat/completions",
-            // 这条路径（200 信封错误）拿不到 Key（`envelope_error_response` 不是
-            // 认证之后的函数）⇒ 记 `None`。不影响「按密钥看用量」：这类请求本来
-            // 就没进过成功记账路径。
-            key_id: None,
-            key_scope: None,
+            // 与成功路径同口径记录 Key 归属：请求已计入配额，日志必须查得到归属。
+            key_id: key.map(|actor| actor.key_id.clone()),
+            key_scope: key.map(|actor| actor.scope),
             method: "POST",
             region,
             account: account.to_string(),

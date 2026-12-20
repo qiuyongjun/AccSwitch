@@ -186,6 +186,22 @@ export function usageWindowSpanDays(window: UsageWindow, now: number = Date.now(
   return span;
 }
 
+/**
+ * 「被窗口筛没」空态的出口：可查询的最宽范围（最多 90 天，锚在今天）。
+ *
+ * 不再写死 `{ preset: 30 }` —— 当前窗口已经包含这 30 天时，点了等于没点。
+ */
+export function usageWindowWidest(now: number = Date.now()): UsageWindow {
+  return { kind: "custom", from: usageWindowEarliestKey(now), to: todayKey(now) };
+}
+
+/** 当前窗口是否已覆盖可查询的最宽范围（此时再给「扩大范围」出口没有意义）。 */
+export function isWidestUsageWindow(window: UsageWindow, now: number = Date.now()): boolean {
+  const widest = usageWindowBounds(usageWindowWidest(now), now);
+  const bounds = usageWindowBounds(window, now);
+  return bounds.from <= widest.from && bounds.to >= widest.to;
+}
+
 /** 窗口当前对应哪一个 `.seg` 档位。 */
 export function usageWindowMode(window: UsageWindow): UsageWindowMode {
   if (window.kind === "today") return "today";

@@ -369,7 +369,7 @@ impl UpstreamClient {
         self.forward_with_method(
             url,
             headers,
-            body,
+            body.into_bytes(),
             signal,
             user_agent,
             reqwest::Method::POST,
@@ -391,7 +391,7 @@ impl UpstreamClient {
         &self,
         url: &str,
         mut headers: HashMap<String, String>,
-        body: String,
+        body: Vec<u8>,
         signal: Option<watch::Receiver<bool>>,
         user_agent: &str,
         method: reqwest::Method,
@@ -446,18 +446,23 @@ impl UpstreamClient {
         }
     }
 
-    /// **业务请求出站**（P12 T03 · 本地路由）：URL = `billing_base + path`，头走 [`account::build_auth_headers`]。
+    /// **业务请求出站**（P12 T03 · 本地路由）：URL = `billing_base + path`（+ 客户端原始
+    /// 查询串），头 = 账号凭据头 + 按 body 形态决定的 `Content-Type`（见 [`biz_headers`]）。
     ///
     /// 与 [`Self::chat_stream_with`] 的差异**只有两处**（**路径基址 + 头构造**）——
     /// 出站与结果分类**完全复用** [`Self::forward_with`]。
     ///
-    /// ⚠️ **body 原样透传**：业务请求不是 LLM 协议，**不做任何改写**（不调 `chat_body_for`）。
+    /// ⚠️ **body 原样按字节透传**（`&[u8]`）：业务请求不是 LLM 协议，**不做任何改写**，
+    /// 也不做 UTF-8 转换（二进制安全）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn forward_biz_with(
         &self,
         region: Region,
         acc: &Value,
         path: &str,
-        body_json: &str,
+        query: Option<&str>,
+        body: &[u8],
+        content_type: Option<&str>,
         signal: Option<watch::Receiver<bool>>,
         method: reqwest::Method,
     ) -> UpstreamChatResult {
@@ -471,17 +476,10 @@ impl UpstreamClient {
                 }
             }
         };
-        let url = format!("{}{path}", region_spec(region).billing_base);
-        let headers = account::build_auth_headers(acc);
-        self.forward_with_method(
-            &url,
-            headers,
-            body_json.to_string(),
-            signal,
-            &user_agent,
-            method,
-        )
-        .await
+        let url = biz_url(region_spec(region).billing_base, path, query);
+        let headers = biz_headers(acc, body.len(), content_type);
+        self.forward_with_method(&url, headers, body.to_vec(), signal, &user_agent, method)
+            .await
     }
 
     /// 同 [`Self::chat_stream`]，但允许调用方注入额外出站头（会话头族 / 派生标识）。
@@ -841,6 +839,49 @@ impl UpstreamClient {
             identity::chat_user_agent(region, region_spec(region).fallback_app_version, None)
         })
     }
+}
+
+/// 业务出站的 URL：`{base}{path}`，客户端原始查询串**原样拼回**（`RawQuery` 不带 `?`）。
+///
+/// 单独抽成纯函数便于单测：路径已由白名单拒绝 `?` / `#`（`biz_allowlist::is_plain_path`），
+/// 因此这里只见「路径段 + 合法查询串」，不可能被 query 改写 host / 路径。
+fn biz_url(base: &str, path: &str, query: Option<&str>) -> String {
+    let query = query
+        .map(|query| query.trim().trim_start_matches('?'))
+        .filter(|query| !query.is_empty());
+    match query {
+        Some(query) => format!("{base}{path}?{query}"),
+        None => format!("{base}{path}"),
+    }
+}
+
+/// 业务出站头：账号凭据头 + 按 body 形态决定的 `Content-Type`。
+///
+/// - 空 body（典型 GET）⇒ **不发送** `Content-Type`（此前恒发 `application/json`）；
+/// - 非空 body 且客户端给了合法 `Content-Type`（可打印 ASCII、≤128）⇒ 原样透传；
+/// - 否则回落 `application/json`。
+fn biz_headers(
+    account: &Value,
+    body_len: usize,
+    content_type: Option<&str>,
+) -> HashMap<String, String> {
+    let mut headers = account::build_auth_headers(account);
+    if body_len == 0 {
+        headers.remove("Content-Type");
+    } else {
+        let valid = content_type.map(str::trim).filter(|ct| {
+            !ct.is_empty()
+                && ct.len() <= 128
+                && ct
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+        });
+        headers.insert(
+            "Content-Type".to_string(),
+            valid.unwrap_or("application/json").to_string(),
+        );
+    }
+    headers
 }
 
 /// 共享 CLI 请求头（刷新 / 目录使用）。
@@ -1283,5 +1324,67 @@ mod tests {
         let source = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
         let once = chat_body_for(Region::Global, source);
         assert_eq!(chat_body_for(Region::Global, &once), once);
+    }
+
+    /// ★ 业务转发 URL 必须拼回客户端查询串（2026-12-20 审查修复）。
+    #[test]
+    fn biz_url_preserves_the_client_query_string() {
+        let base = "https://www.codebuddy.cn";
+        assert_eq!(
+            biz_url(base, "/activity/x", None),
+            format!("{base}/activity/x")
+        );
+        assert_eq!(
+            biz_url(base, "/activity/x", Some("")),
+            format!("{base}/activity/x"),
+            "空查询串不产生裸 `?`"
+        );
+        assert_eq!(
+            biz_url(base, "/activity/x", Some("page=2&size=10")),
+            format!("{base}/activity/x?page=2&size=10")
+        );
+        assert_eq!(
+            biz_url(base, "/activity/x", Some("?page=2")),
+            format!("{base}/activity/x?page=2"),
+            "已带 `?` 的入参不得拼成 `??page=2`"
+        );
+    }
+
+    /// ★ 业务出站头：空体不发 `Content-Type`；非空体透传合法客户端值，否则回落 JSON。
+    #[test]
+    fn biz_headers_derive_content_type_from_body_and_client_value() {
+        let account = json!({
+            "access_token": "tok",
+            "uid": "u1",
+            "enterpriseId": "e1",
+        });
+
+        // 空 body（GET）⇒ 不发送 Content-Type，但凭据头照旧
+        let empty = biz_headers(&account, 0, Some("text/plain"));
+        assert!(
+            !empty.contains_key("Content-Type"),
+            "空体请求不该带 Content-Type：{empty:?}"
+        );
+        assert_eq!(
+            empty.get("Authorization").map(String::as_str),
+            Some("Bearer tok")
+        );
+
+        // 非空 body + 客户端合法值 ⇒ 原样透传
+        let passthrough = biz_headers(&account, 4, Some("text/plain; charset=utf-8"));
+        assert_eq!(
+            passthrough.get("Content-Type").map(String::as_str),
+            Some("text/plain; charset=utf-8")
+        );
+
+        // 非空 body + 缺省 / 非法值 ⇒ 回落 application/json（非法值含 CR/LF 拒绝）
+        for content_type in [None, Some(""), Some("text/plain\r\nX-Injected: 1")] {
+            let fallback = biz_headers(&account, 4, content_type);
+            assert_eq!(
+                fallback.get("Content-Type").map(String::as_str),
+                Some("application/json"),
+                "content_type={content_type:?} 应回落 application/json"
+            );
+        }
     }
 }

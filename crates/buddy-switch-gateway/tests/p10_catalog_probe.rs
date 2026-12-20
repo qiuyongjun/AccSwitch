@@ -57,9 +57,12 @@ async fn probe_failure_does_not_block_key_creation() {
 
     let state = GatewayState::new(GatewayConfig::default());
 
-    // ① 「接入」动作：创建 Key。`keys.create` 签名返回 `(record, plaintext)`（**非 Result**）
-    //    ⇒ 本身不可失败；这里把它作为「接入成功」的事实来源。
-    let (_record, plaintext) = state.keys.create("p10-verify".to_string(), Region::Cn);
+    // ① 「接入」动作：创建 Key。`keys.create` 返回 `Result<(record, plaintext), String>`
+    //    （仅台账损坏 / 不可读时失败）；这里把它作为「接入成功」的事实来源。
+    let (_record, plaintext) = state
+        .keys
+        .create("p10-verify".to_string(), Region::Cn)
+        .unwrap();
     assert!(!plaintext.is_empty(), "创建 Key 应返回一次性明文");
     let created = state
         .keys

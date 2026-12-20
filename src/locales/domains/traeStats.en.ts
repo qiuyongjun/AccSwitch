@@ -45,8 +45,6 @@ export const en = {
   //    platform-agnostic credits labels); only Trae-specific strings live here.
   // =====================================================================
   "trae.stats.credits.subtitle": "Remaining credits, daily change and history for each Trae account.",
-  "trae.stats.credits.sync": "Sync credits",
-  "trae.stats.credits.syncing": "Syncing",
   "trae.stats.credits.refreshDone": "Credits refreshed",
   "trae.stats.credits.refreshFailed": "Failed to refresh",
   "trae.stats.credits.refreshPartial": "{ok} succeeded, {failed} failed",
@@ -62,24 +60,22 @@ export const en = {
   "trae.stats.credits.dailyTitle": "Daily credits flow",
   "trae.stats.credits.dailyNote": "Up = check-in rewards　Down = chat spend",
   "trae.stats.credits.dailyAria": "Two-way bar chart of daily credits flow (rewards up, spend down)",
-  "trae.stats.credits.expiryEmpty": "Nothing expires within the next 30 days.",
 
   // ---- The prototype's two donuts (WB has no data source ⇒ not rendered) ----
   "trae.stats.credits.accountShareTitle": "Token share by account",
-  "trae.stats.credits.shareNote": "Last {days} days (does not follow the window)",
+  "trae.stats.credits.shareNote": "Last {days} days (window start to today)",
+  "trae.stats.credits.shareNoteTop": "Last {days} days (window start to today) · top {limit} only",
   "trae.stats.credits.accountShareAria": "Donut chart of cumulative token share per account",
-  "trae.stats.credits.accountShareEmpty": "No account has produced usage yet.",
   "trae.stats.credits.statusTitle": "Gateway status codes",
-  "trae.stats.credits.statusNote": "Last {days} days (does not follow the window)",
+  "trae.stats.credits.statusNote": "Last {days} days (window start to today)",
   "trae.stats.credits.statusAria": "Donut chart of gateway response status codes",
-  "trae.stats.credits.statusEmpty": "No gateway requests in this scope.",
 
-  // ---- Credits ledger ----
-  "trae.stats.credits.flowNote": "Current window · newest first",
+  // ---- Credits ledger (source is check-in history, not daily spend) ----
+  "trae.stats.credits.flowNote": "Check-in records · current window · newest first",
+  "trae.stats.credits.flowNoteRetained": "Check-in records · current window · newest first · only the last {days} days retained",
   "trae.stats.credits.recordEarned": "Credits earned",
+  "trae.stats.credits.recordNeutral": "Already checked in (no change)",
   "trae.stats.credits.recordSpent": "Credits spent",
-  "trae.stats.credits.flowEmptyTitle": "No credits ledger yet",
-  "trae.stats.credits.flowEmptyBody": "Run a check-in or “Sync credits” once and the daily credits changes will be listed here.",
 
   // ---- Empty states ----
   "trae.stats.credits.trendEmptyAccounts": "No account data yet. Add an account and the credits statistics show up here.",

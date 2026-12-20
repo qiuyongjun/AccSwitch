@@ -1047,7 +1047,11 @@ mod tests {
                 local_date_string(now).unwrap(),
             ]
         );
-        assert_eq!(stats["daily"].as_array().unwrap().len(), 3, "daily 仍逐日补 0");
+        assert_eq!(
+            stats["daily"].as_array().unwrap().len(),
+            3,
+            "daily 仍逐日补 0"
+        );
     }
 
     #[test]

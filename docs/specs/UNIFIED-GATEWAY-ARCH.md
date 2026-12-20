@@ -200,7 +200,7 @@ pub fn parse(id: &str) -> Option<NamespaceTarget> {
 
 ### 3.1 统一网关配置 `~/.buddy-switch/gateway_unified.json`
 
-**与 `GatewayConfig` 同名的键一律同义**，只多 2 个键。
+**与 `GatewayConfig` 同名的键一律同义**，只多 `namespaces` 一个键。
 
 ```json
 {
@@ -210,16 +210,13 @@ pub fn parse(id: &str) -> Option<NamespaceTarget> {
   "allow_non_loopback": false,
   "log_keep": 200,
   "log_bodies": false,
-  "per_key_rate_limit": null,
   "max_rotate": 3,
   "sanitize_fingerprints": true,
   "prompt_mode": "passthrough",
   "prompt_file": null,
   "sticky_ttl_ms": 1800000,
-  "pool": {},
   "max_body_mb": 8,
-  "namespaces": ["wb-cn", "wb-global", "trae-cn", "trae-global"],
-  "default_namespace": null
+  "namespaces": ["wb-cn", "wb-global", "trae-cn", "trae-global"]
 }
 ```
 
@@ -231,7 +228,8 @@ pub fn parse(id: &str) -> Option<NamespaceTarget> {
 | 键 | 含义 | 默认 |
 |:--|:--|:--|
 | `namespaces` | 本入口**启用**哪些命名空间（未列出的：不解析、不列清单、调用报 400 `namespace_not_enabled`） | §2.3 的 4 条 |
-| `default_namespace` | 裸模型名落到哪个命名空间；**`null` = 拒绝**（你选的） | `null` |
+
+- 裸模型名一律拒绝（`namespace_prefix_required`），**不提供**默认命名空间兜底。
 
 - ⚠️ 键集要有**精确钉死**的契约测试（照 `gateway_config_serializes_with_snake_case_keys`）；`max_body_mb` 在 **router 构建期固化** ⇒ 改值**要重启**。
 - ⚠️ **不含** `allow_model_region_prefix`（那是 WB 独立端口的键）—— 统一入口**不认** `cn:` / `global:` 前缀（§4.3-⑤）。
@@ -507,9 +505,11 @@ llm-pi-ai:
 
 - `config.rs` —— `UnifiedGatewayConfig`（`~/.buddy-switch/gateway_unified.json`）。键名与 `GatewayConfig` 同义；
   **有意不含** `allow_model_region_prefix`（属 WB 独立端口）与 `pool`（属各产品线）—— **有专门用例钉住这一点**。
-  独有的两个键：`namespaces`（默认取派生层 4 条，**不抄字面量**）、`default_namespace`（默认 `None` = 拒绝裸名）。
+  独有的键：`namespaces`（默认取派生层 4 条，**不抄字面量**；裸模型名一律拒绝，无默认命名空间兜底）。
   ★ `enabled_namespaces()` **按命名空间表顺序**返回（与配置文件书写顺序无关）；**空列表回落默认集**
-  （否则手改配置会自锁成「怎么调都 400」的死入口）。
+  （否则手改配置会自锁成「怎么调都 400」的死入口）。**请求准入 `is_enabled()` 与它共用同一套
+  回落规则**（2026-12-20 修复：此前 `is_enabled` 只读原始列表，空配置下 `/v1/models` 报 6 条已启用、
+  所有请求却 400 `namespace_not_enabled`）。
 - `apikey.rs` —— `UnifiedApiKeyRecord` / `UnifiedApiKeyStore`（`gateway_unified_keys.json`，前缀 `sk-uni-`）。
   归属是 `namespaces: Vec<String>` + `biz_namespace`；**独立的第三份 Key 库**（不复用另两份，理由见模块头）。
   `create` **会失败**（校验授权集：非空 / 在册 / biz 必须也在授权集内且是 WB）；吊销可逆、删除仅限已吊销；

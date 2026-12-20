@@ -3174,7 +3174,11 @@ async fn api_gateway_create_key(Json(body): Json<Value>) -> Response {
         .filter(|name| !name.is_empty())
         .unwrap_or("未命名")
         .to_string();
-    let (record, plaintext) = state.keys.create(name, region);
+    let (record, plaintext) = match state.keys.create(name, region) {
+        Ok(created) => created,
+        // 台账损坏 / 不可读 ⇒ 明确报错（不覆盖原文件、不假装创建成功）。
+        Err(error) => return json_err(error, StatusCode::BAD_REQUEST),
+    };
     // ★ 「接入即识别」（P10 §1.6 / ✅ #6）：同桌面端 —— 创建 Key 成功后**后台探测**该 region
     // （复用全仓唯一探测入口 `catalog_probe::probe_region`，它只用本 region 的凭据）。
     // fire-and-forget：探测失败不得阻断接入（§3.17.1 规则 3）；服务端已在 tokio 上下文，
@@ -4392,11 +4396,11 @@ async fn api_trae_create_api_key(Json(body): Json<Value>) -> Response {
         .to_string();
     let variant = parse_trae_variant(body.get("variant").and_then(Value::as_str));
     let state = crate::trae_gateway_host::shared_state();
-    json_ok(buddy_switch_gateway::trae::apikey::create_response(
-        &state.key_store,
-        name,
-        variant,
-    ))
+    match buddy_switch_gateway::trae::apikey::create_response(&state.key_store, name, variant) {
+        Ok(body) => json_ok(body),
+        // 台账损坏 / 不可读 ⇒ 明确报错（不覆盖原文件、不假装创建成功）。
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
 }
 
 /// POST /api/trae/gateway/keys/revoke —— 吊销 Key（`{id}`）。
@@ -5687,7 +5691,6 @@ mod tests {
                 "allow_non_loopback",
                 "log_keep",
                 "log_bodies",
-                "per_key_rate_limit",
                 "max_rotate",
                 "sanitize_fingerprints",
                 "prompt_mode",

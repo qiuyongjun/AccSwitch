@@ -78,11 +78,20 @@ pub fn is_allowed_path(path: &str) -> bool {
 ///
 /// 拒绝任何穿越尝试（`..` / `//` / `\`）与控制字符 —— 白名单是「确知安全」的清单，
 /// 不该靠下游归一化兜底。`\` 也要拒：部分解析器把它当 `/`（Windows 路径语义）。
+///
+/// ⚠️ `?` / `#` 同样拒绝（2026-12-20 审查）：路径经 axum 解码后会被拼进上游 URL，
+/// 未拒时 `%3F` / `%23` 解码出的分隔符能把「白名单内的前缀」变成任意 query / fragment
+/// （真实业务路径只含路径段，查询串走单独的 `RawQuery` 透传）。
 fn is_plain_path(path: &str) -> bool {
     if !path.starts_with('/') {
         return false;
     }
-    if path.contains("..") || path.contains("//") || path.contains('\\') {
+    if path.contains("..")
+        || path.contains("//")
+        || path.contains('\\')
+        || path.contains('?')
+        || path.contains('#')
+    {
         return false;
     }
     !path.chars().any(char::is_control)
@@ -177,6 +186,19 @@ mod tests {
     fn allows_encoded_but_harmless_paths() {
         assert!(is_allowed_path("/v2/plugin/user/%E4%B8%AD%E6%96%87"));
         assert!(is_allowed_path("/v2/billing/meter/daily-checkin%20retry"));
+    }
+
+    /// ★ 编码后的 `?` / `#` 也必须拒绝：解码后它们会成为上游 URL 的查询串 / 片段分隔符，
+    /// 把「白名单前缀内的路径」变成另一条请求（2026-12-20 审查）。
+    #[test]
+    fn rejects_encoded_query_and_fragment_delimiters() {
+        assert!(!is_allowed_path("/activity/growth/heatmap%3Ffoo=bar"));
+        assert!(!is_allowed_path("/activity/growth/heatmap%23frag"));
+        assert!(!is_allowed_path("/v2/billing/%253Fencoded-twice"));
+        assert!(
+            !is_allowed_path("/v2/plugin/x?raw-query"),
+            "未编码的 ? 也不该出现在路径里（查询串走单独的 RawQuery 透传）"
+        );
     }
 
     /// 非法转义一律 fail-closed（说不清它最终会变成什么，就不放行）。

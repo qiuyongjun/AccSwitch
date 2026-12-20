@@ -33,7 +33,7 @@
  * 本页**不持有**参数状态，也**不放**任何页内区域选择器 —— 区域归侧栏。
  */
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Gauge,
@@ -66,6 +66,7 @@ import { UsageHeatmap } from "@/components/usage/usage-heatmap";
 import { useUsageWindowLabel, type UsageViewProps } from "@/components/usage/view-param-bar";
 import * as api from "@/lib/api";
 import { cumulativeCaption } from "@/lib/chart-caption";
+import { formatDate } from "@/lib/format";
 import { useT } from "@/lib/i18n";
 import { scopeOf } from "@/lib/scope";
 import { toTokenStatsSource } from "@/lib/trae-usage-charts";
@@ -86,7 +87,13 @@ import {
   heatmapMatrix,
   modelSlices,
 } from "@/lib/usage-charts";
-import { usageWindowDays, usageWindowSpanDays, type UsageWindow } from "@/lib/usage-window";
+import {
+  isWidestUsageWindow,
+  usageWindowDays,
+  usageWindowSpanDays,
+  usageWindowWidest,
+  type UsageWindow,
+} from "@/lib/usage-window";
 
 /** 本页承载的视图（积分视图在 `TraeCreditsPage`）。类型定义在 `lib/usage-tabs.ts`。 */
 export type TraeUsageView = UsageTokenView;
@@ -135,19 +142,38 @@ export default function TraeTokenStatsPage({
     [spanDays, tokenScope],
   );
 
+  const statsKey = `trae:token-stats:${spanDays}:${tokenScope}`;
+  /* 「密钥」走独立日志数据源，不触发 Token 统计的全量日志扫描（首次挂载即在密钥 Tab 时 key 为 null）。
+     但切入密钥前已取过的键要保留：否则切回趋势/模型时 key 从 null 翻回原值，
+     useCachedResource 会按 `freshMs: 0` 再触发一次全量扫描（与 WorkBuddy TokenStatsPage 的跳过守卫同口径）。 */
+  const [lastStatsKey, setLastStatsKey] = useState<string | null>(view === "keys" ? null : statsKey);
+  useEffect(() => {
+    if (view !== "keys") setLastStatsKey(statsKey);
+  }, [view, statsKey]);
+  const statsResourceKey = view === "keys" ? lastStatsKey : statsKey;
+
   const {
     data: stats,
     loading,
     error,
+    updatedAt,
     refresh,
-  } = useCachedResource<TraeTokenStatistics>(
-    /* 「密钥」走独立日志数据源，不触发 Token 统计的全量日志扫描。 */
-    view === "keys" ? null : `trae:token-stats:${spanDays}:${tokenScope}`,
-    load,
-  );
+  } = useCachedResource<TraeTokenStatistics>(statsResourceKey, load);
 
   /** 重试按钮的进行中态（`loading` 只在无值时 true，点重试那一刻它恒为 false）。 */
   const { busy, run } = useRefreshAction();
+  const localRefreshButton = (
+    <Button
+      size="sm"
+      variant="outline"
+      disabled={busy}
+      title={t("wbStats.usage.refresh.localHint")}
+      onClick={() => void run(() => refresh())}
+    >
+      {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+      {t("wbStats.usage.refresh.local")}
+    </Button>
+  );
 
   /** 映射成共用形状后，下面全部走与 WorkBuddy 同一批适配函数（见 `lib/trae-usage-charts.ts`）。 */
   const source = useMemo(() => (stats ? toTokenStatsSource(stats) : null), [stats]);
@@ -199,12 +225,7 @@ export default function TraeTokenStatsPage({
       <AlertTitle>{t("trae.stats.token.loadFailed")}</AlertTitle>
       <AlertDescription className="flex flex-col gap-3">
         <span>{error}</span>
-        <div>
-          <Button variant="outline" size="sm" disabled={busy} onClick={() => void run(() => refresh())}>
-            {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-            {t("trae.stats.token.retry")}
-          </Button>
-        </div>
+        <div>{localRefreshButton}</div>
       </AlertDescription>
     </Alert>
   ) : null;
@@ -225,10 +246,17 @@ export default function TraeTokenStatsPage({
   const windowRecords = source
     ? source.daily.reduce((sum, day) => (windowKeys.has(day.key) ? sum + day.records : sum), 0)
     : 0;
+  const windowTokens = columns.reduce((sum, column) => sum + column.total, 0);
+  const zeroTokens = !empty && windowRecords > 0 && windowTokens === 0;
 
   return (
     <div className="min-w-0 space-y-6">
       {errorAlert}
+      {updatedAt > 0 && (
+        <p className="px-1 text-[11px] tabular-nums text-muted-foreground">
+          {t("wbStats.usage.refresh.updatedAt", { time: formatDate(updatedAt) })}
+        </p>
+      )}
       {/* 数据源边界：不写清楚，用户会把「数字小」当成 bug。**必须保留**（提示条，非内容块）。 */}
       <Alert>
         <Info />
@@ -249,11 +277,7 @@ export default function TraeTokenStatsPage({
           icon={Server}
           title={t("trae.stats.token.emptyTitle")}
           description={t("trae.stats.token.emptyBody")}
-          action={
-            <Button size="sm" variant="outline" onClick={() => void refresh()}>
-              {t("trae.stats.token.refresh")}
-            </Button>
-          }
+          action={localRefreshButton}
         />
       ) : windowRecords === 0 ? (
         /* 跨度内有记录但当前窗口内没有记录 ⇒「被视图参数筛没」；窗口内仅有零 token 记录不算筛空。 */
@@ -262,14 +286,23 @@ export default function TraeTokenStatsPage({
           title={t("wbStats.usage.empty.filtered")}
           description={t("wbStats.usage.empty.filteredHint")}
           action={
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => onViewWindowChange({ kind: "preset", days: 30 })}
-            >
-              {t("wbStats.usage.empty.viewAll")}
-            </Button>
+            isWidestUsageWindow(viewWindow) ? undefined : (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => onViewWindowChange(usageWindowWidest())}
+              >
+                {t("wbStats.usage.empty.viewAll")}
+              </Button>
+            )
           }
+        />
+      ) : zeroTokens ? (
+        <EmptyState
+          icon={Server}
+          title={t("wbStats.usage.empty.zeroTokens")}
+          description={t("wbStats.usage.empty.zeroTokensHint")}
+          action={localRefreshButton}
         />
       ) : view === "models" ? (
         <ModelsView slices={slices} viewWindow={viewWindow} onRefresh={() => void refresh()} />
@@ -378,7 +411,7 @@ function TrendView({
     <>
       <StatTiles tiles={tiles} ariaLabel={t("trae.stats.token.summaryAria")} />
 
-      {columns.length > 0 ? (
+      {total > 0 ? (
         <ChartFrame
           title={t("wbStats.usage.trend.stackedTitle")}
           caption={t("wbStats.usage.trend.stackedDesc")}
@@ -389,28 +422,30 @@ function TrendView({
         </ChartFrame>
       ) : null}
 
-      <div className="grid min-w-0 gap-6 lg:grid-cols-2">
-        {cumulative.length > 0 ? (
-          <ChartFrame
-            title={t("wbStats.usage.trend.cumulativeTitle")}
-            caption={cumulativeCaption(t, cumulative[cumulative.length - 1].value, peakDelta)}
-            ariaLabel={t("wbStats.usage.trend.cumulativeTitle")}
-            exportRange={windowLabel(viewWindow)}
-          >
-            <CumulativeArea points={cumulative} />
-          </ChartFrame>
-        ) : null}
-        {slices.length > 0 ? (
-          <ChartFrame
-            title={t("wbStats.usage.trend.donutTitle")}
-            caption={`${exactTokens(slices.length)} · ${compactTokens(total)}`}
-            ariaLabel={t("wbStats.usage.trend.donutTitle")}
-            exportRange={windowLabel(viewWindow)}
-          >
-            <ModelDonut slices={slices} size={150} />
-          </ChartFrame>
-        ) : null}
-      </div>
+      {total > 0 || slices.length > 0 ? (
+        <div className="grid min-w-0 gap-6 lg:grid-cols-2">
+          {total > 0 && cumulative.length > 0 ? (
+            <ChartFrame
+              title={t("wbStats.usage.trend.cumulativeTitle")}
+              caption={cumulativeCaption(t, cumulative[cumulative.length - 1].value, peakDelta)}
+              ariaLabel={t("wbStats.usage.trend.cumulativeTitle")}
+              exportRange={windowLabel(viewWindow)}
+            >
+              <CumulativeArea points={cumulative} />
+            </ChartFrame>
+          ) : null}
+          {slices.length > 0 ? (
+            <ChartFrame
+              title={t("wbStats.usage.trend.donutTitle")}
+              caption={`${exactTokens(slices.length)} · ${compactTokens(total)}`}
+              ariaLabel={t("wbStats.usage.trend.donutTitle")}
+              exportRange={windowLabel(viewWindow)}
+            >
+              <ModelDonut slices={slices} size={150} />
+            </ChartFrame>
+          ) : null}
+        </div>
+      ) : null}
 
       {heatmapHasData && matrix ? (
         <ChartFrame
@@ -441,6 +476,7 @@ function ModelsView({
 }) {
   const t = useT();
   const windowLabel = useUsageWindowLabel();
+  const { busy, run } = useRefreshAction();
   const total = slices.reduce((sum, slice) => sum + slice.value, 0);
   const top = slices[0];
 
@@ -452,8 +488,15 @@ function ModelsView({
         title={t("wbStats.usage.empty.models")}
         description={t("wbStats.usage.empty.modelsHint")}
         action={
-          <Button size="sm" variant="outline" onClick={onRefresh}>
-            {t("wbStats.usage.empty.refresh")}
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            title={t("wbStats.usage.refresh.localHint")}
+            onClick={() => void run(() => onRefresh())}
+          >
+            {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+            {t("wbStats.usage.refresh.local")}
           </Button>
         }
       />

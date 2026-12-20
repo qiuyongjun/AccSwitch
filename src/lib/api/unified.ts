@@ -17,7 +17,6 @@ export interface UnifiedGatewayConfigView {
   allow_non_loopback: boolean;
   log_keep: number;
   log_bodies: boolean;
-  per_key_rate_limit: number | null;
   max_rotate: number;
   sanitize_fingerprints: boolean;
   prompt_mode: string;
@@ -26,8 +25,6 @@ export interface UnifiedGatewayConfigView {
   max_body_mb: number;
   /** 启用的命名空间 id（后端按命名空间表顺序返回，与文件里的书写顺序无关）。 */
   namespaces: string[];
-  /** 裸模型名落到哪个命名空间；`null` = 拒绝裸名（默认）。 */
-  default_namespace: string | null;
 }
 
 /** `GET /api/unified-gateway/config` 的响应：配置 + 运行状态 + 命名空间 + 密钥计数。 */

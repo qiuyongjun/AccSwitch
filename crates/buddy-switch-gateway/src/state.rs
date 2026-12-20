@@ -56,9 +56,6 @@ pub struct GatewayConfig {
     /// 是否记录 prompt/response 正文（默认 false，Q5）。
     #[serde(alias = "logBodies")]
     pub log_bodies: bool,
-    /// 每 Key 限流（P1，默认 None=不限流）。
-    #[serde(alias = "perKeyRateLimit")]
-    pub per_key_rate_limit: Option<u32>,
     /// 单轮请求的最大换号次数（默认 3）。
     #[serde(alias = "maxRotate")]
     pub max_rotate: usize,
@@ -111,7 +108,6 @@ impl Default for GatewayConfig {
             allow_non_loopback: false,
             log_keep: 200,
             log_bodies: false,
-            per_key_rate_limit: None,
             max_rotate: 3,
             sanitize_fingerprints: true,
             prompt_mode: "passthrough".to_string(),
@@ -383,8 +379,14 @@ impl GatewayState {
             config.log_keep,
             config.log_bodies,
         ));
+        // ★ 与 Trae / Qoder 网关同一口径（2026-12-20 审查修复）：
+        // - `no_proxy()`：绝不能走进本机 MITM 代理（账号 Bearer 会被代理看到 / 劫持）；
+        // - 只设 `connect_timeout` 与 `read_timeout`，**不设总超时** —— SSE 对话的合法时长
+        //   可超过 10 分钟，而 reqwest 的 `.timeout()` 覆盖整个响应体读取，会在长流中途切断。
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(600))
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(300))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let upstream = Arc::new(UpstreamClient::new(http));
@@ -633,7 +635,6 @@ mod tests {
             "allow_non_loopback",
             "log_keep",
             "log_bodies",
-            "per_key_rate_limit",
             "max_rotate",
             "sanitize_fingerprints",
             "prompt_mode",
@@ -659,7 +660,6 @@ mod tests {
         assert_eq!(config.allow_non_loopback, default.allow_non_loopback);
         assert_eq!(config.log_keep, default.log_keep);
         assert_eq!(config.log_bodies, default.log_bodies);
-        assert_eq!(config.per_key_rate_limit, default.per_key_rate_limit);
     }
 
     #[test]
@@ -671,8 +671,7 @@ mod tests {
                 "port": 60000,
                 "allowNonLoopback": true,
                 "logKeep": 10,
-                "logBodies": true,
-                "perKeyRateLimit": 5
+                "logBodies": true
             }"#,
         )
         .expect("camelCase aliases must deserialize");
@@ -682,7 +681,6 @@ mod tests {
         assert!(config.allow_non_loopback);
         assert_eq!(config.log_keep, 10);
         assert!(config.log_bodies);
-        assert_eq!(config.per_key_rate_limit, Some(5));
     }
 
     /// 移除 `dual_port` 后，**老配置文件仍必须能加载**。
@@ -715,7 +713,6 @@ mod tests {
             bind_addr: "127.0.0.1".to_string(),
             port: 1234,
             log_keep: 7,
-            per_key_rate_limit: Some(3),
             ..GatewayConfig::default()
         };
         let text = serde_json::to_string(&config).expect("serialize");
@@ -724,6 +721,5 @@ mod tests {
         assert_eq!(back.bind_addr, config.bind_addr);
         assert_eq!(back.port, config.port);
         assert_eq!(back.log_keep, config.log_keep);
-        assert_eq!(back.per_key_rate_limit, config.per_key_rate_limit);
     }
 }

@@ -315,6 +315,22 @@ impl TraeApiKeyStore {
         }
     }
 
+    /// 读账本并区分「不存在 / 可读 / 损坏」—— **所有写路径的唯一入口**。
+    ///
+    /// [`Self::load`] 在损坏时返回空表（拒绝全部鉴权 = fail-closed），只可给展示与鉴权；
+    /// 写路径若也走它，`create` 会「空表 + 新记录」整库覆盖 ⇒ 永久抹掉全部旧 Key。
+    /// 文件不存在时与 `load` 一致：回落 legacy 记录（新建 Key 会把老 Key 一并物化）。
+    fn load_checked(&self) -> Result<Vec<TraeApiKeyRecord>, String> {
+        match self.read_ledger() {
+            Ok(Some(records)) => Ok(records),
+            Ok(None) => Ok(Self::legacy_record().into_iter().collect()),
+            Err(error) => Err(format!(
+                "Trae API Key 台账损坏 / 不可读，已拒绝写入以免覆盖原数据（{}）：{error}",
+                self.path.display()
+            )),
+        }
+    }
+
     /// 原子写回文件（调用方保证 `records` 已含需要物化的 legacy 记录）。
     fn save(&self, records: &[TraeApiKeyRecord]) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
@@ -326,9 +342,15 @@ impl TraeApiKeyStore {
 
     /// 生成 Key：明文 `sk-trae-` + 32 位 hex；返回 `(记录, 明文)`。明文仅此一次返回。
     ///
-    /// 写回时先 `load()`（可能含合成的 legacy 记录）再 `save()`，于是 legacy Key
+    /// 写回时先 `load_checked()`（可能含合成的 legacy 记录）再 `save()`，于是 legacy Key
     /// **一并物化落盘**——新建 Key 不会让升级前那把 Key 失效。
-    pub fn create(&self, name: String, variant: TraeVariant) -> (TraeApiKeyRecord, String) {
+    ///
+    /// ⚠️ 台账**损坏 / 不可读**时返回 `Err`（不覆盖原文件）—— 见 [`Self::load_checked`]。
+    pub fn create(
+        &self,
+        name: String,
+        variant: TraeVariant,
+    ) -> Result<(TraeApiKeyRecord, String), String> {
         let _guard = self.guard();
         let secret = uuid::Uuid::new_v4().simple().to_string(); // 32 hex
         let plaintext = format!("sk-trae-{secret}");
@@ -354,12 +376,10 @@ impl TraeApiKeyStore {
             scope_accounts: Vec::new(),
             scope_groups: Vec::new(),
         };
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         records.push(record.clone());
-        if let Err(error) = self.save(&records) {
-            eprintln!("[trae-gateway] 保存 API Key 失败: {error}");
-        }
-        (record, plaintext)
+        self.save(&records)?;
+        Ok((record, plaintext))
     }
 
     /// 常量时间比较哈希；返回有效记录（携带 `variant`）。无效 / 不存在 / 已吊销返回 `None`。
@@ -383,7 +403,14 @@ impl TraeApiKeyStore {
     /// 更新最近使用时间（60 秒节流，避免每个请求都写盘）。
     pub fn touch(&self, id: &str) {
         let _guard = self.guard();
-        let mut records = self.load();
+        // 损坏 / 不可读 ⇒ 跳过（不覆盖原台账；使用时间是统计信息，不该阻断请求）。
+        let mut records = match self.load_checked() {
+            Ok(records) => records,
+            Err(error) => {
+                eprintln!("[trae-gateway] {error}（跳过 lastUsedAt 回写）");
+                return;
+            }
+        };
         let now = core_config::now_ms();
         let mut changed = false;
         for record in records.iter_mut() {
@@ -412,7 +439,7 @@ impl TraeApiKeyStore {
     pub fn update_policy(&self, id: &str, policy: KeyPolicy) -> Result<(), String> {
         let policy = policy.normalized()?;
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let mut found = false;
         for record in records.iter_mut() {
             if record.id == id {
@@ -435,7 +462,7 @@ impl TraeApiKeyStore {
 
     pub fn revoke(&self, id: &str) -> Result<(), String> {
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let mut found = false;
         for record in records.iter_mut() {
             if record.id == id {
@@ -455,14 +482,14 @@ impl TraeApiKeyStore {
     /// 与 WorkBuddy 侧 [`crate::apikey::ApiKeyStore::restore`] **同构同语义**：
     /// 只接受**已吊销**的 Key；不存在 / 未吊销一律 `Err`（静默成功会让用户误判状态）。
     ///
-    /// ⚠️ 与 `delete` 一样走 `load()`：若台账**文件缺失**则拿到的是**合成的 legacy 记录**
-    /// （文件存在时以文件为准，空数组就是空）。
+    /// ⚠️ 与 `delete` 一样走 `load_checked()`：若台账**文件缺失**则拿到的是**合成的 legacy 记录**
+    /// （文件存在时以文件为准，空数组就是空；**损坏则直接 `Err`**，不覆盖原文件）。
     /// legacy 记录 `revoked_at == None` ⇒ 对它调 `restore` 必然落到「未吊销」，**不会**
     /// 顺手把 legacy 物化落盘（`save` 只在通过闸门之后才执行）—— 这是刻意的：
     /// 一次失败的读操作不该改写用户的文件。
     pub fn restore(&self, id: &str) -> Result<(), String> {
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let target_revoked = records
             .iter()
             .find(|record| record.id == id)
@@ -484,7 +511,7 @@ impl TraeApiKeyStore {
     /// 物理删除（仅允许删除**已吊销**的 Key）。
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let target_revoked = records
             .iter()
             .find(|record| record.id == id)
@@ -514,14 +541,18 @@ pub fn list_response(store: &TraeApiKeyStore) -> Value {
 
 /// 两条通道共用：`create` 的响应形状（明文**仅此一次**返回）。
 ///
-/// 返回 `{ "ok": true, "key": "<明文>", "record": masked }`。
-pub fn create_response(store: &TraeApiKeyStore, name: String, variant: TraeVariant) -> Value {
-    let (record, plaintext) = store.create(name, variant);
-    json!({
+/// 返回 `{ "ok": true, "key": "<明文>", "record": masked }`；台账损坏 / 不可读 ⇒ `Err`。
+pub fn create_response(
+    store: &TraeApiKeyStore,
+    name: String,
+    variant: TraeVariant,
+) -> Result<Value, String> {
+    let (record, plaintext) = store.create(name, variant)?;
+    Ok(json!({
         "ok": true,
         "key": plaintext,
         "record": record.masked(),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -670,7 +701,9 @@ mod tests {
     #[test]
     fn new_key_suffix_is_the_last_four_of_the_plaintext() {
         let (_guard, store) = isolated("suffix");
-        let (record, plaintext) = store.create("suffix".to_string(), TraeVariant::Trae);
+        let (record, plaintext) = store
+            .create("suffix".to_string(), TraeVariant::Trae)
+            .unwrap();
         assert_eq!(record.suffix.chars().count(), 4, "suffix 应恰好 4 位");
         assert!(
             plaintext.ends_with(&record.suffix),
@@ -686,7 +719,9 @@ mod tests {
         let legacy_key = "sk-trae-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         write_settings_api_key(&guard.home, legacy_key);
 
-        let (_record, new_plaintext) = store.create("新 Key".to_string(), TraeVariant::Trae);
+        let (_record, new_plaintext) = store
+            .create("新 Key".to_string(), TraeVariant::Trae)
+            .unwrap();
 
         // 旧 Key 仍有效（legacy 一并物化落盘）。
         assert!(
@@ -797,7 +832,9 @@ mod tests {
     #[test]
     fn plaintext_never_touches_disk() {
         let (_guard, store) = isolated("noplaintext");
-        let (_record, plaintext) = store.create("k".to_string(), TraeVariant::TraeWork);
+        let (_record, plaintext) = store
+            .create("k".to_string(), TraeVariant::TraeWork)
+            .unwrap();
         let on_disk = std::fs::read_to_string(store.path()).unwrap();
         assert!(!on_disk.contains(&plaintext), "磁盘不得出现明文：{on_disk}");
         assert!(
@@ -809,8 +846,10 @@ mod tests {
     #[test]
     fn variant_serializes_to_underscore_ids() {
         let (_guard, store) = isolated("variant-ser");
-        let (work, _) = store.create("工作".to_string(), TraeVariant::TraeWork);
-        let (cn, _) = store.create("国内".to_string(), TraeVariant::Trae);
+        let (work, _) = store
+            .create("工作".to_string(), TraeVariant::TraeWork)
+            .unwrap();
+        let (cn, _) = store.create("国内".to_string(), TraeVariant::Trae).unwrap();
         let on_disk = std::fs::read_to_string(store.path()).unwrap();
 
         assert_eq!(work.variant, TraeVariant::TraeWork);
@@ -881,7 +920,7 @@ mod tests {
     #[test]
     fn verify_rejects_one_byte_and_wrong_length() {
         let (_guard, store) = isolated("verify");
-        let (_record, plaintext) = store.create("k".to_string(), TraeVariant::Trae);
+        let (_record, plaintext) = store.create("k".to_string(), TraeVariant::Trae).unwrap();
         let mut different = plaintext.clone().into_bytes();
         let last = different.len() - 1;
         different[last] = if different[last] == b'0' { b'1' } else { b'0' };
@@ -895,7 +934,9 @@ mod tests {
     #[test]
     fn delete_requires_revoke_first() {
         let (_guard, store) = isolated("delete");
-        let (record, _) = store.create("k".to_string(), TraeVariant::TraeWork);
+        let (record, _) = store
+            .create("k".to_string(), TraeVariant::TraeWork)
+            .unwrap();
         assert!(store.delete(&record.id).is_err(), "未吊销不得删除");
         store.revoke(&record.id).unwrap();
         store.delete(&record.id).unwrap();
@@ -913,7 +954,7 @@ mod tests {
     #[test]
     fn restore_revives_revoked_and_rejects_active() {
         let (_guard, store) = isolated("restore");
-        let (record, plaintext) = store.create("恢复".to_string(), TraeVariant::Trae);
+        let (record, plaintext) = store.create("恢复".to_string(), TraeVariant::Trae).unwrap();
 
         // 未吊销 ⇒ 无需恢复（响亮失败，不静默成功）。
         assert_eq!(
@@ -944,8 +985,12 @@ mod tests {
     #[test]
     fn restore_touches_only_the_target_key() {
         let (_guard, store) = isolated("restore-scope");
-        let (first, first_plaintext) = store.create("first".to_string(), TraeVariant::Trae);
-        let (second, second_plaintext) = store.create("second".to_string(), TraeVariant::TraeWork);
+        let (first, first_plaintext) = store
+            .create("first".to_string(), TraeVariant::Trae)
+            .unwrap();
+        let (second, second_plaintext) = store
+            .create("second".to_string(), TraeVariant::TraeWork)
+            .unwrap();
         store.revoke(&first.id).unwrap();
         store.revoke(&second.id).unwrap();
 
@@ -1006,7 +1051,9 @@ mod tests {
     #[test]
     fn update_policy_writes_and_normalizes_like_the_wb_side() {
         let (_guard, store) = isolated("policy");
-        let (record, _) = store.create("p".to_string(), TraeVariant::default());
+        let (record, _) = store
+            .create("p".to_string(), TraeVariant::default())
+            .unwrap();
 
         // 空白名单 ⇒ 拒绝（与 WB 侧同一规则）。
         assert!(store
@@ -1077,7 +1124,9 @@ mod tests {
     #[test]
     fn masked_is_explicit_non_secret_whitelist() {
         let (_guard, store) = isolated("masked");
-        let (record, plaintext) = store.create("masked".to_string(), TraeVariant::Trae);
+        let (record, plaintext) = store
+            .create("masked".to_string(), TraeVariant::Trae)
+            .unwrap();
         let masked = record.masked();
         let object = masked.as_object().unwrap();
         let fields: std::collections::BTreeSet<&str> = object.keys().map(String::as_str).collect();
@@ -1117,7 +1166,7 @@ mod tests {
         let list = list_response(&store);
         assert!(list.get("keys").unwrap().is_array());
 
-        let created = create_response(&store, "新".to_string(), TraeVariant::TraeWork);
+        let created = create_response(&store, "新".to_string(), TraeVariant::TraeWork).unwrap();
         let object = created.as_object().unwrap();
         let fields: std::collections::BTreeSet<&str> = object.keys().map(String::as_str).collect();
         let expected: std::collections::BTreeSet<&str> =
@@ -1133,7 +1182,9 @@ mod tests {
     fn two_instances_share_state_via_disk() {
         let (_guard, store) = isolated("shared");
         let second = TraeApiKeyStore::new(store.path().to_path_buf());
-        let (_record, plaintext) = store.create("shared".to_string(), TraeVariant::TraeWork);
+        let (_record, plaintext) = store
+            .create("shared".to_string(), TraeVariant::TraeWork)
+            .unwrap();
         assert!(
             second.verify(&plaintext).is_some(),
             "另一实例应能看到新建 Key"
@@ -1143,7 +1194,9 @@ mod tests {
     #[test]
     fn touch_is_throttled_for_recent_use() {
         let (_guard, store) = isolated("touch");
-        let (record, _) = store.create("touch".to_string(), TraeVariant::TraeWork);
+        let (record, _) = store
+            .create("touch".to_string(), TraeVariant::TraeWork)
+            .unwrap();
         store.touch(&record.id);
         let first = store
             .list()
@@ -1180,7 +1233,9 @@ mod tests {
     #[test]
     fn revoke_waits_for_the_shared_file_gate() {
         let (_guard, store) = isolated("gate");
-        let (record, _) = store.create("并发".to_string(), TraeVariant::TraeWork);
+        let (record, _) = store
+            .create("并发".to_string(), TraeVariant::TraeWork)
+            .unwrap();
         let store = std::sync::Arc::new(store);
         let path = store.path().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1205,5 +1260,48 @@ mod tests {
             Ok(true),
             "闸门释放后吊销必须成功"
         );
+    }
+
+    /// ★★ 台账损坏时写路径必须**拒绝写入**（不覆盖原文件），而不是容错成空表再整库覆盖。
+    ///
+    /// 改造前 `create` 走 `load()`（损坏 ⇒ 空表）→ push → save：一次 JSON 损坏就永久
+    /// 抹掉全部旧 Key。可证伪：把写路径改回 `self.load()` ⇒ 本用例红。
+    #[test]
+    fn corrupt_ledger_is_never_overwritten_by_writes() {
+        let (_guard, store) = isolated("corrupt");
+        let path = store.path().to_path_buf();
+        let corrupt = r#"[{"id":"broken","name":"x""#;
+        std::fs::write(&path, corrupt).unwrap();
+
+        let error = store
+            .create("新".to_string(), TraeVariant::TraeWork)
+            .expect_err("台账损坏时 create 必须失败，不能覆盖原文件");
+        assert!(error.contains("损坏"), "错误要可读地点明台账损坏：{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            corrupt,
+            "失败的 create 不得改写原台账"
+        );
+
+        for error in [
+            store.revoke("any").unwrap_err(),
+            store.restore("any").unwrap_err(),
+            store.delete("any").unwrap_err(),
+            store
+                .update_policy("any", KeyPolicy::default())
+                .unwrap_err(),
+        ] {
+            assert!(
+                error.contains("损坏"),
+                "写操作应报台账损坏而不是「Key 不存在」：{error}"
+            );
+        }
+        // touch / ensure_api_key：损坏时不得覆盖原文件（ensure 也不得凭空造新明文）
+        store.touch("any");
+        assert!(
+            crate::trae::ensure_api_key(&store).is_none(),
+            "台账损坏时 ensure_api_key 不得凭空生成新 Key"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
     }
 }

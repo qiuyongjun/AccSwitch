@@ -339,6 +339,17 @@ pub async fn chat_for_variant(
 
     let config = state.config_snapshot().await;
     let model = payload::model_of(&parsed, &config.default_model);
+    // ★ 独立端口收到「看起来是统一网关命名空间前缀」的模型名 ⇒ 400 `namespace_not_parsed_here`
+    //   （§4.3-⑤ / D6）：否则原样转发上游，用户只看到「模型不存在」。
+    if let Some(error) =
+        crate::routes::reject_unified_namespace_on_legacy_port(&model, config.port, "Trae 网关")
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "namespace_not_parsed_here",
+            &error.message(),
+        );
+    }
     // ★ 出口 ②（P11）：被禁用的模型直接拒绝 —— 与 `/v1/models` 读**同一份** `disabled`
     //   （`is_disabled` 是唯一判断点）。只改过滤不拒绝 = 假开关。
     {
@@ -478,6 +489,16 @@ pub async fn messages_for_variant(
     // 模型取**转换后**的请求体（那是真正发给上游的东西）；
     // 流式开关见 [`anthropic_wants_stream`]（**必须**读原始请求体）。
     let model = payload::model_of(&upstream, &config.default_model);
+    // ★ 独立端口收到「看起来是统一网关命名空间前缀」的模型名 ⇒ 400（Anthropic 形状）。
+    if let Some(error) =
+        crate::routes::reject_unified_namespace_on_legacy_port(&model, config.port, "Trae 网关")
+    {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &error.message(),
+        );
+    }
     // ★ 出口 ②（P11）：与 `/v1/chat/completions` 同源 —— 被禁用的模型直接拒绝（Anthropic 错误体）。
     {
         let scope = scope_of_trae_region(variant.region());

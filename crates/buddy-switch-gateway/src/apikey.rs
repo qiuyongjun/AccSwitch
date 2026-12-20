@@ -581,6 +581,28 @@ impl ApiKeyStore {
         }
     }
 
+    /// 读账本并区分「不存在 / 可读 / 损坏」—— **所有写路径的唯一入口**。
+    ///
+    /// [`Self::load`] 把损坏容错成空表，只配给展示（`list`）与鉴权（`verify` 拿到空表
+    /// 是 fail-closed 拒绝）。写路径若沿用容错读，一次 JSON 损坏后 `create` 会
+    /// 「读到空表 → push 新记录 → 整库写回」⇒ **把全部旧 Key 永久抹掉**，而且写入方
+    /// 还返回成功、用户毫不知情（与 `KeyUsageStore::load_checked` 同一纪律）。
+    fn load_checked(&self) -> Result<Vec<ApiKeyRecord>, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => serde_json::from_str::<Vec<ApiKeyRecord>>(&text).map_err(|error| {
+                format!(
+                    "API Key 台账损坏，已拒绝写入以免覆盖原数据（{}）：{error}",
+                    self.path.display()
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(format!(
+                "读取 API Key 台账失败，已拒绝写入以免覆盖原数据（{}）：{error}",
+                self.path.display()
+            )),
+        }
+    }
+
     fn save(&self, records: &[ApiKeyRecord]) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -590,7 +612,9 @@ impl ApiKeyStore {
     }
 
     /// 生成 Key：明文 `sk-wb-` + 32 位 hex；返回 (记录, 明文)。明文仅此一次返回。
-    pub fn create(&self, name: String, region: Region) -> (ApiKeyRecord, String) {
+    ///
+    /// ⚠️ 台账**损坏 / 不可读**时返回 `Err`（不覆盖原文件）—— 见 [`Self::load_checked`]。
+    pub fn create(&self, name: String, region: Region) -> Result<(ApiKeyRecord, String), String> {
         let _guard = self.guard();
         let secret = uuid::Uuid::new_v4().simple().to_string(); // 32 hex
         let plaintext = format!("sk-wb-{secret}");
@@ -616,12 +640,10 @@ impl ApiKeyStore {
             scope_accounts: Vec::new(),
             scope_groups: Vec::new(),
         };
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         records.push(record.clone());
-        if let Err(error) = self.save(&records) {
-            eprintln!("[gateway] 保存 API Key 失败: {error}");
-        }
-        (record, plaintext)
+        self.save(&records)?;
+        Ok((record, plaintext))
     }
 
     /// 常量时间比较哈希；返回有效记录，无效/不存在/已吊销返回 `None`。
@@ -648,7 +670,14 @@ impl ApiKeyStore {
     /// `revoked_at` 抹掉（已吊销的 Key 复活）。
     pub fn touch(&self, id: &str) {
         let _guard = self.guard();
-        let mut records = self.load();
+        // 损坏 / 不可读 ⇒ 跳过（不覆盖原台账；使用时间是统计信息，不该阻断请求）。
+        let mut records = match self.load_checked() {
+            Ok(records) => records,
+            Err(error) => {
+                eprintln!("[gateway] {error}（跳过 lastUsedAt 回写）");
+                return;
+            }
+        };
         let now = core_config::now_ms();
         let mut changed = false;
         for record in records.iter_mut() {
@@ -672,7 +701,7 @@ impl ApiKeyStore {
     /// 吊销（置 `revoked_at`，不物理删除）。
     pub fn revoke(&self, id: &str) -> Result<(), String> {
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let mut found = false;
         for record in records.iter_mut() {
             if record.id == id {
@@ -693,7 +722,7 @@ impl ApiKeyStore {
     pub fn update_policy(&self, id: &str, policy: KeyPolicy) -> Result<(), String> {
         let policy = policy.normalized()?;
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let mut found = false;
         for record in records.iter_mut() {
             if record.id == id {
@@ -721,7 +750,7 @@ impl ApiKeyStore {
     /// 静默成功会让用户以为「刚才那把被吊销过、现在回来了」，而事实相反 ⇒ 明确报错。
     pub fn restore(&self, id: &str) -> Result<(), String> {
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let target_revoked = records
             .iter()
             .find(|record| record.id == id)
@@ -743,7 +772,7 @@ impl ApiKeyStore {
     /// 物理删除（仅允许删除**已吊销**的 Key）。
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let before = records.len();
         let target_revoked = records
             .iter()
@@ -808,7 +837,7 @@ mod tests {
     #[test]
     fn create_returns_plaintext_once_and_stores_only_hash() {
         let store = temp_store();
-        let (record, plaintext) = store.create("cursor".to_string(), Region::Cn);
+        let (record, plaintext) = store.create("cursor".to_string(), Region::Cn).unwrap();
 
         assert!(plaintext.starts_with("sk-wb-"));
         assert_eq!(plaintext.len(), "sk-wb-".len() + 32);
@@ -826,7 +855,7 @@ mod tests {
     #[test]
     fn masked_is_an_explicit_non_secret_whitelist() {
         let store = temp_store();
-        let (record, plaintext) = store.create("masked".to_string(), Region::Global);
+        let (record, plaintext) = store.create("masked".to_string(), Region::Global).unwrap();
         let masked = record.masked();
         let object = masked.as_object().unwrap();
         let fields: std::collections::BTreeSet<&str> = object.keys().map(String::as_str).collect();
@@ -879,7 +908,7 @@ mod tests {
     #[test]
     fn verify_rejects_one_byte_difference_and_wrong_length() {
         let store = temp_store();
-        let (_, plaintext) = store.create("verify".to_string(), Region::Cn);
+        let (_, plaintext) = store.create("verify".to_string(), Region::Cn).unwrap();
         let mut different = plaintext.clone().into_bytes();
         let last = different.len() - 1;
         different[last] = if different[last] == b'0' { b'1' } else { b'0' };
@@ -892,7 +921,7 @@ mod tests {
     #[test]
     fn verify_accepts_valid_rejects_invalid_and_revoked() {
         let store = temp_store();
-        let (record, plaintext) = store.create("k".to_string(), Region::Global);
+        let (record, plaintext) = store.create("k".to_string(), Region::Global).unwrap();
 
         assert!(store.verify(&plaintext).is_some(), "有效 Key 应通过");
         assert!(
@@ -917,14 +946,14 @@ mod tests {
     #[test]
     fn delete_unrevoked_is_rejected() {
         let store = temp_store();
-        let (record, _) = store.create("k".to_string(), Region::Cn);
+        let (record, _) = store.create("k".to_string(), Region::Cn).unwrap();
         assert!(store.delete(&record.id).is_err());
     }
 
     #[test]
     fn restore_revives_revoked_and_rejects_unknown_or_active() {
         let store = temp_store();
-        let (record, plaintext) = store.create("restore".to_string(), Region::Cn);
+        let (record, plaintext) = store.create("restore".to_string(), Region::Cn).unwrap();
 
         // 未吊销 ⇒ 无需恢复（**响亮失败**，不静默成功 —— 否则用户会以为刚才那把被吊销过）。
         assert_eq!(
@@ -962,8 +991,9 @@ mod tests {
     #[test]
     fn restore_does_not_leak_or_touch_other_keys() {
         let store = temp_store();
-        let (first, first_plaintext) = store.create("first".to_string(), Region::Cn);
-        let (second, second_plaintext) = store.create("second".to_string(), Region::Global);
+        let (first, first_plaintext) = store.create("first".to_string(), Region::Cn).unwrap();
+        let (second, second_plaintext) =
+            store.create("second".to_string(), Region::Global).unwrap();
 
         store.revoke(&first.id).unwrap();
         store.revoke(&second.id).unwrap();
@@ -996,7 +1026,7 @@ mod tests {
     #[test]
     fn touch_is_throttled_for_recent_use() {
         let store = temp_store();
-        let (record, _) = store.create("touch".to_string(), Region::Cn);
+        let (record, _) = store.create("touch".to_string(), Region::Cn).unwrap();
         store.touch(&record.id);
         let first = store
             .list()
@@ -1023,7 +1053,7 @@ mod tests {
         ));
         let a = ApiKeyStore::new(path.clone());
         let b = ApiKeyStore::new(path.clone());
-        let (_, plaintext) = a.create("shared".to_string(), Region::Cn);
+        let (_, plaintext) = a.create("shared".to_string(), Region::Cn).unwrap();
         assert!(b.verify(&plaintext).is_some(), "另一实例应能看到新建 Key");
     }
 
@@ -1035,7 +1065,7 @@ mod tests {
     fn concurrent_touch_cannot_resurrect_a_revoked_key() {
         for _ in 0..40 {
             let store = std::sync::Arc::new(temp_store());
-            let (record, plaintext) = store.create("race".to_string(), Region::Cn);
+            let (record, plaintext) = store.create("race".to_string(), Region::Cn).unwrap();
 
             let toucher = {
                 let store = store.clone();
@@ -1193,7 +1223,7 @@ mod tests {
     #[test]
     fn update_policy_writes_and_normalizes_contradictions() {
         let store = temp_store();
-        let (record, _) = store.create("p".into(), Region::Cn);
+        let (record, _) = store.create("p".into(), Region::Cn).unwrap();
 
         // 空白名单 ⇒ 拒绝（UI 已禁保存，后端再兜一层）。
         let empty = store.update_policy(
@@ -1277,7 +1307,7 @@ mod tests {
     #[test]
     fn masked_carries_policy_fields_and_still_no_hash() {
         let store = temp_store();
-        let (record, plaintext) = store.create("m".into(), Region::Cn);
+        let (record, plaintext) = store.create("m".into(), Region::Cn).unwrap();
         store
             .update_policy(
                 &record.id,
@@ -1462,5 +1492,43 @@ mod tests {
         // 判定侧同口径：`All` 对任何号都放行，哪怕名单里写着别人。
         assert!(policy_allows(&policy, "wb", "u2", None));
         assert!(scope_allows(ScopeMode::All, &[], &[], "", "anything", None));
+    }
+
+    /// ★★ 台账损坏时写路径必须**拒绝写入**（不覆盖原文件），不能把损坏容错成空表再整库覆盖。
+    ///
+    /// 改造前 `create` 走 `load()`（损坏 ⇒ 空表）→ push → save：一次 JSON 损坏就永久
+    /// 抹掉用户的全部 Key。可证伪：把 `create` / `revoke` 改回 `self.load()` ⇒ 本用例红。
+    #[test]
+    fn corrupt_ledger_is_never_overwritten_by_writes() {
+        let store = temp_store();
+        let corrupt = r#"[{"id":"broken","name":"x""#;
+        std::fs::write(&store.path, corrupt).unwrap();
+
+        let error = store
+            .create("new".to_string(), Region::Cn)
+            .expect_err("台账损坏时 create 必须失败，不能覆盖原文件");
+        assert!(error.contains("损坏"), "错误要可读地点明台账损坏：{error}");
+        assert_eq!(
+            std::fs::read_to_string(&store.path).unwrap(),
+            corrupt,
+            "失败的 create 不得改写原台账（旧 Key 仍可手工修复找回）"
+        );
+
+        for error in [
+            store.revoke("any").unwrap_err(),
+            store.restore("any").unwrap_err(),
+            store.delete("any").unwrap_err(),
+            store
+                .update_policy("any", KeyPolicy::default())
+                .unwrap_err(),
+        ] {
+            assert!(
+                error.contains("损坏"),
+                "写操作应报台账损坏而不是「Key 不存在」：{error}"
+            );
+        }
+        // touch 是统计信息：损坏时静默跳过，但同样不得覆盖原文件
+        store.touch("any");
+        assert_eq!(std::fs::read_to_string(&store.path).unwrap(), corrupt);
     }
 }

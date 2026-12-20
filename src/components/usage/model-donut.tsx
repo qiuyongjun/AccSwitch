@@ -20,7 +20,16 @@ import type { ModelSlice } from "@/lib/usage-charts";
 import { compactTokens } from "./format";
 import { seriesColor } from "./palette";
 
-export function ModelDonut({ slices, size = 170 }: { slices: ModelSlice[]; size?: number }) {
+export function ModelDonut({
+  slices,
+  size = 170,
+  /** 扇区被截断（如只展示前 6 名）时传入全量合计，避免中心「合计」只是可见扇区之和。 */
+  total: totalOverride,
+}: {
+  slices: ModelSlice[];
+  size?: number;
+  total?: number;
+}) {
   const t = useT();
   if (slices.length === 0) return null;
 
@@ -29,7 +38,7 @@ export function ModelDonut({ slices, size = 170 }: { slices: ModelSlice[]; size?
     value: slice.value,
     fill: seriesColor(index),
   }));
-  const total = data.reduce((sum, item) => sum + item.value, 0);
+  const total = totalOverride ?? data.reduce((sum, item) => sum + item.value, 0);
   /* recharts 的半径上限 = min(画布宽, 高)/2 - 默认 margin 5，写死半径会在 size < 170 时
      越过 SVG 边界被裁掉（环四周被切平），所以按 size 换算；2/3 保持原 52/78 的环宽比。 */
   const outerRadius = Math.max(12, Math.round(size / 2) - 7);

@@ -62,6 +62,26 @@ pub(crate) fn authenticate(
     Ok(record)
 }
 
+/// 独立端口收到「看起来是统一网关命名空间前缀」的模型名时返回可诊断错误
+/// （`namespace_not_parsed_here`，见 `UNIFIED-GATEWAY-ARCH.md` §4.3-⑤ / D6）。
+///
+/// `None` = 不像命名空间前缀，按原逻辑继续。
+pub(crate) fn reject_unified_namespace_on_legacy_port(
+    model: &str,
+    port: u16,
+    product: &'static str,
+) -> Option<GatewayError> {
+    buddy_switch_core::modules::gateway_namespace::looks_like_namespace(model).then(|| {
+        GatewayError::NamespaceNotParsed {
+            model: model.to_string(),
+            port,
+            product,
+            // 提示指向**当前**统一网关端口（可配置）：只在该错误路径读一次配置。
+            unified_port: crate::unified::UnifiedGatewayConfig::load().port,
+        }
+    })
+}
+
 /// JSON 响应。
 pub(crate) fn json_response(status: StatusCode, body: Value) -> Response {
     (status, Json(body)).into_response()
@@ -168,5 +188,45 @@ mod tests {
             rate_limited.headers().get(header::RETRY_AFTER).is_none(),
             "不臆造退避时长：宁可让客户端自己指数退避"
         );
+    }
+
+    /// ★★ 独立端口收到统一网关命名空间前缀 ⇒ 可诊断的 `namespace_not_parsed_here`（§4.3-⑤/D6）。
+    ///
+    /// 可证伪：删掉各产品线路由里的 `reject_unified_namespace_on_legacy_port` 调用 ⇒
+    /// `lib.rs::legacy_port_rejects_unified_namespace_prefix` 变红（本用例只锁判定本身）。
+    #[test]
+    fn namespace_like_prefix_is_rejected_with_an_actionable_error() {
+        /* 统一网关端口可配置 ⇒ 期望值取自当前配置（缺省 57892），不写死默认值。 */
+        let unified_port = crate::unified::UnifiedGatewayConfig::load().port;
+        for model in [
+            "wb-cn:deepseek-v4.1-flash",
+            "trae-global:glm-5.3",
+            "qoder-cn:x",
+            "wb:x",
+        ] {
+            let error = reject_unified_namespace_on_legacy_port(model, 57891, "WorkBuddy 网关")
+                .unwrap_or_else(|| panic!("{model} 应被识别为命名空间前缀"));
+            assert_eq!(error.status(), 400, "{model}");
+            assert_eq!(error.type_name(), "namespace_not_parsed_here", "{model}");
+            let message = error.message();
+            assert!(message.contains(model), "{message}");
+            assert!(message.contains("57891"), "应点名当前端口：{message}");
+            assert!(
+                message.contains(&format!("127.0.0.1:{unified_port}")),
+                "应给出统一网关出路（当前配置端口 {unified_port}）：{message}"
+            );
+        }
+        // 正常模型名 / WB 自己的 `cn:`/`global:` 前缀不得误伤
+        for model in [
+            "deepseek-v4.1-flash",
+            "vendor:model",
+            "cn:deepseek-v4.1-flash",
+            "global:glm-5.3",
+        ] {
+            assert!(
+                reject_unified_namespace_on_legacy_port(model, 57891, "WorkBuddy 网关").is_none(),
+                "{model} 不该被误判为命名空间前缀"
+            );
+        }
     }
 }

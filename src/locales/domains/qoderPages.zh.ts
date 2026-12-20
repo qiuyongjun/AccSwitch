@@ -192,12 +192,12 @@ export const zh = {
   "qoder.page.usage.creditsView.value": "{remaining} / {total}",
   "qoder.page.usage.creditsView.exceeded": "已超额",
   "qoder.page.usage.creditsView.plan": "套餐 {plan}",
-  "qoder.page.usage.creditsView.note": "这是**实时余额快照**（向上游查询），不是逐日用量；额度按上游规则重置。",
+  "qoder.page.usage.creditsView.overviewAria": "积分余额总览",
+  "qoder.page.usage.creditsView.note": "这是实时余额快照（向上游查询），不是逐日用量；额度按上游规则重置。",
   "qoder.page.usage.creditsView.empty": "本区域还没有账号：先去「账号」页导入，余额才有数据可查。",
   "qoder.page.usage.creditsView.loadFailed": "余额读取失败",
   "qoder.page.usage.creditsView.rowFailed": "读取失败：{error}",
   "qoder.page.usage.creditsView.partial": "{n} 个账号读取失败（其余照常显示）",
-  "qoder.page.usage.creditsView.reload": "重新查询",
 
   // ── OAuth 设备授权（2026-10-15 补齐：能力声明里早就有 oauth，此前是空头支票） ──
   "qoder.page.accounts.oauth.title": "设备码登录",

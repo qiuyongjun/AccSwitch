@@ -24,9 +24,14 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
+import { CircleAlert, KeyRound, Loader2, RefreshCw } from "lucide-react";
 
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/ui/empty-state";
+import { Skeleton } from "@/components/ui/skeleton";
 import { asError } from "@/lib/api";
+import { formatDate } from "@/lib/format";
 import {
   aggregateByKey,
   SCOPE_LABELS,
@@ -140,6 +145,8 @@ export function KeysView<E extends KeyUsageLogEntry = KeyUsageLogEntry>({
   const [entries, setEntries] = useState<readonly E[] | null>(null);
   const [keyNames, setKeyNames] = useState<ReadonlyMap<string, string>>(new Map());
   const [error, setError] = useState<string | null>(null);
+  const [updatedAt, setUpdatedAt] = useState(0);
+  const [loading, setLoading] = useState(true);
   const [reload, setReload] = useState(0);
 
   /**
@@ -164,14 +171,19 @@ export function KeysView<E extends KeyUsageLogEntry = KeyUsageLogEntry>({
   useEffect(() => {
     let cancelled = false;
     setError(null);
+    setLoading(true);
     void (async () => {
       try {
         const result = await loader();
         if (cancelled) return;
         setEntries(result.entries);
         setKeyNames(result.keyNames);
+        setUpdatedAt(Date.now());
       } catch (e) {
+        /* 刷新失败保留已有快照（与全站 stale-while-revalidate 一致），由错误条说明。 */
         if (!cancelled) setError(asError(e));
+      } finally {
+        if (!cancelled) setLoading(false);
       }
     })();
     return () => {
@@ -191,35 +203,68 @@ export function KeysView<E extends KeyUsageLogEntry = KeyUsageLogEntry>({
   }, [entries, keyNames, window, selfScope, labels, accept]);
 
   const reloadAction = (
-    <Button type="button" size="sm" variant="outline" onClick={() => setReload((value) => value + 1)}>
-      {t("wbStats.usage.keys.reread")}
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      disabled={loading}
+      title={t("wbStats.usage.refresh.localHint")}
+      onClick={() => setReload((value) => value + 1)}
+    >
+      {loading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+      {t("wbStats.usage.refresh.local")}
     </Button>
   );
 
-  if (error) {
+  const errorAlert = error ? (
+    <Alert variant="destructive">
+      <CircleAlert />
+      <AlertTitle>{t("wbStats.usage.keys.loadFailed")}</AlertTitle>
+      <AlertDescription className="flex flex-wrap items-center gap-3">
+        <span>{error}</span>
+        {reloadAction}
+      </AlertDescription>
+    </Alert>
+  ) : null;
+
+  /* 没有任何快照时错误才占整块；已有旧数据时保留内容、仅在顶部说明失败。 */
+  if (error && !entries) {
     return (
-      <div className="rounded-xl border border-border p-6 text-center">
-        <p className="text-sm font-medium">{emptyTitle}</p>
-        <p className="mt-1 text-xs text-muted-foreground">{error}</p>
-        <div className="mt-3">{reloadAction}</div>
-      </div>
+      <EmptyState
+        icon={CircleAlert}
+        title={t("wbStats.usage.keys.loadFailed")}
+        description={error}
+        action={reloadAction}
+      />
     );
   }
   if (!entries) {
-    return <div className="h-[180px] animate-pulse rounded-xl bg-muted" />;
+    return <Skeleton className="h-[180px] w-full" />;
   }
   if (slices.length === 0) {
     return (
-      <div className="rounded-xl border border-border p-6 text-center">
-        <p className="text-sm font-medium">{emptyTitle}</p>
-        <p className="mt-1 text-xs text-muted-foreground">{emptyHint}</p>
-        <div className="mt-3">{reloadAction}</div>
+      <div className="space-y-3">
+        {errorAlert}
+        <EmptyState
+          icon={KeyRound}
+          title={emptyTitle}
+          description={emptyHint}
+          action={reloadAction}
+        />
       </div>
     );
   }
   return (
     <div className="space-y-3">
-      <div className="text-xs font-medium">{title}</div>
+      {errorAlert}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-medium">{title}</span>
+        {updatedAt > 0 && (
+          <span className="text-[11px] tabular-nums text-muted-foreground">
+            {t("wbStats.usage.refresh.updatedAt", { time: formatDate(updatedAt) })}
+          </span>
+        )}
+      </div>
       <KeyRanking slices={slices} />
       <p className="text-[11.5px] leading-5 text-muted-foreground">{caption}</p>
     </div>

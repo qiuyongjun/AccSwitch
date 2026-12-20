@@ -260,6 +260,13 @@ pub scope_groups: Vec<String>,    // 允许访问的**分组** id（与 scope_ac
 > `namespaces` + `biz_namespace` 的一维授权，再加配额与账号范围就是**三段**；
 > UI 上按「命名空间 → 账号范围 → 配额」的顺序排（命名空间决定「能访问哪些平台」，
 > 是最外层）。
+>
+> **账号范围只作用于 WorkBuddy 账号（2026-12-20 修复）**：统一网关权限抽屉只展示
+> WorkBuddy 账号、结构化分组授权固定以 `wb` 写入 ⇒ `scope_accounts` / `scope_groups`
+> 属于 WB 账号库。`relay_llm` 经 `effective_policy_for_namespace` 折算：WB 命名空间原样
+> 保留 `Selected`；Trae / Qoder 命名空间把账号范围折算为 `All`（配额字段原样保留），
+> 因为直接把 WB 名单带进 Trae/Qoder 池会展开出空集合、把这两个命名空间静默锁死。
+> 抽屉底部同步显示该说明。回归：`unified_account_scope_applies_to_workbuddy_only`。
 
 #### 6.1.1 密钥台账的写操作必须串行（2026-12-05 安全审计 P1）
 
@@ -271,6 +278,16 @@ pub scope_groups: Vec<String>,    // 允许访问的**分组** id（与 scope_ac
 `restore` / `update_policy` / `delete`）先取锁再读改写；读路径（`list` / `verify`）不取。
 回归用例 `concurrent_touch_cannot_resurrect_a_revoked_key`（40 轮 touch × revoke 交错，
 断言 `verify` 恒为 `None`、落盘 `revoked_at` 仍在）。
+
+#### 6.1.1.1 损坏的密钥台账不得被写路径覆盖（2026-12-20 审查修复）
+
+四套 Key 台账（WB / Trae / Qoder / 统一）的写路径原先都走容错读 `load()`（解析失败 ⇒ 空表），
+随后整库 `save()`：一次 JSON 损坏后 `create` 会「空表 + 新记录」写回 ⇒ **永久抹掉全部旧 Key**。
+现在写路径统一走 `load_checked()`（文件不存在 ⇒ 空表；读/解析失败 ⇒ `Err`，不写盘）；
+`create`（WB / Trae）改为返回 `Result<(Record, String), String>`，宿主把 `Err` 以 400/命令错误
+回给界面；`touch` 遇损坏跳过回写；`list` / `verify` 仍容错（鉴权拿到空表 = fail-closed 拒绝）。
+Trae 的 `ensure_api_key` 在损坏时返回 `None`（不凭空造一把未落盘的明文）。
+回归：四套各一条 `corrupt_ledger_is_never_overwritten_by_writes`。
 
 ### 6.2 用量计数
 

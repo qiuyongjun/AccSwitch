@@ -150,6 +150,7 @@ export const zh = {
   "wbStats.keyPerm.selectedCount": "已选 {n} 个",
   "wbStats.keyPerm.title": "权限设置",
   "wbStats.keyPerm.desc": "两项策略：这把密钥最多能消耗多少用量、能落到哪些账号上。",
+  "wbStats.keyPerm.unifiedScopeNote": "账号范围仅作用于 WorkBuddy 账号；Trae / Qoder 命名空间不受此名单限制（仍由命名空间授权与用量配额约束）。",
   "wbStats.keyPerm.editQuota": "编辑配额",
   "wbStats.keyPerm.editScope": "编辑范围",
   "wbStats.keyPerm.cancel": "取消",
@@ -236,10 +237,8 @@ export const zh = {
   // ---- 积分统计（补全） ----
   "wbStats.credit.bothRegions": "（国内版 + 国际版）",
   "wbStats.credit.refresh": "刷新统计",
-  "wbStats.credit.headBarHint": "积分余额来自上游，可手动刷新",
-  "wbStats.credit.refreshCredits": "刷新积分",
+  "wbStats.credit.headBarHint": "积分余额来自上游，可手动同步",
   "wbStats.credit.loadFailed": "统计加载失败",
-  "wbStats.credit.retry": "重试",
 
   // ---- 用量四视图（P3：趋势 / 模型 / 会话 / 积分）----
   // 四视图标题（UsagePage 子 Tab）
@@ -251,8 +250,8 @@ export const zh = {
   "wbStats.usage.keys.caption": "每条是一次网关请求：token 数 / 请求次数 / 占比。\n数据来自网关请求日志的 keyId —— 升级前的历史条目没有这个字段，单列在最后一行。",
   "wbStats.usage.keys.empty": "这个时间窗口内没有带密钥的请求",
   "wbStats.usage.keys.emptyHint": "密钥用量从升级后开始记录；也可能是这段时间的调用都没带 Key（本地直连）。",
+  "wbStats.usage.keys.loadFailed": "日志读取失败",
   // 「按密钥」视图内部的文案（聚合层的三个特殊行 + 两个控件）
-  "wbStats.usage.keys.reread": "重新读取日志",
   "wbStats.usage.keys.requests": "{count} 次",
   "wbStats.usage.keys.anonymous": "无密钥调用",
   "wbStats.usage.keys.legacy": "（升级前的历史条目）",
@@ -276,6 +275,14 @@ export const zh = {
   "wbStats.usage.param.custom.incomplete": "起止日期都要填",
   "wbStats.usage.param.custom.cancel": "取消",
   "wbStats.usage.param.custom.apply": "应用",
+
+  // 刷新语义（三平台用量页共用）：本地重读与上游同步分开命名，避免“刷新”含义漂移。
+  "wbStats.usage.refresh.local": "重新读取",
+  "wbStats.usage.refresh.localHint": "重新读取本地记录，不请求上游",
+  "wbStats.usage.refresh.upstream": "同步上游积分",
+  "wbStats.usage.refresh.upstreamBusy": "同步中…",
+  "wbStats.usage.refresh.upstreamHint": "从上游刷新账号积分与资源包",
+  "wbStats.usage.refresh.updatedAt": "更新于 {time}",
 
   // 图表外壳（ChartFrame）
   "wbStats.usage.chart.chart": "图表",
@@ -339,10 +346,13 @@ export const zh = {
   // 积分视图
   "wbStats.usage.credits.available": "可用积分合计",
   "wbStats.usage.credits.in": "区间入账",
+  "wbStats.usage.credits.inHint": "入账明细不可得",
   "wbStats.usage.credits.out": "区间消耗",
   "wbStats.usage.credits.expiring": "即将过期",
   "wbStats.usage.credits.expiringHint": "7 天内 · 最早 {days} 天后",
   "wbStats.usage.credits.expiringNone": "7 天内无到期",
+  "wbStats.usage.credits.noUsageTitle": "还没有积分消耗",
+  "wbStats.usage.credits.noUsageHint": "产生积分消耗后，这里会显示每日消耗与余额变化。",
   // 「可用积分合计」的副标题（原型 `statTile("可用积分合计", …, `${allAcc.length} 个账号`)`）。
   // 两平台的积分视图共用这一条 —— 只写一个裸数字（改造前的写法）看不出它是什么。
   "wbStats.usage.credits.accountsHint": "{count} 个账号",
@@ -383,14 +393,15 @@ export const zh = {
   "wbStats.usage.empty.noDataHint": "该作用域还没有产生任何调用记录。",
   "wbStats.usage.empty.filtered": "所选范围内没有数据",
   "wbStats.usage.empty.filteredHint": "换一个更大的时间范围试试。",
-  "wbStats.usage.empty.viewAll": "看近 30 天",
+  "wbStats.usage.empty.viewAll": "查看全部可查范围",
   "wbStats.usage.empty.sessions": "暂无会话记录",
   "wbStats.usage.empty.sessionsHint": "该作用域还没有产生会话。",
   "wbStats.usage.empty.models": "暂无模型用量",
-  "wbStats.usage.empty.modelsHint": "该作用域还没有产生调用记录。",
+  "wbStats.usage.empty.modelsHint": "当前范围内没有可用的模型用量明细。",
+  "wbStats.usage.empty.zeroTokens": "有请求记录，但当前范围没有 Token 用量",
+  "wbStats.usage.empty.zeroTokensHint": "请求可能中途失败或缺少 Token 计数，暂无可绘制的图表。",
   "wbStats.usage.empty.credits": "暂无积分数据",
   "wbStats.usage.empty.creditsHint": "首次成功采集积分快照后，这里会开始累计。",
   "wbStats.usage.empty.noSource": "该范围下暂无可用数据来源",
   "wbStats.usage.empty.noSourceHint": "请点击刷新重试。",
-  "wbStats.usage.empty.refresh": "刷新",
 } as const;

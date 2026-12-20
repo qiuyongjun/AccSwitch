@@ -267,6 +267,7 @@ export function KeyPermissionDrawer({
   accounts,
   saving,
   namespace,
+  scopeNote,
   onSave,
 }: {
   open: boolean;
@@ -284,6 +285,8 @@ export function KeyPermissionDrawer({
    *   新写入的条目一律带此前缀（见 `lib/key-group-scope.ts`）。
    */
   namespace: string;
+  /** 账号范围适用范围的可选说明（统一网关传入：账号范围只作用于 WB，Trae/Qoder 不受限）。 */
+  scopeNote?: string;
   onSave: (next: KeyPolicy) => void;
 }) {
   const t = useT();
@@ -598,6 +601,10 @@ export function KeyPermissionDrawer({
               </div>
             ) : null}
           </section>
+
+          {scopeNote ? (
+            <p className="text-[11.5px] leading-5 text-muted-foreground">{scopeNote}</p>
+          ) : null}
         </div>
 
         {/* 底部：预览句 + 取消/保存。预览把「保存后会发生什么」一次说清。 */}

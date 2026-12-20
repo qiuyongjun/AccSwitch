@@ -90,21 +90,29 @@ pub fn decide(key_region: Region, allow_reroute: bool, route: &ModelRoute) -> Pr
     }
 }
 
-/// 把请求体顶层的 `model` 字段改写为剥离前缀后的名字。
+/// 把请求体顶层的 `model` 字段改写为剥离前缀后的名字（字节级，**唯一实现**）。
+///
+/// 不可解析 / 非对象 / 无 `model` 字段时**原样返回**——归一化不该成为新的失败点。
+/// 输入按字节解析：合法 JSON 必为 UTF-8，非法字节不会被有损转换后再送进中继。
+pub fn rewrite_body_model_bytes(raw: &[u8], bare_model: &str) -> Vec<u8> {
+    let Ok(mut body) = serde_json::from_slice::<Value>(raw) else {
+        return raw.to_vec();
+    };
+    let Some(obj) = body.as_object_mut() else {
+        return raw.to_vec();
+    };
+    if !obj.contains_key("model") {
+        return raw.to_vec();
+    }
+    obj.insert("model".to_string(), Value::String(bare_model.to_string()));
+    serde_json::to_vec(&body).unwrap_or_else(|_| raw.to_vec())
+}
+
+/// 把请求体顶层的 `model` 字段改写为剥离前缀后的名字（字符串入口，供已是 `&str` 的调用方）。
 ///
 /// 不可解析 / 非对象 / 无 `model` 字段时**原样返回**——归一化不该成为新的失败点。
 pub fn rewrite_body_model(raw: &str, bare_model: &str) -> String {
-    let Ok(mut body) = serde_json::from_str::<Value>(raw) else {
-        return raw.to_string();
-    };
-    let Some(obj) = body.as_object_mut() else {
-        return raw.to_string();
-    };
-    if !obj.contains_key("model") {
-        return raw.to_string();
-    }
-    obj.insert("model".to_string(), Value::String(bare_model.to_string()));
-    serde_json::to_string(&body).unwrap_or_else(|_| raw.to_string())
+    String::from_utf8_lossy(&rewrite_body_model_bytes(raw.as_bytes(), bare_model)).into_owned()
 }
 
 /// 拒绝跨域前缀时的对外文案。

@@ -190,6 +190,26 @@ impl UnifiedApiKeyStore {
         }
     }
 
+    /// 读账本并区分「不存在 / 可读 / 损坏」—— **所有写路径的唯一入口**。
+    ///
+    /// 损坏时 `load()` 容错成空表只可给展示与鉴权（鉴权拿到空表 = fail-closed 拒绝）；
+    /// 写路径若也走它，`create` 会「空表 + 新记录」整库覆盖 ⇒ 永久抹掉全部旧 Key。
+    fn load_checked(&self) -> Result<Vec<UnifiedApiKeyRecord>, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => serde_json::from_str::<Vec<UnifiedApiKeyRecord>>(&text).map_err(|error| {
+                format!(
+                    "统一网关 API Key 台账损坏，已拒绝写入以免覆盖原数据（{}）：{error}",
+                    self.path.display()
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(format!(
+                "读取统一网关 API Key 台账失败，已拒绝写入以免覆盖原数据（{}）：{error}",
+                self.path.display()
+            )),
+        }
+    }
+
     fn save(&self, records: &[UnifiedApiKeyRecord]) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -277,7 +297,7 @@ impl UnifiedApiKeyStore {
             scope_accounts: Vec::new(),
             scope_groups: Vec::new(),
         };
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         records.push(record.clone());
         self.save(&records)?;
         Ok((record, plaintext))
@@ -306,7 +326,14 @@ impl UnifiedApiKeyStore {
     /// `revoked_at` 抹掉（已吊销的 Key 复活）。
     pub fn touch(&self, id: &str) {
         let _guard = self.guard();
-        let mut records = self.load();
+        // 损坏 / 不可读 ⇒ 跳过（不覆盖原台账；使用时间是统计信息，不该阻断请求）。
+        let mut records = match self.load_checked() {
+            Ok(records) => records,
+            Err(error) => {
+                eprintln!("[unified-gateway] {error}（跳过 lastUsedAt 回写）");
+                return;
+            }
+        };
         let now = core_config::now_ms();
         let mut changed = false;
         for record in records.iter_mut() {
@@ -334,7 +361,7 @@ impl UnifiedApiKeyStore {
     pub fn update_policy(&self, id: &str, policy: KeyPolicy) -> Result<(), String> {
         let policy = policy.normalized()?;
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let mut found = false;
         for record in records.iter_mut() {
             if record.id == id {
@@ -358,7 +385,7 @@ impl UnifiedApiKeyStore {
     /// 吊销（置 `revoked_at`，**不物理删除** —— 恢复是同一把 Key，客户端无需改配置）。
     pub fn revoke(&self, id: &str) -> Result<(), String> {
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         if !records.iter().any(|record| record.id == id) {
             return Err("密钥不存在".to_string());
         }
@@ -379,7 +406,7 @@ impl UnifiedApiKeyStore {
     /// 恢复的判据看**行为**（`verify` 重新通过），不是看字段被清。
     pub fn restore(&self, id: &str) -> Result<(), String> {
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         match records.iter().find(|record| record.id == id) {
             None => return Err("密钥不存在".to_string()),
             Some(record) if record.is_active() => return Err("该密钥未吊销，无需恢复".to_string()),
@@ -397,7 +424,7 @@ impl UnifiedApiKeyStore {
     /// 物理删除（**仅允许删除已吊销的** Key）。
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let _guard = self.guard();
-        let mut records = self.load();
+        let mut records = self.load_checked()?;
         let before = records.len();
         match records.iter().find(|record| record.id == id) {
             None => return Err("密钥不存在".to_string()),
@@ -707,6 +734,45 @@ mod tests {
         // 不存在的 id：静默无操作（不 panic、不新建）
         store.touch("nonexistent");
         assert_eq!(store.list().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// ★★ 台账损坏时写路径必须**拒绝写入**（不覆盖原文件），而不是容错成空表再整库覆盖。
+    ///
+    /// 改造前 `create` 走 `load()`（损坏 ⇒ 空表）→ push → save：一次 JSON 损坏就永久
+    /// 抹掉全部旧 Key。可证伪：把写路径改回 `self.load()` ⇒ 本用例红。
+    #[test]
+    fn corrupt_ledger_is_never_overwritten_by_writes() {
+        let (store, dir) = temp_store();
+        let path = dir.join("keys.json");
+        let corrupt = r#"[{"id":"broken","name":"x""#;
+        std::fs::write(&path, corrupt).unwrap();
+
+        let error = store
+            .create("新".into(), vec!["wb-cn".into()], None)
+            .expect_err("台账损坏时 create 必须失败，不能覆盖原文件");
+        assert!(error.contains("损坏"), "错误要可读地点明台账损坏：{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            corrupt,
+            "失败的 create 不得改写原台账"
+        );
+
+        let policy = KeyPolicy::default();
+        for error in [
+            store.revoke("any").unwrap_err(),
+            store.restore("any").unwrap_err(),
+            store.delete("any").unwrap_err(),
+            store.update_policy("any", policy).unwrap_err(),
+        ] {
+            assert!(
+                error.contains("损坏"),
+                "写操作应报台账损坏而不是「密钥不存在」：{error}"
+            );
+        }
+        // touch 是统计信息：损坏时静默跳过，但同样不得覆盖原文件
+        store.touch("any");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

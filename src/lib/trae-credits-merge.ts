@@ -28,6 +28,7 @@
 
 import type {
   TraeAccountsOverview,
+  TraeCreditPackage,
   TraeCreditsOverview,
   TraeRegionId,
   TraeUnsupported,
@@ -52,6 +53,8 @@ export interface TraeCreditsRow {
   credits: number | null;
   /** 到期时间（**秒**）；无 ⇒ `null`。 */
   expireAt: number | null;
+  /** 逐包明细（该区域内此账号的资源包）；旧缓存缺失 ⇒ 空数组。 */
+  packages: TraeCreditPackage[];
 }
 
 /** 每日快照（合并后按日期求和）。 */
@@ -117,6 +120,8 @@ export function mergeTraeCredits(slices: TraeRegionSlice[]): TraeCreditsMerged {
         /* 权威来源是积分缓存的 `remaining`；缺失时回落账号视图的同名字段（与改造前一致）。 */
         credits: credits.remaining?.[uid] ?? account.remainingCredits ?? account.credits ?? null,
         expireAt: credits.expireTimes?.[uid] ?? account.creditsExpireAt ?? null,
+        /* 到期分布按**逐包** remaining / 到期日计算；只有旧缓存缺 packages 时才回退账号级。 */
+        packages: credits.packages?.[uid] ?? [],
       });
     }
 

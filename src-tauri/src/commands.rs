@@ -2576,18 +2576,19 @@ async fn probe_catalog(region: Region) {
 /// ⚠️ 桌面端必须用 `tauri::async_runtime::spawn`（**不是** `tokio::spawn`）——
 /// 见本文件既有的同款用法说明（同步命令 / 无 tokio 上下文时 `tokio::spawn` 会 panic）。
 #[tauri::command]
-pub async fn create_api_key(name: Option<String>, region: Option<String>) -> Value {
+pub async fn create_api_key(name: Option<String>, region: Option<String>) -> Result<Value, String> {
     let region = parse_region(region.as_deref());
     let name = name
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "未命名".to_string());
-    let (record, plaintext) = gateway::shared_state().keys.create(name, region);
+    // 台账损坏 / 不可读 ⇒ 返回 Err（前端 toast 展示；不覆盖原文件、不假装创建成功）。
+    let (record, plaintext) = gateway::shared_state().keys.create(name, region)?;
     // 顺序不可颠倒：先落 Key、再触发探测 —— 探测失败也绝不能影响「Key 已创建」这个事实。
     tauri::async_runtime::spawn(async move {
         probe_catalog(region).await;
     });
-    json!({ "ok": true, "key": plaintext, "record": record.masked() })
+    Ok(json!({ "ok": true, "key": plaintext, "record": record.masked() }))
 }
 
 /// POST /api/gateway/keys/revoke —— 吊销 Key。
@@ -3721,12 +3722,13 @@ pub fn list_trae_api_keys() -> Value {
 
 /// POST /api/trae/gateway/keys —— 新建 Key（`{name, variant}`，明文仅此一次返回）。
 #[tauri::command]
-pub fn create_trae_api_key(name: Option<String>, variant: Option<String>) -> Value {
+pub fn create_trae_api_key(name: Option<String>, variant: Option<String>) -> Result<Value, String> {
     let name = name
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "未命名 Key".to_string());
     let state = trae_gateway::shared_state();
+    // 台账损坏 / 不可读 ⇒ 返回 Err（前端 toast 展示；不覆盖原文件、不假装创建成功）。
     buddy_switch_gateway::trae::apikey::create_response(
         &state.key_store,
         name,

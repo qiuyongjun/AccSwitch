@@ -57,6 +57,15 @@ pub enum RelayKind {
         path: String,
         /// 出站方法（**透传客户端的原方法**）。
         method: BizMethod,
+        /// 客户端原始查询串（不含 `?`；`None` / 空 = 无查询串）。
+        ///
+        /// 必须透传：GET 业务接口带 `?query` 时丢掉它等于改了请求语义
+        /// （2026-12-20 审查修复）。
+        query: Option<String>,
+        /// 原样透传的请求体字节（**不做 UTF-8 转换**，二进制安全）。
+        body: axum::body::Bytes,
+        /// 客户端 `Content-Type`（合法头值才保留）；空体时省略，非空体缺省用 `application/json`。
+        content_type: Option<String>,
     },
 }
 
@@ -602,15 +611,23 @@ async fn relay_inner(
                     )
                     .await
             }
-            // 业务请求：**body 原样透传**（不是 LLM 协议，不做改写）。
-            RelayKind::Biz { path, method } => {
+            // 业务请求：**body 原样透传**（不是 LLM 协议，不做改写；二进制安全不加 UTF-8 转换）。
+            RelayKind::Biz {
+                path,
+                method,
+                query,
+                body,
+                content_type,
+            } => {
                 state
                     .upstream
                     .forward_biz_with(
                         request.region,
                         &account_value,
                         path,
-                        &request.prepared_body,
+                        query.as_deref(),
+                        body.as_ref(),
+                        content_type.as_deref(),
                         None,
                         method.as_reqwest(),
                     )
@@ -1727,6 +1744,9 @@ mod tests {
             kind: RelayKind::Biz {
                 path: "/activity/signin".to_string(),
                 method: BizMethod::Post,
+                query: None,
+                body: axum::body::Bytes::new(),
+                content_type: None,
             },
             model: String::new(),
             prepared_body: String::new(),

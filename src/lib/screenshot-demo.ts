@@ -713,7 +713,6 @@ function demoGatewayConfig(): GatewayConfig {
     allow_non_loopback: false,
     log_keep: 200,
     log_bodies: false,
-    per_key_rate_limit: null,
     max_context: true,
   };
 }

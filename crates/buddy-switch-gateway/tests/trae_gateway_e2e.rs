@@ -104,7 +104,9 @@ fn create_key(home: &std::path::Path, variant: TraeVariant) -> String {
             .join("trae")
             .join("api_gateway_keys.json"),
     );
-    let (_record, plaintext) = store.create(format!("e2e {}", variant.as_str()), variant);
+    let (_record, plaintext) = store
+        .create(format!("e2e {}", variant.as_str()), variant)
+        .unwrap();
     plaintext
 }
 

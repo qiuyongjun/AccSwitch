@@ -374,6 +374,19 @@ pub async fn chat_for_region(
         );
     }
 
+    // ★ 独立端口收到「看起来是统一网关命名空间前缀」的模型名 ⇒ 400 `namespace_not_parsed_here`
+    //   （§4.3-⑤ / D6）：否则原样转发上游，用户只看到「模型不存在」。
+    if let Some(error) =
+        crate::routes::reject_unified_namespace_on_legacy_port(&model, config.port, "Qoder 网关")
+    {
+        return protocol_error(
+            protocol,
+            StatusCode::BAD_REQUEST,
+            "namespace_not_parsed_here",
+            &error.message(),
+        );
+    }
+
     // ★ 出口 ②：被禁用的模型直接拒绝（与 /v1/models 同源）。
     {
         let scope = scope_of_qoder_region(region);
@@ -719,11 +732,9 @@ pub(crate) async fn chat_once_for_account(
         //   上游按 query 决定要不要先解码：裸路径 + 编码体 ⇒ 把自定义 base64 当 JSON
         //   解析 ⇒ HTTP 200 + `event:error`（真机取证 2026-10-17）。
         let url = format!("{host}{PATH_CHAT_SSE_ENCODED}");
-        let mut request = state
-            .http
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(600))
-            .body(encoded.to_string());
+        // ★ 不设单请求总超时（2026-12-20 审查修复）：`state.http` 已有 connect/read 超时，
+        //   而 `.timeout(600s)` 会覆盖整个 SSE 响应体读取 ⇒ 超过 10 分钟的长流被中途切断。
+        let mut request = state.http.post(&url).body(encoded.to_string());
         for (name, value) in headers {
             request = request.header(name, value);
         }

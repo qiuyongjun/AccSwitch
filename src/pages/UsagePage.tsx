@@ -235,10 +235,11 @@ export default function UsagePage({ defaultTab = "trend" }: { defaultTab?: Usage
             variant="outline"
             size="default"
             disabled={busy}
+            title={t("wbStats.usage.refresh.localHint")}
             onClick={() => void run(() => setReloadKey((value) => value + 1))}
           >
             {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-            {t("wbStats.token.refresh")}
+            {t("wbStats.usage.refresh.local")}
           </Button>
         )}
       </header>

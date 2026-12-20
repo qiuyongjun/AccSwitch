@@ -91,7 +91,9 @@ fn keys_file(home: &std::path::Path) -> std::path::PathBuf {
 /// 在隔离 home 里创建一把归属指定变体的 Key，返回一次性明文。
 fn create_key(home: &std::path::Path, variant: TraeVariant) -> String {
     let store = TraeApiKeyStore::new(keys_file(home));
-    let (_record, plaintext) = store.create(format!("k-{}", variant.as_str()), variant);
+    let (_record, plaintext) = store
+        .create(format!("k-{}", variant.as_str()), variant)
+        .unwrap();
     plaintext
 }
 

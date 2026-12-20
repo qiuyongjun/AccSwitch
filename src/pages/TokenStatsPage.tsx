@@ -72,6 +72,7 @@ import { UsageHeatmap } from "@/components/usage/usage-heatmap";
 import { useUsageWindowLabel, type UsageViewProps } from "@/components/usage/view-param-bar";
 import * as api from "@/lib/api";
 import { cumulativeCaption, gatewayTrendCaption, scatterAxisCaption } from "@/lib/chart-caption";
+import { formatDate } from "@/lib/format";
 import { useT } from "@/lib/i18n";
 import type { ApiKeyRecord, GatewayTokenTrend, Region, RegionFilter, TokenStatistics, TokenStatsSource } from "@/lib/types";
 import { useRefreshAction } from "@/lib/use-refresh-action";
@@ -89,7 +90,12 @@ import {
   modelSlices,
   sessionPoints,
 } from "@/lib/usage-charts";
-import { usageWindowDays, type UsageWindow } from "@/lib/usage-window";
+import {
+  isWidestUsageWindow,
+  usageWindowDays,
+  usageWindowWidest,
+  type UsageWindow,
+} from "@/lib/usage-window";
 
 /** 本页承载的视图（积分视图在 `CreditStatsPage`）。类型定义在 `lib/usage-tabs.ts`。 */
 export type TokenUsageView = UsageTokenView;
@@ -125,29 +131,39 @@ const statisticsCache: Partial<Record<RegionFilter, TokenStatistics>> = {};
  */
 const gatewayTrendCache = new Map<RegionFilter, GatewayTokenTrend | null>();
 
-/** 视图为空时的统一空态（四要素：icon + title + description + 出口）。 */
+/**
+ * 「被窗口筛没」的统一空态（四要素：icon + title + description + 出口）。
+ * 出口跳到可查询的最宽窗口；当前窗口已经是最大范围时不再给一个点了没反应的按钮。
+ */
 function ViewEmpty({
   icon,
   title,
   description,
-  actionLabel,
-  onAction,
+  viewWindow,
+  onViewWindowChange,
 }: {
   icon: typeof MessagesSquare;
   title: string;
   description: string;
-  actionLabel: string;
-  onAction: () => void;
+  viewWindow: UsageWindow;
+  onViewWindowChange: (next: UsageWindow) => void;
 }) {
+  const t = useT();
   return (
     <EmptyState
       icon={icon}
       title={title}
       description={description}
       action={
-        <Button size="sm" variant="outline" onClick={onAction}>
-          {actionLabel}
-        </Button>
+        isWidestUsageWindow(viewWindow) ? undefined : (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onViewWindowChange(usageWindowWidest())}
+          >
+            {t("wbStats.usage.empty.viewAll")}
+          </Button>
+        )
       }
     />
   );
@@ -159,15 +175,18 @@ function TrendView({
   source,
   viewWindow,
   onViewWindowChange,
+  onRefresh,
   gatewayTrend,
 }: {
   source: TokenStatsSource;
   viewWindow: UsageWindow;
   onViewWindowChange: (next: UsageWindow) => void;
+  onRefresh: () => void | Promise<void>;
   gatewayTrend: GatewayTokenTrend | null;
 }) {
   const t = useT();
   const windowLabel = useUsageWindowLabel();
+  const { busy: refreshBusy, run: runRefresh } = useRefreshAction();
   const columns = useMemo(() => dailyModelSeries(source, viewWindow), [source, viewWindow]);
   const matrix = useMemo(() => heatmapMatrix(source.hours), [source]);
   const slices = useMemo(() => modelSlices(source, viewWindow), [source, viewWindow]);
@@ -239,11 +258,15 @@ function TrendView({
     [gatewayColumns],
   );
   /**
-   * 「被视图参数筛没」：全时段有客户端记录，但当前范围窗口内为 0 **且网关窗口内也为 0**。
-   * ⚠️ 必须把网关量算进来：客户端记录在窗口外、网关在窗口内有量时，页面级
-   * `trulyEmpty` 已判定非空；这里若仍早退会把整张网关小图藏掉（谎报「没有用量」）。
+   * 「被视图参数筛没」：全时段有客户端或网关历史，但当前窗口内二者都为 0。
+   * ⚠️ 必须把网关历史算进来，否则网关-only 用户在空窗口会被误报成「没有用量」。
    */
-  const filtered = source.summary.records > 0 && rangeRecords === 0 && gatewayTotal === 0;
+  const hasClientHistory = source.summary.records > 0;
+  const hasGatewayHistory = gatewayTrend?.days.some((day) => day.total > 0) ?? false;
+  const filtered =
+    (hasClientHistory || hasGatewayHistory) && rangeRecords === 0 && gatewayTotal === 0;
+  const zeroTokens =
+    !filtered && rangeRecords > 0 && total === 0 && gatewayTotal === 0;
 
   if (filtered) {
     return (
@@ -251,8 +274,30 @@ function TrendView({
         icon={MessagesSquare}
         title={t("wbStats.usage.empty.filtered")}
         description={t("wbStats.usage.empty.filteredHint")}
-        actionLabel={t("wbStats.usage.empty.viewAll")}
-        onAction={() => onViewWindowChange({ kind: "preset", days: 30 })}
+        viewWindow={viewWindow}
+        onViewWindowChange={onViewWindowChange}
+      />
+    );
+  }
+
+  if (zeroTokens) {
+    return (
+      <EmptyState
+        icon={MessagesSquare}
+        title={t("wbStats.usage.empty.zeroTokens")}
+        description={t("wbStats.usage.empty.zeroTokensHint")}
+        action={
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={refreshBusy}
+            title={t("wbStats.usage.refresh.localHint")}
+            onClick={() => void runRefresh(() => onRefresh())}
+          >
+            {refreshBusy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+            {t("wbStats.usage.refresh.local")}
+          </Button>
+        }
       />
     );
   }
@@ -271,7 +316,7 @@ function TrendView({
   return (
     <div className="min-w-0 space-y-6">
       <StatTiles tiles={tiles} ariaLabel={t("wbStats.usage.view.trend")} />
-      {columns.length > 0 ? (
+      {total > 0 ? (
         <ChartFrame
           title={t("wbStats.usage.trend.stackedTitle")}
           caption={t("wbStats.usage.trend.stackedDesc")}
@@ -296,28 +341,30 @@ function TrendView({
           <StackedDailyBar columns={gatewayColumns} />
         </ChartFrame>
       ) : null}
-      <div className="grid min-w-0 gap-6 lg:grid-cols-2">
-        {cumulative.length > 0 ? (
-          <ChartFrame
-            title={t("wbStats.usage.trend.cumulativeTitle")}
-            caption={cumulativeCaption(t, cumulative[cumulative.length - 1].value, peakDelta)}
-            ariaLabel={t("wbStats.usage.trend.cumulativeTitle")}
-            exportRange={windowLabel(viewWindow)}
-          >
-            <CumulativeArea points={cumulative} />
-          </ChartFrame>
-        ) : null}
-        {slices.length > 0 ? (
-          <ChartFrame
-            title={t("wbStats.usage.trend.donutTitle")}
-            caption={`${exactTokens(slices.length)} · ${compactTokens(total)}`}
-            ariaLabel={t("wbStats.usage.trend.donutTitle")}
-            exportRange={windowLabel(viewWindow)}
-          >
-            <ModelDonut slices={slices} size={150} />
-          </ChartFrame>
-        ) : null}
-      </div>
+      {total > 0 || slices.length > 0 ? (
+        <div className="grid min-w-0 gap-6 lg:grid-cols-2">
+          {total > 0 && cumulative.length > 0 ? (
+            <ChartFrame
+              title={t("wbStats.usage.trend.cumulativeTitle")}
+              caption={cumulativeCaption(t, cumulative[cumulative.length - 1].value, peakDelta)}
+              ariaLabel={t("wbStats.usage.trend.cumulativeTitle")}
+              exportRange={windowLabel(viewWindow)}
+            >
+              <CumulativeArea points={cumulative} />
+            </ChartFrame>
+          ) : null}
+          {slices.length > 0 ? (
+            <ChartFrame
+              title={t("wbStats.usage.trend.donutTitle")}
+              caption={`${exactTokens(slices.length)} · ${compactTokens(total)}`}
+              ariaLabel={t("wbStats.usage.trend.donutTitle")}
+              exportRange={windowLabel(viewWindow)}
+            >
+              <ModelDonut slices={slices} size={150} />
+            </ChartFrame>
+          ) : null}
+        </div>
+      ) : null}
       {heatmapHasData ? (
         <ChartFrame
           title={t("wbStats.usage.trend.heatmapTitle")}
@@ -358,15 +405,17 @@ function ModelsView({
     /* 区分「真的没有模型维度」与「被时间窗口筛没」：
        后者全时段有模型明细、只是当前窗口为 0 ⇒ 给「看近 30 天」出口，
        不能与「从来没有模型数据」共用一句「暂无用量」（会谎报）。 */
-    const filtered = Object.keys(source.dailyByModel ?? {}).length > 0;
+    const filtered = Object.values(source.dailyByModel ?? {}).some((points) =>
+      points.some((point) => point.total > 0),
+    );
     if (filtered) {
       return (
         <ViewEmpty
           icon={Server}
           title={t("wbStats.usage.empty.filtered")}
           description={t("wbStats.usage.empty.filteredHint")}
-          actionLabel={t("wbStats.usage.empty.viewAll")}
-          onAction={() => onViewWindowChange({ kind: "preset", days: 30 })}
+          viewWindow={viewWindow}
+          onViewWindowChange={onViewWindowChange}
         />
       );
     }
@@ -384,7 +433,7 @@ function ModelsView({
             onClick={() => void run(() => onRefresh())}
           >
             {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-            {t("wbStats.usage.empty.refresh")}
+            {t("wbStats.usage.refresh.local")}
           </Button>
         }
       />
@@ -481,8 +530,8 @@ function SessionsView({
           icon={Users}
           title={t("wbStats.usage.empty.filtered")}
           description={t("wbStats.usage.empty.filteredHint")}
-          actionLabel={t("wbStats.usage.empty.viewAll")}
-          onAction={() => onViewWindowChange({ kind: "preset", days: 30 })}
+          viewWindow={viewWindow}
+          onViewWindowChange={onViewWindowChange}
         />
       );
     }
@@ -500,7 +549,7 @@ function SessionsView({
             onClick={() => void run(() => onRefresh())}
           >
             {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-            {t("wbStats.usage.empty.refresh")}
+            {t("wbStats.usage.refresh.local")}
           </Button>
         }
       />
@@ -559,10 +608,12 @@ export default function TokenStatsPage({
   const [loading, setLoading] = useState(() => !statisticsCache[region]);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
-  /** 最近一次**已完成**取数对应的 `${region}:${reload}`（用于跳过重复取数，见下方 effect）。 */
+  /** 最近一次**已完成**统计取数对应的 `${region}:${reload}`（用于跳过重复取数，见下方 effect）。 */
   const fetchedKeyRef = useRef<string | null>(null);
-  /** 当前 `stats` / `gatewayTrend` 已落定到的区域（快速来回切区域时防止误跳过回填）。 */
+  /** 当前 `stats` 已落定到的区域（快速来回切区域时防止误跳过回填）。 */
   const hydratedRegionRef = useRef<RegionFilter | null>(null);
+  /** 最近一次**已落定**网关趋势取数对应的 `${region}:${reload}`（与统计各自独立守卫，见下方 effect）。 */
+  const gatewayFetchedKeyRef = useRef<string | null>(null);
   /* 三处「重试 / 刷新」出口（错误 Alert、两种空态）共用同一个 reload 触发 ⇒ 共用一个实例。 */
   const { busy: reloadBusy, run: runReload } = useRefreshAction();
   const [gatewayTrend, setGatewayTrend] = useState<GatewayTokenTrend | null>(
@@ -571,7 +622,7 @@ export default function TokenStatsPage({
 
   // region 是页面级数据源：切换即重新取数。
   useEffect(() => {
-    /* ★「密钥」走独立数据源（`KeysView` 自己的 loader）⇒ 不需要客户端全量统计与网关趋势。
+    /* ★「密钥」走独立数据源（`KeysView` 自己的 loader）⇒ 不需要客户端全量统计。
        此前本 effect 无条件执行：在密钥 Tab 点页头刷新会重挂本页并白扫一遍所有会话文件。 */
     if (view === "keys") return;
     /* 已有同一 `region:reload` 的完整结果时不重取：子 Tab 之间来回切（`view` 变）不会
@@ -590,7 +641,6 @@ export default function TokenStatsPage({
     setStats(cachedStats ?? null);
     setLoading(!cachedStats);
     setError(null);
-    setGatewayTrend(gatewayTrendCache.get(region) ?? null);
     api
       .getTokenStatistics(undefined, region)
       .then((result) => {
@@ -606,10 +656,30 @@ export default function TokenStatsPage({
         fetchedKeyRef.current = requestKey;
         setLoading(false);
       });
-    /* 网关逐日趋势与统计**并行**取（互不依赖）：单 region 命令，`all` 时前端分区取再合并
-       （与 `mergeSources` 同哲学）。单区失败只让该区缺席（`.catch(() => null)`）——
-       整条失败 ⇒  trend 为 null ⇒ 网关小图不渲染（渐进增强，不弹错噪屏）。
-       ⚠️ 老服务端没有这条路由时会 404：同样按「不出图」处理，不影响主统计。 */
+    return () => {
+      disposed = true;
+    };
+  }, [region, reload, view]);
+
+  /* 网关逐日趋势与统计**并行**取（互不依赖）：单 region 命令，`all` 时前端分区取再合并
+     （与 `mergeSources` 同哲学）。单区失败只让该区缺席（`.catch(() => null)`）——
+     整条失败 ⇒ trend 为 null ⇒ 网关小图不渲染（渐进增强，不弹错噪屏）。
+     ⚠️ 老服务端没有这条路由时会 404：同样按「不出图」处理，不影响主统计。
+
+     ★ 必须与统计拆成**两个 effect**：统计的 `fetchedKeyRef` 守卫会在子 Tab 切换时早退；
+     若共用一个 effect，「统计已返回、网关请求仍在途」时切 `view` 会把网关响应按
+     `disposed` 丢弃，新一轮又被统计守卫早退 ⇒ 网关趋势**永远缺失**（小图消失，
+     `trulyEmpty` 也少一半判据）。本 effect 用独立的 `gatewayFetchedKeyRef` 守卫：
+     同键未落定就重取，不会吞掉在途结果。 */
+  useEffect(() => {
+    /* 「密钥」Tab 不展示趋势，也不为此发网关趋势请求。 */
+    if (view === "keys") return;
+    const requestKey = `${region}:${reload}`;
+    /* 已有同一 `region:reload` 的结果时不重取：子 Tab 之间来回切不重复请求。 */
+    if (gatewayFetchedKeyRef.current === requestKey) return;
+    let disposed = false;
+    /* 切区域时先落定该区域自己的缓存快照，避免以新作用域标签展示旧区域趋势。 */
+    setGatewayTrend(gatewayTrendCache.get(region) ?? null);
     const gatewayRegions: Region[] = region === "all" ? ["cn", "global"] : [region];
     Promise.all(
       gatewayRegions.map((gatewayRegion) =>
@@ -619,6 +689,7 @@ export default function TokenStatsPage({
       .then((results) => {
         if (disposed) return;
         const merged = mergeGatewayTrends(results);
+        gatewayFetchedKeyRef.current = requestKey;
         gatewayTrendCache.set(region, merged);
         setGatewayTrend(merged);
       })
@@ -632,26 +703,16 @@ export default function TokenStatsPage({
 
   const source = useMemo(() => (stats ? mergeSources(stats.sources) : null), [stats]);
   const hasSource = (stats?.sources.length ?? 0) > 0;
-  /* 网关用量（`gatewayTrend`，扫 `gateway_logs`）是客户端（扫 `projects/*.jsonl`）
-     之外的另一条记录源，按窗口取。 */
-  const gatewayInWindow = useMemo(() => {
-    const keys = new Set(calendarWindowKeys(viewWindow));
-    return (gatewayTrend?.days ?? []).reduce(
-      (sum, day) => (keys.has(day.key) ? sum + day.total : sum),
-      0,
-    );
-  }, [gatewayTrend, viewWindow]);
   /**
-   * 有来源但**两个数据源都翻不出用量** ⇒ 整页空态（区分于「被视图参数筛没」，后者在视图内处理）。
-   *
-   * ⚠️ 两侧口径**故意不对称**，勿强行统一：
-   * - 网关侧按窗口判：`gatewayTrend` 含 90 天落库历史，不筛窗会把窗外历史算成
-   *   「有数据」，而当前窗口其实为空。
-   * - 客户端侧按全量判：`getTokenStatistics` 未按窗口传参（`days` 缺省 ⇒ 后端
-   *   不加 cutoff），窗口内被筛没的由各视图自行展示 ⇒ 这里只需「有没有任何来源
-   *   记录」来决定是否渲染页面，避免空态把可能有值的视图整片吞掉。 */
+   * 有来源但**两个数据源都从未翻出用量** ⇒ 整页空态。
+   * 两处都用「全量历史」判定：窗口内为空由各视图展示「被视图参数筛没」，
+   * 不能把网关-only 用户在空窗口误报成「还没有产生用量」。
+   * `gatewayTrend === null`（读取失败 / 尚未返回）时不判定为空，避免谎报无数据。
+   */
   const clientHasRecords = (source?.summary.records ?? 0) > 0;
-  const trulyEmpty = Boolean(source) && !clientHasRecords && gatewayInWindow === 0;
+  const gatewayHasHistory = gatewayTrend?.days.some((day) => day.total > 0) ?? false;
+  const trulyEmpty =
+    Boolean(source) && !clientHasRecords && gatewayTrend !== null && !gatewayHasHistory;
 
   /* ★ 2026-11-30：「密钥」是**独立数据源**（网关请求日志），必须在客户端统计的
      错误 / 空态守卫**之前**返回 —— 客户端会话日志读不到时，按密钥排行仍然可用。
@@ -690,11 +751,17 @@ export default function TokenStatsPage({
               onClick={() => void runReload(() => setReload((value) => value + 1))}
             >
               {reloadBusy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-              {t("wbStats.token.retry")}
+              {t("wbStats.usage.refresh.local")}
             </Button>
           </AlertDescription>
         </Alert>
       )}
+
+      {stats && stats.generatedAt > 0 && !loading ? (
+        <p className="mb-3 px-1 text-[11px] tabular-nums text-muted-foreground">
+          {t("wbStats.usage.refresh.updatedAt", { time: formatDate(stats.generatedAt) })}
+        </p>
+      ) : null}
 
       {loading && !stats ? (
         <div className="space-y-4" aria-busy="true">
@@ -715,7 +782,7 @@ export default function TokenStatsPage({
               onClick={() => void runReload(() => setReload((value) => value + 1))}
             >
               {reloadBusy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-              {t("wbStats.usage.empty.refresh")}
+              {t("wbStats.usage.refresh.local")}
             </Button>
           }
         />
@@ -732,7 +799,7 @@ export default function TokenStatsPage({
               onClick={() => void runReload(() => setReload((value) => value + 1))}
             >
               {reloadBusy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-              {t("wbStats.usage.empty.refresh")}
+              {t("wbStats.usage.refresh.local")}
             </Button>
           }
         />
@@ -755,6 +822,7 @@ export default function TokenStatsPage({
           source={source}
           viewWindow={viewWindow}
           onViewWindowChange={onViewWindowChange}
+          onRefresh={() => setReload((value) => value + 1)}
           gatewayTrend={gatewayTrend}
         />
       )}

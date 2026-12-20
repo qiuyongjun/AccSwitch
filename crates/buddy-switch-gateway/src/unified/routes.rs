@@ -16,7 +16,7 @@
 
 use crate::GatewayProduct;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
@@ -72,7 +72,6 @@ pub async fn status(State(state): State<UnifiedGatewayState>, headers: HeaderMap
             "port": config.port,
             "bind_addr": config.bind_addr,
             "allow_non_loopback": config.allow_non_loopback,
-            "default_namespace": config.default_namespace,
             "namespaces": available,
             "key": { "name": record.name, "prefix": record.prefix, "suffix": record.suffix },
         }),
@@ -163,6 +162,34 @@ pub async fn responses(
     relay_llm(state, headers, body, LlmEndpoint::Responses).await
 }
 
+/// 统一 Key 的策略按**目标命名空间所属产品线**折算（唯一实现）。
+///
+/// ## 为什么非 WB 目标要忽略账号范围（2026-12-20 审查修复）
+///
+/// 统一网关的权限抽屉（`src/components/gateway/unified-gateway-view.tsx`）只列
+/// WorkBuddy 账号，
+/// 并以 `namespace = "wb"` 写入结构化分组授权 ⇒ `scope_accounts` 的 uid 与
+/// `scope_groups` 的分组名都属于 **WB 账号库**。把这套策略原样带进 Trae / Qoder 中继，
+/// `allowed_uids_for_policy` 会在目标产品线的账号库里展开出一个**不含任何账号**的集合
+/// （WB uid 不在 Trae/Qoder 池里；带 `wb` 前缀的组授权对 `trae`/`qoder` 不命中）⇒
+/// 选号永远无候选，这两类命名空间被**静默锁死**（只报「没有可用账号」，指不到原因）。
+///
+/// ⇒ 账号范围只对 **WorkBuddy 命名空间**生效（WB 目标原样保留 `Selected` 名单，不静默放宽）；
+/// Trae / Qoder 命名空间由「命名空间授权 + 这把 Key 的配额」约束，账号范围折算为全部账号。
+fn effective_policy_for_namespace(
+    record: &UnifiedApiKeyRecord,
+    spec: &NamespaceSpec,
+) -> crate::apikey::KeyPolicy {
+    let mut policy = record.policy();
+    if matches!(gateway_namespace::relay_target_of(spec), RelayTarget::Wb(_)) {
+        return policy;
+    }
+    policy.scope_mode = crate::apikey::ScopeMode::All;
+    policy.scope_accounts.clear();
+    policy.scope_groups.clear();
+    policy
+}
+
 /// 三个 LLM 端点的**唯一分派实现**：鉴权 → 取模型名 → 命名空间把关 → 改写 body → 交给既有中继。
 ///
 /// ★ 这里**没有一行转发实现**：「把请求可靠地送到上游」唯一实现在 `relay`；
@@ -182,8 +209,8 @@ async fn relay_llm(
     let config = state.config_snapshot().await;
 
     // ① 取模型名（解析失败 / 缺字段 ⇒ 与两条既有网关同款的 400，别让它走进中继）
-    let raw = String::from_utf8_lossy(&body).to_string();
-    let requested = match requested_model_of(&raw) {
+    //    直接在字节层解析：非法 UTF-8 在此被 JSON 解析拒绝，不做有损转换后再进中继。
+    let requested = match requested_model_of(&body) {
         Ok(model) => model,
         Err(error) => return endpoint_error(endpoint, error),
     };
@@ -208,19 +235,23 @@ async fn relay_llm(
 
     - 配额：`actor.policy` 是统一网关的 Key 的策略；`actor.usage` 是**统一网关的账本**
       （`gateway_unified_key_usage.json`）⇒ 用量记在这里，不会被算到产品线的 Key 上。
-    - 白名单：`actor.policy.scope_accounts` 的 uid 按**目标产品线**的账号库展开 ——
-      中继层展开时读的就是它要转发到的那条产品线的账号库，uid 空间自然对齐。
+    - 白名单：统一网关权限抽屉只展示 **WorkBuddy 账号**（`unified-gateway-view.tsx`
+      固定 `namespace="wb"`）⇒ 账号范围只对 WB 命名空间生效；Trae / Qoder 的账号 uid
+      与 WB 不同库，套用同一份名单只会得到空集合并把这把 Key 锁死。故非 WB 目标把
+      账号范围折算成「全部账号」（**命名空间授权 + 配额照旧生效**，见
+      [`effective_policy_for_namespace`]）。
     - token：中继层的流式 / 非流式记账都会调 `actor.record_tokens` ⇒ **token 口径真生效**。 */
     let actor = std::sync::Arc::new(crate::apikey::KeyActor::new(
         record.id.clone(),
-        record.policy(),
+        effective_policy_for_namespace(&record, spec),
         state.key_usage.clone(),
         "unified",
     ));
 
     // ④ 把 body 里的 `model` 改写成**裸名**（中继与「模型禁用」判定都用裸名；
     //    留着前缀会让上游看到 `wb-cn:deepseek-…` 这种它不认识的模型名）
-    let rewritten = Bytes::from(crate::model_route::rewrite_body_model(&raw, bare));
+    //    字节级改写：只在 JSON 结构层替换 model，避免 UTF-8 有损重建改写正文。
+    let rewritten = Bytes::from(crate::model_route::rewrite_body_model_bytes(&body, bare));
 
     match gateway_namespace::relay_target_of(spec) {
         RelayTarget::Wb(region) => {
@@ -352,8 +383,8 @@ fn endpoint_not_supported_for(namespace: &str) -> HttpError {
 ///
 /// 返回的可能为空串（如 `{"model":""}`）—— 那由 [`guard_namespace`] 报
 /// `namespace_prefix_required`，**不在这里**判，避免两处各判一套。
-fn requested_model_of(raw: &str) -> Result<String, HttpError> {
-    let parsed: Value = serde_json::from_str(raw).map_err(|_| HttpError {
+fn requested_model_of(raw: &[u8]) -> Result<String, HttpError> {
+    let parsed: Value = serde_json::from_slice(raw).map_err(|_| HttpError {
         status: StatusCode::BAD_REQUEST,
         kind: "invalid_request_error",
         code: "invalid_json",
@@ -449,6 +480,7 @@ fn guard_namespace<'a>(
 pub async fn biz(
     State(state): State<UnifiedGatewayState>,
     Path(path): Path<String>,
+    RawQuery(query): RawQuery,
     method: axum::http::Method,
     headers: HeaderMap,
     body: Bytes,
@@ -548,8 +580,20 @@ pub async fn biz(
 
     // ⑤ 分派（复用既有的白名单 + `relay` 治理层，**不另写轮换逻辑**）
     let wb = <crate::WbGateway as crate::GatewayProduct>::shared_state();
+    // 客户端 Content-Type 与查询串原样透传（与 WB 独立端口 `/biz` 同一份构造）。
+    let content_type = crate::routes::biz::content_type_of(&headers);
     // ★ 业务转发同样带 Key（**否则它是配额的绕过口**）。
-    crate::routes::biz::biz_for_region(wb, region, path, body, biz_method, Some(actor)).await
+    crate::routes::biz::biz_for_region(
+        wb,
+        region,
+        path,
+        query,
+        content_type,
+        body,
+        biz_method,
+        Some(actor),
+    )
+    .await
 }
 
 /// 按端点选**错误体形状**：`/v1/messages` 用 Anthropic 形状，其余用 OpenAI 形状。
@@ -1051,14 +1095,25 @@ mod tests {
     /// ★ 这些用例**只走「分派之前」的拒绝路径**，因此**不会碰真实账号池 / 日志 / 账本** ——
     /// 不会在用户的 `~/.buddy-switch/` 下留任何痕迹（转发成功的那条路必须有账号才能跑，不放在单测里）。
     async fn app_with_key(namespaces: &[&str]) -> (axum::Router, std::path::PathBuf, String) {
+        app_with_config_key(UnifiedGatewayConfig::default(), namespaces, None).await
+    }
+
+    /// 同 [`app_with_key`]，但配置 / 业务命名空间可指定；用量账本也落在临时目录
+    /// （`with_keys` 的账本走默认路径，任何碰到配额判定的用例都会写用户 home）。
+    async fn app_with_config_key(
+        config: UnifiedGatewayConfig,
+        namespaces: &[&str],
+        biz_namespace: Option<&str>,
+    ) -> (axum::Router, std::path::PathBuf, String) {
         let dir = std::env::temp_dir().join(format!(
             "buddy-switch-unified-chat-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let state = UnifiedGatewayState::with_keys(
-            UnifiedGatewayConfig::default(),
+        let state = UnifiedGatewayState::with_parts(
+            config,
             UnifiedApiKeyStore::new(dir.join("keys.json")),
+            crate::key_usage::KeyUsageStore::new(dir.join("usage.json")),
         );
         let owner = state.clone();
         let (_record, plaintext) = owner
@@ -1066,7 +1121,7 @@ mod tests {
             .create(
                 "测试".to_string(),
                 namespaces.iter().map(|id| id.to_string()).collect(),
-                None,
+                biz_namespace.map(str::to_string),
             )
             .unwrap();
         let app = super::super::router(state);
@@ -1302,6 +1357,160 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
             assert_eq!(body["error"]["code"], "namespace_prefix_required", "{path}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// ★★ issue 1 回归：`namespaces: []` 的回落必须对**请求准入**同样生效。
+    ///
+    /// 改造前：配置空列表时 `/v1/models` / `/status` 按回落集报 6 条已启用，但
+    /// `guard_namespace` 与 `/biz` 用 `config.is_enabled()` 读原始列表 ⇒ 所有调用
+    /// 400 `namespace_not_enabled`，统一入口成了「怎么调都 400」的死入口。
+    ///
+    /// 可证伪：把 `is_enabled` 改回读原始列表 ⇒ 两段断言分别变回 400。
+    /// 本用例刻意选**分派之前**就会结束的路径（Trae + `/v1/responses` 501、未授权 403、
+    /// `/biz` 的非 WB 命名空间 400），不碰真实账号池。
+    #[tokio::test]
+    async fn empty_namespace_list_is_enabled_for_requests_too() {
+        let config = UnifiedGatewayConfig {
+            namespaces: Vec::new(),
+            ..Default::default()
+        };
+
+        // ① LLM：已授权的 trae-cn 应过「启用」与「授权」两道，走到端点支持性检查（501）
+        let (app, dir, key) = app_with_config_key(config.clone(), &["trae-cn"], None).await;
+        let (status, body) = post_to(
+            &app,
+            "/v1/responses",
+            Some(&key),
+            r#"{"model":"trae-cn:glm-5.3"}"#,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_IMPLEMENTED,
+            "空配置必须回落默认集（trae-cn 启用），不能被判成 namespace_not_enabled：{body}"
+        );
+        assert_eq!(
+            body["error"]["code"],
+            "endpoint_not_supported_for_namespace"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // ② LLM：未授权的 trae-cn ⇒ 403（而不是「未启用」400）
+        let (app, dir, key) = app_with_config_key(config.clone(), &["wb-cn"], None).await;
+        let (status, body) = post(&app, Some(&key), r#"{"model":"trae-cn:glm-5.3"}"#).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body["error"]["code"], "namespace_forbidden",
+            "回落集里 trae-cn 是启用的 ⇒ 这里只该是授权拒绝"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // ③ /biz：模拟手改台账把 biz_namespace 指到 trae-cn（仍授权）⇒ 过「启用」后应报
+        //    「业务转发只有 WB 可用」，而不是 namespace_not_enabled。
+        let (app, dir, key) =
+            app_with_config_key(config, &["wb-cn", "trae-cn"], Some("wb-cn")).await;
+        let path = dir.join("keys.json");
+        let mut records: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        records[0]["biz_namespace"] = json!("trae-cn");
+        std::fs::write(&path, serde_json::to_string(&records).unwrap()).unwrap();
+        let (status, body) = post_to(&app, "/biz/v2/billing/meter/x", Some(&key), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"]["code"], "biz_namespace_not_workbuddy",
+            "空配置回落集启用 trae-cn ⇒ 应走到「只有 WB 可业务转发」这一步"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// ★★ issue 2 回归：统一 Key 的账号范围只对 WB 目标生效；Trae / Qoder 目标不套 WB 名单。
+    ///
+    /// 改造前：`relay_llm` 把 `record.policy()` 原样交给所有产品线，而统一 Key 的
+    /// `scope_accounts` / `scope_groups` 来自 WB 账号选择器 ⇒ Trae/Qoder 展开出空集合 ⇒
+    /// 永远「没有可用账号」。现在非 WB 目标折算为 `All`（配额字段原样保留），WB 仍保留 `Selected`。
+    #[test]
+    fn unified_account_scope_applies_to_workbuddy_only() {
+        use crate::apikey::{QuotaMode, QuotaPeriod, QuotaUnit, ScopeMode};
+
+        let dir = std::env::temp_dir().join(format!(
+            "buddy-switch-unified-policy-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = UnifiedApiKeyStore::new(dir.join("keys.json"));
+        let (record, _) = store
+            .create(
+                "测试".into(),
+                vec!["wb-cn".into(), "trae-cn".into(), "qoder-cn".into()],
+                None,
+            )
+            .unwrap();
+        store
+            .update_policy(
+                &record.id,
+                crate::apikey::KeyPolicy {
+                    quota_mode: QuotaMode::Limited,
+                    quota_limit: 500_000,
+                    quota_unit: QuotaUnit::Token,
+                    quota_period: QuotaPeriod::Daily,
+                    scope_mode: ScopeMode::Selected,
+                    scope_accounts: vec!["wb-uid-1".into()],
+                    scope_groups: vec!["\u{1e}{\"product\":\"wb\",\"group\":\"主力\"}".into()],
+                },
+            )
+            .unwrap();
+        let record = store
+            .list()
+            .into_iter()
+            .find(|r| r.id == record.id)
+            .unwrap();
+
+        // WB：账号范围原样保留（不能借折算把 WB 的白名单放宽）
+        let wb =
+            effective_policy_for_namespace(&record, gateway_namespace::parse("wb-cn").unwrap());
+        assert_eq!(wb.scope_mode, ScopeMode::Selected);
+        assert_eq!(wb.scope_accounts, vec!["wb-uid-1".to_string()]);
+        assert_eq!(wb.scope_groups.len(), 1);
+
+        // Trae / Qoder：账号范围折算为 All，配额字段一字不动
+        for id in ["trae-cn", "qoder-cn"] {
+            let policy =
+                effective_policy_for_namespace(&record, gateway_namespace::parse(id).unwrap());
+            assert_eq!(
+                policy.scope_mode,
+                ScopeMode::All,
+                "{id} 不应套用 WB 账号范围"
+            );
+            assert!(policy.scope_accounts.is_empty(), "{id}");
+            assert!(policy.scope_groups.is_empty(), "{id}");
+            assert_eq!(
+                policy.quota_mode,
+                QuotaMode::Limited,
+                "{id}：配额必须原样保留"
+            );
+            assert_eq!(policy.quota_limit, 500_000, "{id}");
+            assert_eq!(policy.quota_unit, QuotaUnit::Token, "{id}");
+            assert_eq!(policy.quota_period, QuotaPeriod::Daily, "{id}");
+            // 折算后的策略在目标产品线展开时必须是 `None`（不过滤），而不是空集合（锁死）
+            assert!(
+                crate::apikey::allowed_uids_for_policy(
+                    &policy,
+                    "trae",
+                    [("trae-uid-1".to_string(), Some("主力".to_string()))],
+                )
+                .is_none(),
+                "{id} 折算后不得再产出白名单集合"
+            );
+        }
+        // 原始记录 / 记录本身的策略不得被折算副作用改写
+        let untouched = store
+            .list()
+            .into_iter()
+            .find(|r| r.id == record.id)
+            .unwrap();
+        assert_eq!(untouched.scope_mode, ScopeMode::Selected);
+        assert_eq!(untouched.scope_accounts, vec!["wb-uid-1".to_string()]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1189,6 +1189,9 @@ export function UnifiedGatewayView({
           // 选择器只展示 WorkBuddy 账号（见 unifiedAccounts 的构造），
           // 分组授权因此必须限定在 wb 命名空间，不能连带放行 Qoder 的同名分组。
           namespace="wb"
+          // 后端同口径（`effective_policy_for_namespace`）：账号范围只对 WB 命名空间生效，
+          // Trae / Qoder 不受这份 WB 名单限制（否则会被空集合锁死）。
+          scopeNote={t("wbStats.keyPerm.unifiedScopeNote")}
           onSave={(next) => void onSavePolicy(next)}
         />
 

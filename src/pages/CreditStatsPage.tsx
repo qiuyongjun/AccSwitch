@@ -42,6 +42,7 @@ import { useUsageWindowLabel, type UsageViewProps } from "@/components/usage/vie
 import * as api from "@/lib/api";
 import { balanceCaption, singleSideCaption } from "@/lib/chart-caption";
 import { displayText } from "@/lib/display-text";
+import { formatDate } from "@/lib/format";
 import { useLocale, useT } from "@/lib/i18n";
 import type { CreditExpiry, CreditResource, RegionFilter } from "@/lib/types";
 import { useCachedResource } from "@/lib/use-cached-resource";
@@ -49,9 +50,23 @@ import { creditRegions, creditResourcesByAccount } from "@/lib/usage-credit-reso
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { useScope } from "@/lib/use-scope";
 import { balanceCurve, creditDailyBars, expiryBuckets } from "@/lib/usage-charts";
-import { dateKey, usageWindowEndsToday, usageWindowKeys } from "@/lib/usage-window";
+import {
+  dateKey,
+  isWidestUsageWindow,
+  usageWindowEndsToday,
+  usageWindowKeys,
+  usageWindowWidest,
+} from "@/lib/usage-window";
 import { selectRegionSlice, useAccountsStore } from "@/stores/accounts";
 import { useResourceStore } from "@/stores/resources";
+
+/**
+ * 非强制加载时等待积分快照落盘的上限（ms）。
+ *
+ * 上游慢 / 挂起时（每次过期查询自带 30s 超时且会重试）不能让统计首屏被一批请求整体阻塞；
+ * 到上限先取统计（快照稍后写入，下次读取 / 手动同步即可看到）。正常网络下远低于此值。
+ */
+const CREDIT_SNAPSHOT_WAIT_MS = 20_000;
 
 /** 手动刷新先更新资源包，再读入新余额快照；普通访问只补缺失项。 */
 async function loadCreditStats(region: RegionFilter, force: boolean) {
@@ -60,12 +75,23 @@ async function loadCreditStats(region: RegionFilter, force: boolean) {
     await store.reconcileAccounts(target);
     const slice = selectRegionSlice(useAccountsStore.getState(), target);
     const ids = slice.accounts.map((account) => account.id);
-    /* ★ 必须 **await**：`ensureCredits` 会触发 `get_credit_expiry`，后者在后端写积分快照；
+    /* ★ 必须等 `ensureCredits`：它会触发 `get_credit_expiry`，后者在后端写积分快照；
        `get_credit_statistics` 读的正是这份快照。此前用 `void` 提前返回，首次加载
        统计可能先于快照写入 ⇒ 柱图 / 余额曲线显示为空，且之后 creditMap 已有 ok 条目
-       不再重取，只能靠手动刷新恢复。 */
+       不再重取，只能靠手动刷新恢复。
+       ⚠️ 但等待必须有上限：上游挂起时不能把统计页首屏一起拖住（到上限先取统计）。 */
     if (force) await store.refreshCredits(ids, { region: target });
-    else await store.ensureCredits(ids, target).catch(() => {});
+    else {
+      const creditsReady = store.ensureCredits(ids, target).catch(() => {});
+      /* 与 `ensureCredits` 竞速：到上限先取统计，不等挂起的上游请求（也清掉定时器）。 */
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, CREDIT_SNAPSHOT_WAIT_MS);
+        void creditsReady.then(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
   }));
   return api.getCreditStatistics(force, region);
 }
@@ -110,10 +136,13 @@ export default function CreditStatsPage({
       size="sm"
       variant="outline"
       disabled={busy || pending}
+      title={t("wbStats.usage.refresh.upstreamHint")}
       onClick={() => void run(refreshCredits)}
     >
       {busy || pending ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-      {t(error ? "wbStats.credit.retry" : "wbStats.credit.refreshCredits")}
+      {busy || pending
+        ? t("wbStats.usage.refresh.upstreamBusy")
+        : t("wbStats.usage.refresh.upstream")}
     </Button>
   );
 
@@ -186,9 +215,33 @@ export default function CreditStatsPage({
   }, [stats, viewWindow]);
 
   const accountCount = stats?.accounts.length ?? 0;
-  const hasAnyData =
-    Boolean(stats) &&
-    (bars.some((bar) => bar.outAmt > 0) || hasExpiry || (stats?.events.length ?? 0) > 0);
+  /** 真实快照时刻（`generatedAt` 是本次查询时刻，用它会把「未同步」显示成「刚刚更新」）。 */
+  const lastSnapshotAt = useMemo(
+    () =>
+      (stats?.accounts ?? []).reduce(
+        (max, account) => Math.max(max, account.lastSnapshotAt ?? 0),
+        0,
+      ),
+    [stats],
+  );
+  const regionByAccountId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const account of stats?.accounts ?? []) {
+      if (account.region) map.set(account.accountId, account.region);
+    }
+    return map;
+  }, [stats]);
+  /** 合并视图下同名账号要标出区域归属（与 Trae 积分流水同一口径）。 */
+  const regionLabel = (target?: string | null) =>
+    region === "all" && (target === "cn" || target === "global")
+      ? ` · ${t(target === "cn" ? "shared.region.version.cn" : "shared.region.version.global")}`
+      : "";
+  const hasDailyFlow = bars.some((bar) => bar.inAmt > 0 || bar.outAmt > 0);
+  const hasHistoricalUsage = Boolean(stats?.daily.some((point) => point.usage > 0));
+  const hasWindowEvents = windowEvents.length > 0;
+  const hasHistoricalEvents = (stats?.events.length ?? 0) > 0;
+  const showFilteredEmpty =
+    !hasDailyFlow && !hasWindowEvents && (hasHistoricalUsage || hasHistoricalEvents);
 
   const tiles: StatTile[] = [
     {
@@ -201,9 +254,13 @@ export default function CreditStatsPage({
       icon: TrendingUp,
       label: t("wbStats.usage.credits.in"),
       value: "—",
-      hint: t("wbStats.usage.caption.singleSide"),
+      hint: t("wbStats.usage.credits.inHint"),
     },
-    { icon: TrendingDown, label: t("wbStats.usage.credits.out"), value: `-${formatCredits(totalOut)}` },
+    {
+      icon: TrendingDown,
+      label: t("wbStats.usage.credits.out"),
+      value: totalOut > 0 ? `-${formatCredits(totalOut)}` : formatCredits(0),
+    },
     {
       icon: CalendarDays,
       label: t("wbStats.usage.credits.expiring"),
@@ -225,6 +282,16 @@ export default function CreditStatsPage({
           missingSnapshotDays,
         )
       : "";
+
+  const widenButton = isWidestUsageWindow(viewWindow) ? undefined : (
+    <Button
+      size="sm"
+      variant="outline"
+      onClick={() => onViewWindowChange(usageWindowWidest())}
+    >
+      {t("wbStats.usage.empty.viewAll")}
+    </Button>
+  );
 
   return (
     /* ⚠️ 页头 / 子 Tab / **视图参数条**都由**上层** `UsagePage` 统一渲染
@@ -258,9 +325,14 @@ export default function CreditStatsPage({
         )
       ) : (
         <div className="min-w-0 space-y-6">
-          {/* 积分页顶部条（原型 `creditsHeadBar`）：说明 + 「刷新积分」入口。 */}
+          {/* 积分页顶部条（原型 `creditsHeadBar`）：说明 + 更新时间 + 上游同步入口。 */}
           <div className="flex min-w-0 flex-wrap items-center gap-3">
             <span className="text-xs text-muted-foreground">{t("wbStats.credit.headBarHint")}</span>
+            {lastSnapshotAt > 0 && (
+              <span className="text-[11px] tabular-nums text-muted-foreground">
+                {t("wbStats.usage.refresh.updatedAt", { time: formatDate(lastSnapshotAt) })}
+              </span>
+            )}
             <div className="grow" />
             {!error && refreshButton}
           </div>
@@ -276,7 +348,7 @@ export default function CreditStatsPage({
 
           <StatTiles tiles={tiles} ariaLabel={t("wbStats.credit.overviewAria")} />
 
-          {bars.length > 0 ? (
+          {hasDailyFlow ? (
             <ChartFrame
               title={t("wbStats.usage.credits.dailyTitle")}
               caption={singleSideCaption(t)}
@@ -285,29 +357,56 @@ export default function CreditStatsPage({
             >
               <CreditDivergingBar bars={bars} />
             </ChartFrame>
+          ) : !hasWindowEvents ? (
+            /* 有待过期积分时页面并非空页（下方会渲染到期图），不能再摆一块「没有消耗」空态。 */
+            hasExpiry ? null : showFilteredEmpty ? (
+              <EmptyState
+                icon={Coins}
+                title={t("wbStats.usage.empty.filtered")}
+                description={t("wbStats.usage.empty.filteredHint")}
+                action={widenButton}
+              />
+            ) : (
+              <EmptyState
+                icon={Coins}
+                title={
+                  accountCount === 0
+                    ? t("wbStats.usage.empty.credits")
+                    : t("wbStats.usage.credits.noUsageTitle")
+                }
+                description={
+                  accountCount === 0
+                    ? t("wbStats.usage.empty.creditsHint")
+                    : t("wbStats.usage.credits.noUsageHint")
+                }
+                action={refreshButton}
+              />
+            )
           ) : null}
 
-          <div className="grid min-w-0 gap-6 lg:grid-cols-2">
-            {balancePoints.length > 0 ? (
-              <ChartFrame
-                title={t("wbStats.usage.credits.balanceTitle")}
-                caption={balanceCaptionText}
-                ariaLabel={t("wbStats.usage.credits.balanceTitle")}
-                exportRange={windowLabel(viewWindow)}
-              >
-                <CreditBalanceArea points={balancePoints} />
-              </ChartFrame>
-            ) : null}
-            {hasExpiry ? (
-              <ChartFrame
-                title={t("wbStats.usage.credits.expiryTitle")}
-                caption={t("wbStats.usage.credits.expiryDesc")}
-                ariaLabel={t("wbStats.usage.credits.expiryAria")}
-              >
-                <CreditExpiryBars buckets={buckets} />
-              </ChartFrame>
-            ) : null}
-          </div>
+          {hasDailyFlow || hasExpiry ? (
+            <div className="grid min-w-0 gap-6 lg:grid-cols-2">
+              {hasDailyFlow && balancePoints.length > 0 ? (
+                <ChartFrame
+                  title={t("wbStats.usage.credits.balanceTitle")}
+                  caption={balanceCaptionText}
+                  ariaLabel={t("wbStats.usage.credits.balanceTitle")}
+                  exportRange={windowLabel(viewWindow)}
+                >
+                  <CreditBalanceArea points={balancePoints} />
+                </ChartFrame>
+              ) : null}
+              {hasExpiry ? (
+                <ChartFrame
+                  title={t("wbStats.usage.credits.expiryTitle")}
+                  caption={t("wbStats.usage.credits.expiryDesc")}
+                  ariaLabel={t("wbStats.usage.credits.expiryAria")}
+                >
+                  <CreditExpiryBars buckets={buckets} />
+                </ChartFrame>
+              ) : null}
+            </div>
+          ) : null}
 
           {windowEvents.length > 0 ? (
             <section className="min-w-0 space-y-2.5" aria-labelledby="credit-ledger-title">
@@ -342,7 +441,12 @@ export default function CreditStatsPage({
                     </thead>
                     <tbody>
                       {windowEvents.map((event, index) => {
-                        const account = displayText(event.accountName) || t("wbStats.usage.credits.unknownAccount");
+                        const account =
+                          (displayText(event.accountName) ||
+                            t("wbStats.usage.credits.unknownAccount")) +
+                          regionLabel(
+                            event.accountId ? regionByAccountId.get(event.accountId) : null,
+                          );
                         if (event.kind === "usage") {
                           return (
                             <tr key={`usage-${event.ts}-${index}`} className="border-t border-border/60">
@@ -399,21 +503,13 @@ export default function CreditStatsPage({
                 </div>
               </Card>
             </section>
-          ) : stats.events.length > 0 ? (
-            /* 有流水、但都不在当前窗口 ⇒ 与 Trae 口径一致地说明「被窗口筛没」，给出口。 */
+          ) : hasDailyFlow && stats.events.length > 0 ? (
+            /* 有流水、但都不在当前窗口 ⇒ 说明「被窗口筛没」并给出口；无每日消耗时上方已统一展示空态。 */
             <EmptyState
               icon={Coins}
               title={t("wbStats.usage.empty.filtered")}
               description={t("wbStats.usage.empty.filteredHint")}
-              action={
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => onViewWindowChange({ kind: "preset", days: 30 })}
-                >
-                  {t("wbStats.usage.empty.viewAll")}
-                </Button>
-              }
+              action={widenButton}
             />
           ) : null}
 
@@ -427,7 +523,9 @@ export default function CreditStatsPage({
                   {stats.accounts.map((account) => {
                     const entry = creditByAccount.get(account);
                     const resources = entry?.resources ?? [];
-                    const name = displayText(account.accountName) || account.accountId;
+                    const name =
+                      (displayText(account.accountName) || account.accountId) +
+                      regionLabel(account.region);
                     return (
                       <div key={`${account.region ?? region}:${account.accountId}`} className="min-w-0 px-4 py-3 sm:px-5">
                         <div className="mb-1.5 flex min-w-0 items-center justify-between gap-2 text-xs">
@@ -475,14 +573,6 @@ export default function CreditStatsPage({
                 </div>
               </Card>
             </section>
-          ) : null}
-
-          {!hasAnyData ? (
-            <EmptyState
-              icon={Coins}
-              title={t("wbStats.usage.empty.credits")}
-              description={t("wbStats.usage.empty.creditsHint")}
-            />
           ) : null}
         </div>
       )}

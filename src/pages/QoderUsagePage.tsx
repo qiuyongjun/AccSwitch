@@ -49,6 +49,7 @@ import type { UsageViewProps } from "@/components/usage/view-param-bar";
 import * as api from "@/lib/api";
 import { creditTrendCaption } from "@/lib/chart-caption";
 import { formatCredits } from "@/components/usage/format";
+import { formatDate } from "@/lib/format";
 import { useT } from "@/lib/i18n";
 import { platformOfPath } from "@/lib/platforms/registry";
 import { normalizeQoderApiKeys, normalizeQoderGatewayLogs } from "@/lib/qoder-gateway";
@@ -58,7 +59,12 @@ import { useScope } from "@/lib/use-scope";
 import { useCachedResource } from "@/lib/use-cached-resource";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import type { UsageTokenView } from "@/lib/usage-tabs";
-import { usageWindowKeys, usageWindowSpanDays } from "@/lib/usage-window";
+import {
+  isWidestUsageWindow,
+  usageWindowKeys,
+  usageWindowSpanDays,
+  usageWindowWidest,
+} from "@/lib/usage-window";
 
 /**
  * 「按密钥」取数（Qoder：网关请求日志 + 密钥名）。
@@ -119,6 +125,7 @@ export default function QoderUsagePage({
   const {
     data: cached,
     error: loadError,
+    updatedAt,
     refresh,
   } = useCachedResource<api.QoderUsageView>(
     view === "keys" ? null : `qoder:usage:${scope}:${days}`,
@@ -127,6 +134,18 @@ export default function QoderUsagePage({
   const data = cached ?? null;
   const error = loadError ?? "";
   const { busy, run } = useRefreshAction();
+  const recheckButton = (
+    <Button
+      size="sm"
+      variant="outline"
+      disabled={busy}
+      title={t("wbStats.usage.refresh.localHint")}
+      onClick={() => void run(() => refresh())}
+    >
+      {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
+      {t("wbStats.usage.refresh.local")}
+    </Button>
+  );
 
   /** 窗口键集合（`today` / 档位 / 自定义三态统一口径）。 */
   const windowKeys = useMemo(() => new Set(usageWindowKeys(viewWindow)), [viewWindow]);
@@ -198,15 +217,15 @@ export default function QoderUsagePage({
     ];
   }, [data, windowTotals, t]);
 
-  /* 逐日柱的数据：`date` 截成 `MM-DD` 当横轴标签（完整 ISO 太长，会把轴挤满）。 */
-  const bars = useMemo(
-    () =>
-      windowDays.map((day) => ({
-        label: day.date.slice(5),
-        credits: day.credits,
-      })),
-    [windowDays],
-  );
+  /* 逐日柱按**窗口日历日**补 0（与 WB / Trae 同口径）：后端 `days` 只含有记录的日子，
+     直接画会跳格；`label` 截成 `MM-DD` 当横轴标签（完整 ISO 太长，会把轴挤满）。 */
+  const bars = useMemo(() => {
+    const byDate = new Map(windowDays.map((day) => [day.date, day.credits]));
+    return usageWindowKeys(viewWindow).map((key) => ({
+      label: key.slice(5),
+      credits: byDate.get(key) ?? 0,
+    }));
+  }, [windowDays, viewWindow]);
   const peak = useMemo(
     () => bars.reduce((max, bar) => Math.max(max, bar.credits), 0),
     [bars],
@@ -245,12 +264,7 @@ export default function QoderUsagePage({
       <AlertTitle>{t("qoder.page.usage.loadFailed")}</AlertTitle>
       <AlertDescription>
         <span>{error}</span>
-        <div className="mt-2">
-          <Button size="sm" variant="outline" onClick={() => void run(() => refresh())} disabled={busy}>
-            {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
-            {t("qoder.page.usage.recheck")}
-          </Button>
-        </div>
+        <div className="mt-2">{recheckButton}</div>
       </AlertDescription>
     </Alert>
   ) : null;
@@ -275,12 +289,7 @@ export default function QoderUsagePage({
             description={t("qoder.page.usage.missing.description", {
               path: data.source.paths[0] ?? "~/.qoder-cn/projects",
             })}
-            action={
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => refresh())}>
-                {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
-                {t("qoder.page.usage.recheck")}
-              </Button>
-            }
+            action={recheckButton}
           />
         </Card>
       </div>
@@ -308,19 +317,16 @@ export default function QoderUsagePage({
                 : t("qoder.page.usage.empty.description")
             }
             action={
-              filteredByWindow ? (
+              filteredByWindow && !isWidestUsageWindow(viewWindow) ? (
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => onViewWindowChange({ kind: "preset", days: 30 })}
+                  onClick={() => onViewWindowChange(usageWindowWidest())}
                 >
                   {t("wbStats.usage.empty.viewAll")}
                 </Button>
               ) : (
-                <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => refresh())}>
-                  {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
-                  {t("qoder.page.usage.recheck")}
-                </Button>
+                recheckButton
               )
             }
           />
@@ -332,6 +338,11 @@ export default function QoderUsagePage({
   return (
     <div className="flex min-w-0 flex-col gap-4">
       {errorBanner}
+      {updatedAt > 0 && (
+        <p className="px-1 text-[11px] tabular-nums text-muted-foreground">
+          {t("wbStats.usage.refresh.updatedAt", { time: formatDate(updatedAt) })}
+        </p>
+      )}
       <StatTiles tiles={tiles} />
 
       <ChartFrame

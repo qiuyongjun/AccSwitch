@@ -58,6 +58,7 @@ import { useUsageWindowLabel, type UsageViewProps } from "@/components/usage/vie
 import * as api from "@/lib/api";
 import { balanceCaption } from "@/lib/chart-caption";
 import { displayText } from "@/lib/display-text";
+import { formatDate } from "@/lib/format";
 import { useT } from "@/lib/i18n";
 import { mergeTraeCredits, type TraeRegionSlice } from "@/lib/trae-credits-merge";
 import {
@@ -72,9 +73,16 @@ import {
 } from "@/lib/trae-usage-charts";
 import type { TraeRegionId, TraeTokenScope, TraeTokenStatistics } from "@/lib/trae-types";
 import { useCachedResource } from "@/lib/use-cached-resource";
+import { useRefreshAction } from "@/lib/use-refresh-action";
 import { useTraeVariant } from "@/lib/use-trae-variant";
 import { balanceCurve, expiryBuckets } from "@/lib/usage-charts";
-import { usageWindowEndsToday, usageWindowKeys, usageWindowSpanDays } from "@/lib/usage-window";
+import {
+  isWidestUsageWindow,
+  usageWindowEndsToday,
+  usageWindowKeys,
+  usageWindowSpanDays,
+  usageWindowWidest,
+} from "@/lib/usage-window";
 
 /** 原型的两个环形只展示**前 6 名**账号（`accountShare.slice(0, 6)`）。 */
 const ACCOUNT_SHARE_LIMIT = 6;
@@ -90,6 +98,7 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
   /** 当前区域（由路径作用域 / `?line=` 决定），决定默认读哪一份积分与账号数据。 */
   const [region] = useTraeVariant();
   const [refreshing, setRefreshing] = useState(false);
+  const { busy: reloadBusy, run: runReload } = useRefreshAction();
   const scope: TraeTokenScope = combineAll ? "all" : region;
   /* ★ 同 `TraeTokenStatsPage`：拉**覆盖整个窗口**的跨度，再按日历日切片。
      窗口锚在过去时只拉「窗口天数」会让那段历史根本不在返回里。 */
@@ -142,6 +151,12 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
   /** 单区也走同一个聚合函数 ⇒ 只有一条渲染路径（见 `lib/trae-credits-merge.ts`）。 */
   const merged = useMemo(() => mergeTraeCredits(snapshot ?? []), [snapshot]);
   const credits = snapshot?.[0]?.credits ?? null;
+  /** 上游同步时刻来自后端 `remaining.updated_at`（本地 ISO 时间），不是前端读取缓存的时刻。 */
+  const syncedAt = useMemo(() => {
+    if (!merged.updatedAt) return 0;
+    const timestamp = Date.parse(merged.updatedAt);
+    return Number.isFinite(timestamp) ? timestamp : 0;
+  }, [merged.updatedAt]);
 
   const bars = useMemo(
     () => traeCreditBars(merged.daily, viewWindow),
@@ -169,11 +184,26 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
   const inAmount = bars.reduce((sum, bar) => sum + bar.inAmt, 0);
   const outAmount = bars.reduce((sum, bar) => sum + bar.outAmt, 0);
   const net = inAmount - outAmount;
+  const hasDailyFlow = bars.some((bar) => bar.inAmt > 0 || bar.outAmt > 0);
+  const hasHistoricalUsage = merged.daily.some((point) => point.earned > 0 || point.consumed > 0);
+  const hasWindowRecords = windowRecords.length > 0;
+  const showFilteredEmpty =
+    !hasDailyFlow && !hasWindowRecords && (hasHistoricalUsage || merged.records.length > 0);
 
-  const accountSlices = useMemo(
-    () => (tokenStats ? traeAccountSlices(tokenStats).slice(0, ACCOUNT_SHARE_LIMIT) : []),
+  const allAccountSlices = useMemo(
+    () => (tokenStats ? traeAccountSlices(tokenStats) : []),
     [tokenStats],
   );
+  const accountSlices = useMemo(
+    () => allAccountSlices.slice(0, ACCOUNT_SHARE_LIMIT),
+    [allAccountSlices],
+  );
+  /** 环形只画前 6 名，但中心「合计」必须仍是全部账号的合计。 */
+  const accountShareTotal = useMemo(
+    () => allAccountSlices.reduce((sum, slice) => sum + slice.value, 0),
+    [allAccountSlices],
+  );
+  const accountShareTruncated = allAccountSlices.length > ACCOUNT_SHARE_LIMIT;
   const statusSlices = useMemo(
     () => (tokenStats ? traeStatusSlices(tokenStats) : []),
     [tokenStats],
@@ -207,14 +237,14 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
     {
       icon: TrendingUp,
       label: t("wbStats.usage.credits.in"),
-      value: `+${formatCredits(inAmount)}`,
+      value: inAmount > 0 ? `+${formatCredits(inAmount)}` : formatCredits(0),
       hint: t("trae.stats.credits.inHint"),
     },
     {
       icon: TrendingDown,
       label: t("wbStats.usage.credits.out"),
-      value: `-${formatCredits(outAmount)}`,
-      hint: t("trae.stats.credits.netHint", { net: `${net >= 0 ? "+" : ""}${formatCredits(net)}` }),
+      value: outAmount > 0 ? `-${formatCredits(outAmount)}` : formatCredits(0),
+      hint: t("trae.stats.credits.netHint", { net: `${net > 0 ? "+" : ""}${formatCredits(net)}` }),
     },
     {
       icon: CalendarDays,
@@ -271,28 +301,76 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
     }
   }
 
+  const syncButton = (
+    <Button
+      variant="outline"
+      size="sm"
+      disabled={refreshing}
+      title={t("wbStats.usage.refresh.upstreamHint")}
+      onClick={() => void refreshCredits()}
+    >
+      {refreshing ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+      {refreshing ? t("wbStats.usage.refresh.upstreamBusy") : t("wbStats.usage.refresh.upstream")}
+    </Button>
+  );
+
+  const reloadButton = (
+    <Button
+      variant="outline"
+      size="sm"
+      disabled={reloadBusy}
+      title={t("wbStats.usage.refresh.localHint")}
+      onClick={() => void runReload(() => loadAll())}
+    >
+      {reloadBusy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+      {t("wbStats.usage.refresh.local")}
+    </Button>
+  );
+
+  const errorAlert = error ? (
+    <Alert variant="destructive">
+      <AlertTriangle />
+      <AlertTitle>{t("trae.stats.credits.loadFailed")}</AlertTitle>
+      <AlertDescription className="flex flex-col gap-3">
+        <span>{error}</span>
+        <div>{reloadButton}</div>
+      </AlertDescription>
+    </Alert>
+  ) : null;
+
+  /* 完全没有快照时只给错误与重试 —— 不能把「读取失败」同时渲染成「尚无账号数据」。 */
+  if (error && !snapshot) {
+    return <div className="min-w-0">{errorAlert}</div>;
+  }
+
+  const widenButton = isWidestUsageWindow(viewWindow) ? undefined : (
+    <Button
+      size="sm"
+      variant="outline"
+      onClick={() => onViewWindowChange(usageWindowWidest())}
+    >
+      {t("wbStats.usage.empty.viewAll")}
+    </Button>
+  );
+
   return (
     /* ⚠️ 页头 / 子 Tab / **视图参数条**都由**上层** `UsagePage` 统一渲染
        （原型 `viewUsage` 只有一个「用量」页头、一条参数条）⇒ 本页只渲染视图内容。 */
     <div className="min-w-0 space-y-6">
-      {/* 原型 `creditsHeadBar()`：说明 + 「刷新积分」。
-          它是**独立的上游动作**（真的去上游同步），不能只靠页头那个「刷新」（那只重挂视图）。 */}
+      {/* 原型 `creditsHeadBar()`：说明 + 更新时间 + 上游同步入口。
+          页头「重新读取」只重读本地快照，这里的「同步上游积分」才会真的请求上游。 */}
       <div className="flex min-w-0 flex-wrap items-center gap-3">
         <span className="text-[11px] text-muted-foreground">{t("trae.stats.credits.subtitle")}</span>
+        {syncedAt > 0 && (
+          <span className="text-[11px] tabular-nums text-muted-foreground">
+            {t("wbStats.usage.refresh.updatedAt", { time: formatDate(syncedAt) })}
+          </span>
+        )}
         <div className="grow" />
-        <Button variant="outline" size="sm" disabled={refreshing} onClick={() => void refreshCredits()}>
-          {refreshing ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-          {refreshing ? t("trae.stats.credits.syncing") : t("trae.stats.credits.sync")}
-        </Button>
+        {syncButton}
       </div>
 
-      {error && (
-        <Alert variant="destructive">
-          <AlertTriangle />
-          <AlertTitle>{t("trae.stats.credits.loadFailed")}</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      )}
+      {errorAlert}
 
       {loading && !credits ? (
         <div className="space-y-6" aria-busy="true">
@@ -304,85 +382,112 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
           icon={Coins}
           title={t("trae.stats.credits.trendEmptyAccounts")}
           description={t("trae.stats.credits.trendEmptyData")}
-          action={
-            <Button size="sm" variant="outline" disabled={refreshing} onClick={() => void refreshCredits()}>
-              {refreshing ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-              {t("trae.stats.credits.sync")}
-            </Button>
-          }
+          action={syncButton}
         />
       ) : (
         <>
           <StatTiles tiles={tiles} ariaLabel={t("trae.stats.credits.overviewAria")} />
 
-          {/* 3 · 每日积分收支（**双向**：Trae 的入账可得） */}
-          {bars.length > 0 ? (
-            <ChartFrame
-              title={t("trae.stats.credits.dailyTitle")}
-              caption={t("trae.stats.credits.dailyNote")}
-              ariaLabel={t("trae.stats.credits.dailyAria")}
-              exportRange={windowLabel(viewWindow)}
-            >
-              <CreditDivergingBar bars={bars} />
-            </ChartFrame>
-          ) : null}
-
-          {/* 4 · 余额曲线 | 到期分布 */}
-          <div className="grid min-w-0 gap-6 lg:grid-cols-2">
-            {balancePoints.length > 0 ? (
+          {/* 3 · 每日积分收支（**双向**：Trae 的入账可得）；无实际流量时不画空图。 */}
+          {hasDailyFlow ? (
+            <>
               <ChartFrame
-                title={t("wbStats.usage.credits.balanceTitle")}
-                caption={balanceCaptionText}
-                ariaLabel={t("wbStats.usage.credits.balanceTitle")}
+                title={t("trae.stats.credits.dailyTitle")}
+                caption={t("trae.stats.credits.dailyNote")}
+                ariaLabel={t("trae.stats.credits.dailyAria")}
                 exportRange={windowLabel(viewWindow)}
               >
-                <CreditBalanceArea points={balancePoints} />
+                <CreditDivergingBar bars={bars} />
               </ChartFrame>
-            ) : null}
+
+              {/* 4 · 余额曲线 | 到期分布 */}
+              {balancePoints.length > 0 || hasExpiry ? (
+                <div className="grid min-w-0 gap-6 lg:grid-cols-2">
+                  {balancePoints.length > 0 ? (
+                    <ChartFrame
+                      title={t("wbStats.usage.credits.balanceTitle")}
+                      caption={balanceCaptionText}
+                      ariaLabel={t("wbStats.usage.credits.balanceTitle")}
+                      exportRange={windowLabel(viewWindow)}
+                    >
+                      <CreditBalanceArea points={balancePoints} />
+                    </ChartFrame>
+                  ) : null}
+                  {hasExpiry ? (
+                    <ChartFrame
+                      title={t("wbStats.usage.credits.expiryTitle")}
+                      caption={t("wbStats.usage.credits.expiryDesc")}
+                      ariaLabel={t("wbStats.usage.credits.expiryAria")}
+                    >
+                      <CreditExpiryBars buckets={buckets} />
+                    </ChartFrame>
+                  ) : null}
+                </div>
+              ) : null}
+            </>
+          ) : !hasWindowRecords ? (
+            /* 有待过期积分时页面并非空页（下方会渲染到期图），不能再摆一块「没有消耗」空态。 */
+            hasExpiry ? null : showFilteredEmpty ? (
+              <EmptyState
+                icon={Coins}
+                title={t("wbStats.usage.empty.filtered")}
+                description={t("wbStats.usage.empty.filteredHint")}
+                action={widenButton}
+              />
+            ) : (
+              <EmptyState
+                icon={Coins}
+                title={t("wbStats.usage.credits.noUsageTitle")}
+                description={t("wbStats.usage.credits.noUsageHint")}
+                action={syncButton}
+              />
+            )
+          ) : null}
+
+          {!hasDailyFlow && hasExpiry ? (
             <ChartFrame
               title={t("wbStats.usage.credits.expiryTitle")}
               caption={t("wbStats.usage.credits.expiryDesc")}
               ariaLabel={t("wbStats.usage.credits.expiryAria")}
             >
-              {hasExpiry ? (
-                <CreditExpiryBars buckets={buckets} />
-              ) : (
-                <p className="py-8 text-center text-sm text-muted-foreground">
-                  {t("trae.stats.credits.expiryEmpty")}
-                </p>
-              )}
+              <CreditExpiryBars buckets={buckets} />
             </ChartFrame>
-          </div>
+          ) : null}
 
-          {/* 5 · 账号 Token 占比 | 网关状态码分布（原型在这一页放这两个环形） */}
-          <div className="grid min-w-0 gap-6 lg:grid-cols-2">
-            <ChartFrame
-              title={t("trae.stats.credits.accountShareTitle")}
-              caption={t("trae.stats.credits.shareNote", { days: spanDays })}
-              ariaLabel={t("trae.stats.credits.accountShareAria")}
-            >
+          {/* 5 · 账号 Token 占比 | 网关状态码分布（无数据不渲染空框） */}
+          {accountSlices.length > 0 || statusSlices.length > 0 ? (
+            <div className="grid min-w-0 gap-6 lg:grid-cols-2">
               {accountSlices.length > 0 ? (
-                <ModelDonut slices={accountSlices} size={150} />
-              ) : (
-                <p className="py-8 text-center text-sm text-muted-foreground">
-                  {t("trae.stats.credits.accountShareEmpty")}
-                </p>
-              )}
-            </ChartFrame>
-            <ChartFrame
-              title={t("trae.stats.credits.statusTitle")}
-              caption={t("trae.stats.credits.statusNote", { days: spanDays })}
-              ariaLabel={t("trae.stats.credits.statusAria")}
-            >
+                <ChartFrame
+                  title={t("trae.stats.credits.accountShareTitle")}
+                  caption={
+                    accountShareTruncated
+                      ? t("trae.stats.credits.shareNoteTop", {
+                          days: spanDays,
+                          limit: ACCOUNT_SHARE_LIMIT,
+                        })
+                      : t("trae.stats.credits.shareNote", { days: spanDays })
+                  }
+                  ariaLabel={t("trae.stats.credits.accountShareAria")}
+                >
+                  <ModelDonut
+                    slices={accountSlices}
+                    size={150}
+                    total={accountShareTotal}
+                  />
+                </ChartFrame>
+              ) : null}
               {statusSlices.length > 0 ? (
-                <ModelDonut slices={statusSlices} size={150} />
-              ) : (
-                <p className="py-8 text-center text-sm text-muted-foreground">
-                  {t("trae.stats.credits.statusEmpty")}
-                </p>
-              )}
-            </ChartFrame>
-          </div>
+                <ChartFrame
+                  title={t("trae.stats.credits.statusTitle")}
+                  caption={t("trae.stats.credits.statusNote", { days: spanDays })}
+                  ariaLabel={t("trae.stats.credits.statusAria")}
+                >
+                  <ModelDonut slices={statusSlices} size={150} />
+                </ChartFrame>
+              ) : null}
+            </div>
+          ) : null}
 
           {/* 6 · 积分流水（原型：时间 / 账号 / 变动 / 说明）—— 与图表同窗口 */}
           {windowRecords.length > 0 ? (
@@ -391,7 +496,7 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
                 title={t("wbStats.usage.credits.flowTitle")}
                 caption={
                   merged.historyDays > 0
-                    ? t("wbStats.usage.credits.flowNoteRetained", { days: merged.historyDays })
+                    ? t("trae.stats.credits.flowNoteRetained", { days: merged.historyDays })
                     : t("trae.stats.credits.flowNote")
                 }
               />
@@ -416,6 +521,10 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
                   <tbody>
                     {windowRecords.map((record) => {
                       const name = nameByKey.get(`${record.region}:${record.userId}`) ?? record.userId;
+                      /* `delta === 0` 是「今日已签到、无新增」（后端明确写入的记录），
+                         不是入账 —— 不能染成绿色 +0。 */
+                      const gained = record.delta > 0;
+                      const spent = record.delta < 0;
                       return (
                         <tr key={record.key} className="border-t border-border/60">
                           <td className="whitespace-nowrap px-4 py-2.5 text-muted-foreground">
@@ -430,18 +539,22 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
                           </td>
                           <td
                             className={
-                              record.delta >= 0
+                              gained
                                 ? "px-3 py-2.5 text-right tabular-nums text-success"
-                                : "px-3 py-2.5 text-right tabular-nums text-warning"
+                                : spent
+                                  ? "px-3 py-2.5 text-right tabular-nums text-warning"
+                                  : "px-3 py-2.5 text-right tabular-nums text-muted-foreground"
                             }
                           >
-                            {record.delta >= 0 ? "+" : ""}
+                            {gained ? "+" : ""}
                             {formatCredits(record.delta)}
                           </td>
                           <td className="px-4 py-2.5 text-muted-foreground">
-                            {record.delta >= 0
+                            {gained
                               ? t("trae.stats.credits.recordEarned")
-                              : t("trae.stats.credits.recordSpent")}
+                              : spent
+                                ? t("trae.stats.credits.recordSpent")
+                                : t("trae.stats.credits.recordNeutral")}
                           </td>
                         </tr>
                       );
@@ -450,35 +563,15 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
                 </table>
               </div>
             </Card>
-          ) : merged.records.length > 0 ? (
+          ) : hasDailyFlow && merged.records.length > 0 ? (
             /* 有流水、但都不在当前窗口 ⇒ 与图表口径一致地说明「被窗口筛没」，给出口。 */
             <EmptyState
               icon={Coins}
               title={t("wbStats.usage.empty.filtered")}
               description={t("wbStats.usage.empty.filteredHint")}
-              action={
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => onViewWindowChange({ kind: "preset", days: 30 })}
-                >
-                  {t("wbStats.usage.empty.viewAll")}
-                </Button>
-              }
+              action={widenButton}
             />
-          ) : (
-            <EmptyState
-              icon={Coins}
-              title={t("trae.stats.credits.flowEmptyTitle")}
-              description={t("trae.stats.credits.flowEmptyBody")}
-              action={
-                <Button size="sm" variant="outline" disabled={refreshing} onClick={() => void refreshCredits()}>
-                  {refreshing ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-                  {t("trae.stats.credits.sync")}
-                </Button>
-              }
-            />
-          )}
+          ) : null}
         </>
       )}
     </div>

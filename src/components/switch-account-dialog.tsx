@@ -157,6 +157,8 @@ export function SwitchAccountDialog({
   const migrationOpenedRef = useRef(false);
   /** 首次展开后会话列表回来时是否补一次全选（消费后置 false，避免切来源版本被悄悄恢复全选）。 */
   const pendingSelectAllRef = useRef(false);
+  /** 当前 `sessions` / `selected` 已成功加载所对应的来源版本；null = 尚未为任何版本加载完成（收起再展开只是复用，不重取）。 */
+  const sessionsRegionRef = useRef<Region | null>(null);
   /** 降级 / 异常提示（索引库不可读、扫描结果不完整）。普通场景为 null。 */
   const [sessionWarning, setSessionWarning] = useState<string | null>(null);
   /**
@@ -235,6 +237,7 @@ export function SwitchAccountDialog({
     setPermCheck(null);
     migrationOpenedRef.current = false;
     pendingSelectAllRef.current = false;
+    sessionsRegionRef.current = null;
     setDefaultAutoReopen(true);
     /* 全新打开：清掉上一次确认留下的重启选择 / 重试标记，避免本次会话列表等
        别的 `permission.denied` 错误误触发对旧操作的自动重试。权限失败重开时上面已提前 return。 */
@@ -242,7 +245,7 @@ export function SwitchAccountDialog({
     permissionRetriedRef.current = false;
   }, [open, account, region]);
 
-  // 加载会话：迁移区展开就取（开关「复制会话」要等列表回来才可用）；改来源版本也要重取。
+  // 加载会话：迁移区首次展开或改来源版本才取；收起后再展开复用已加载结果，保留已选会话。
   useEffect(() => {
     if (!open || !account) return;
     if (reopenAtConfirmRef.current) {
@@ -251,6 +254,9 @@ export function SwitchAccountDialog({
       return;
     }
     if (!migrationOpen) return;
+    // 同一来源版本已经加载完成 ⇒ 收起再展开不能清空已选会话或重取列表（否则「复制会话」开着却悄悄不复制）。
+    if (sessionsRegionRef.current === sourceRegion) return;
+    sessionsRegionRef.current = null;
     // 换了来源版本后，已勾选的 id 属于**另一个版本**的数据，必须清空
     // （否则会拿 A 版的会话 id 去 B 版复制）；旧版本的会话列表也不能留着——
     // 若本次加载失败，残留的旧列表会被误当成新来源的可选项。
@@ -265,6 +271,7 @@ export function SwitchAccountDialog({
       .listSessions(sourceRegion)
       .then((res) => {
         if (cancelled) return;
+        sessionsRegionRef.current = sourceRegion;
         setSessions(res.sessions);
         setCurrentUid(res.current);
         setSessionWarning(res.warning ?? null);

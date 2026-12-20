@@ -54,8 +54,6 @@ export const zh = {
   //    本域只留 Trae 独有的部分（双向柱的标题、两个环形、流水说明）。
   // =====================================================================
   "trae.stats.credits.subtitle": "查看每个 Trae 账号的剩余积分、每日变化与历史趋势。",
-  "trae.stats.credits.sync": "同步积分",
-  "trae.stats.credits.syncing": "同步中",
   "trae.stats.credits.refreshDone": "积分数据已刷新",
   "trae.stats.credits.refreshFailed": "刷新失败",
   "trae.stats.credits.refreshPartial": "{ok} 个账号成功，{failed} 个失败",
@@ -71,24 +69,22 @@ export const zh = {
   "trae.stats.credits.dailyTitle": "每日积分收支",
   "trae.stats.credits.dailyNote": "上 = 签到入账　下 = 对话消耗",
   "trae.stats.credits.dailyAria": "每日积分收支双向柱状图（上为入账、下为消耗）",
-  "trae.stats.credits.expiryEmpty": "未来 30 天内没有积分到期。",
 
   // ---- 原型积分页的两个环形（WB 侧无数据源 ⇒ 不渲染）----
   "trae.stats.credits.accountShareTitle": "账号 Token 占比",
-  "trae.stats.credits.shareNote": "最近 {days} 天（不随窗口变化）",
+  "trae.stats.credits.shareNote": "最近 {days} 天（窗口起点至今）",
+  "trae.stats.credits.shareNoteTop": "最近 {days} 天（窗口起点至今）· 仅显示前 {limit} 名",
   "trae.stats.credits.accountShareAria": "各账号累计 Token 占比环形图",
-  "trae.stats.credits.accountShareEmpty": "还没有账号产生用量。",
   "trae.stats.credits.statusTitle": "网关状态码分布",
-  "trae.stats.credits.statusNote": "最近 {days} 天（不随窗口变化）",
+  "trae.stats.credits.statusNote": "最近 {days} 天（窗口起点至今）",
   "trae.stats.credits.statusAria": "网关请求状态码分布环形图",
-  "trae.stats.credits.statusEmpty": "本作用域没有网关请求。",
 
-  // ---- 积分流水 ----
-  "trae.stats.credits.flowNote": "当前窗口 · 按日期倒序",
+  // ---- 积分流水（数据源是签到历史，不含逐日消耗）----
+  "trae.stats.credits.flowNote": "签到记录 · 当前窗口 · 按日期倒序",
+  "trae.stats.credits.flowNoteRetained": "签到记录 · 当前窗口 · 按日期倒序 · 仅保留最近 {days} 天",
   "trae.stats.credits.recordEarned": "积分入账",
+  "trae.stats.credits.recordNeutral": "已签到（无新增）",
   "trae.stats.credits.recordSpent": "积分消耗",
-  "trae.stats.credits.flowEmptyTitle": "暂无积分流水",
-  "trae.stats.credits.flowEmptyBody": "执行一次签到或「同步积分」后，这里会按天记录积分变动。",
 
   // ---- 空态 ----
   "trae.stats.credits.trendEmptyAccounts": "尚无账号数据。添加账号后这里会展示积分统计。",

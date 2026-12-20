@@ -563,7 +563,10 @@ pub fn ensure_api_key(store: &apikey::TraeApiKeyStore) -> Option<String> {
     if store.list().iter().any(|record| !record.is_revoked()) {
         return None;
     }
-    let (_record, plaintext) = store.create("默认 Key".to_string(), TraeVariant::default());
+    // 台账损坏 / 不可读 ⇒ `create` 返回 Err：不产出「看似成功、实际未落盘」的明文。
+    let (_record, plaintext) = store
+        .create("默认 Key".to_string(), TraeVariant::default())
+        .ok()?;
     Some(plaintext)
 }
 

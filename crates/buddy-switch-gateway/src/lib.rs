@@ -695,4 +695,65 @@ mod tests {
 
         std::fs::remove_dir_all(&home).ok();
     }
+
+    /// ★★ 独立端口（57891）收到统一网关命名空间前缀的模型名 ⇒ 400 `namespace_not_parsed_here`
+    /// （`UNIFIED-GATEWAY-ARCH.md` §4.3-⑤ / D6）。
+    ///
+    /// 可证伪：删掉 `chat/messages/responses_for_region` 里的
+    /// `reject_unified_namespace_on_legacy_port` 调用 ⇒ 这条会走中继（空账号池 ⇒ 401
+    /// `no_credential` 或 502），而非 400 `namespace_not_parsed_here` ⇒ 变红。
+    #[tokio::test]
+    async fn legacy_port_rejects_unified_namespace_prefix() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let home = std::env::temp_dir().join(format!(
+            "buddy-switch-ns-hint-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var(
+            buddy_switch_core::modules::config::BUDDY_SWITCH_HOME_ENV,
+            &home,
+        );
+
+        let state = GatewayState::new(GatewayConfig::default());
+        let (_record, key) = state
+            .keys
+            .create("t".into(), buddy_switch_core::modules::region::Region::Cn)
+            .unwrap();
+        let app = router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {key}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model":"wb-cn:deepseek-v4.1-flash"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "旧端口必须给出可诊断的 400，而不是转发上游"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "namespace_not_parsed_here");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("57892"), "要给出统一网关出路：{message}");
+        assert!(
+            message.contains("wb-cn:deepseek-v4.1-flash"),
+            "要回显模型名：{message}"
+        );
+
+        std::fs::remove_dir_all(&home).ok();
+    }
 }
