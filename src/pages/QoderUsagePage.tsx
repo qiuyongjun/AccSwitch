@@ -89,7 +89,12 @@ interface Props extends UsageViewProps {
   view?: UsageTokenView;
 }
 
-export default function QoderUsagePage({ view = "trend", viewWindow, combineAll }: Props) {
+export default function QoderUsagePage({
+  view = "trend",
+  viewWindow,
+  combineAll,
+  onViewWindowChange,
+}: Props) {
   const t = useT();
   const location = useLocation();
   const product = platformOfPath(location.pathname);
@@ -205,6 +210,11 @@ export default function QoderUsagePage({ view = "trend", viewWindow, combineAll 
     () => bars.reduce((max, bar) => Math.max(max, bar.credits), 0),
     [bars],
   );
+  /** 按模型排行的占比分母（循环内重复 reduce 是 O(n²)，提出来只算一次）。 */
+  const windowModelTotal = useMemo(
+    () => windowByModel.reduce((sum, item) => sum + item.credits, 0),
+    [windowByModel],
+  );
 
   /* ★ 2026-11-30：「密钥」是**独立数据源**（网关请求日志），在趋势的
      错误 / 缺目录 / 空窗口守卫**之前**返回。此前 Qoder 的「密钥」Tab 没有
@@ -271,17 +281,38 @@ export default function QoderUsagePage({ view = "trend", viewWindow, combineAll 
   }
 
   if (windowDays.length === 0) {
+    /* 区分「取数跨度里有数据、只是被当前窗口筛没」与「确实没有任何记录」：
+       两种需要用户做的事不同（换窗口 vs 去用客户端），合成一句会谎报。 */
+    const filteredByWindow = (data.days ?? []).length > 0;
     return (
       <Card className="gap-0 py-0">
         <EmptyState
           icon={MessagesSquare}
-          title={t("qoder.page.usage.empty.title")}
-          description={t("qoder.page.usage.empty.description")}
+          title={
+            filteredByWindow
+              ? t("wbStats.usage.empty.filtered")
+              : t("qoder.page.usage.empty.title")
+          }
+          description={
+            filteredByWindow
+              ? t("wbStats.usage.empty.filteredHint")
+              : t("qoder.page.usage.empty.description")
+          }
           action={
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => refresh())}>
-              {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
-              {t("qoder.page.usage.recheck")}
-            </Button>
+            filteredByWindow ? (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => onViewWindowChange({ kind: "preset", days: 30 })}
+              >
+                {t("wbStats.usage.empty.viewAll")}
+              </Button>
+            ) : (
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => refresh())}>
+                {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
+                {t("qoder.page.usage.recheck")}
+              </Button>
+            )
           }
         />
       </Card>
@@ -325,7 +356,7 @@ export default function QoderUsagePage({ view = "trend", viewWindow, combineAll 
       >
         <div className="space-y-2.5">
           {windowByModel.map((row, index) => {
-            const total = windowByModel.reduce((sum, item) => sum + item.credits, 0);
+            const total = windowModelTotal;
             const ratio = total > 0 ? (row.credits / total) * 100 : 0;
             return (
               <div key={row.model} className="min-w-0">

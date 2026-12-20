@@ -42,7 +42,7 @@ import { useUsageWindowLabel, type UsageViewProps } from "@/components/usage/vie
 import * as api from "@/lib/api";
 import { balanceCaption, singleSideCaption } from "@/lib/chart-caption";
 import { displayText } from "@/lib/display-text";
-import { useT } from "@/lib/i18n";
+import { useLocale, useT } from "@/lib/i18n";
 import type { CreditExpiry, CreditResource, RegionFilter } from "@/lib/types";
 import { useCachedResource } from "@/lib/use-cached-resource";
 import { creditRegions, creditResourcesByAccount } from "@/lib/usage-credit-resources";
@@ -60,8 +60,12 @@ async function loadCreditStats(region: RegionFilter, force: boolean) {
     await store.reconcileAccounts(target);
     const slice = selectRegionSlice(useAccountsStore.getState(), target);
     const ids = slice.accounts.map((account) => account.id);
+    /* ★ 必须 **await**：`ensureCredits` 会触发 `get_credit_expiry`，后者在后端写积分快照；
+       `get_credit_statistics` 读的正是这份快照。此前用 `void` 提前返回，首次加载
+       统计可能先于快照写入 ⇒ 柱图 / 余额曲线显示为空，且之后 creditMap 已有 ok 条目
+       不再重取，只能靠手动刷新恢复。 */
     if (force) await store.refreshCredits(ids, { region: target });
-    else void store.ensureCredits(ids, target).catch(() => {});
+    else await store.ensureCredits(ids, target).catch(() => {});
   }));
   return api.getCreditStatistics(force, region);
 }
@@ -71,9 +75,9 @@ function resourceName(resource: CreditResource): string | null {
   return displayText(resource.packageName) || displayText(resource.packageCode) || null;
 }
 
-function formatDateTime(timestamp: number | null | undefined): string {
+function formatDateTime(timestamp: number | null | undefined, locale: string): string {
   if (!timestamp) return "—";
-  return new Date(timestamp).toLocaleString("zh-CN", {
+  return new Date(timestamp).toLocaleString(locale === "en" ? "en-US" : "zh-CN", {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -88,6 +92,7 @@ export default function CreditStatsPage({
   onViewWindowChange,
 }: UsageViewProps) {
   const t = useT();
+  const locale = useLocale();
   const windowLabel = useUsageWindowLabel();
   const [scopeRegion] = useScope("workbuddy");
   const region: RegionFilter = combineAll ? "all" : scopeRegion;
@@ -137,6 +142,12 @@ export default function CreditStatsPage({
     () => (stats ? balanceCurve(bars, stats.summary.currentRemaining) : []),
     [bars, stats],
   );
+  /** 窗口内没有快照的天数（`creditDailyBars` 会按 0 消耗补齐 ⇒ 回推曲线出现平直段，图注披露）。 */
+  const missingSnapshotDays = useMemo(() => {
+    if (!stats) return 0;
+    const have = new Set(stats.daily.map((point) => point.date));
+    return usageWindowKeys(viewWindow).filter((key) => !have.has(key)).length;
+  }, [stats, viewWindow]);
 
   /** 到期分布数据源：把各账号的资源包并成一份（`CreditExpiry` 形状）。 */
   const { mergedExpiry, failedAccounts } = useMemo(() => {
@@ -203,6 +214,7 @@ export default function CreditStatsPage({
           balancePoints[balancePoints.length - 1].value,
           balancePoints[0].baseline,
           usageWindowEndsToday(viewWindow),
+          missingSnapshotDays,
         )
       : "";
 
@@ -327,7 +339,7 @@ export default function CreditStatsPage({
                           return (
                             <tr key={`usage-${event.ts}-${index}`} className="border-t border-border/60">
                               <td className="whitespace-nowrap px-4 py-2.5 text-muted-foreground">
-                                {formatDateTime(event.ts)}
+                                {formatDateTime(event.ts, locale)}
                               </td>
                               <td className="max-w-[160px] truncate px-3 py-2.5" title={account}>
                                 {account}
@@ -353,7 +365,7 @@ export default function CreditStatsPage({
                         return (
                           <tr key={`checkin-${event.ts}-${index}`} className="border-t border-border/60">
                             <td className="whitespace-nowrap px-4 py-2.5 text-muted-foreground">
-                              {formatDateTime(event.ts)}
+                              {formatDateTime(event.ts, locale)}
                             </td>
                             <td className="max-w-[160px] truncate px-3 py-2.5" title={account}>
                               {account}

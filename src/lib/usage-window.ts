@@ -50,8 +50,6 @@ export type UsageWindowMode = "today" | "7" | "14" | "30" | "custom";
 /** 档位顺序 —— 参数条按它渲染，顺序与原型逐值一致。 */
 export const USAGE_WINDOW_MODES: readonly UsageWindowMode[] = ["today", "7", "14", "30", "custom"];
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-
 /**
  * 本地日期键 `YYYY-MM-DD`（与后端逐日桶同口径，不走 `toISOString` —— 那会偏时区）。
  *
@@ -68,11 +66,14 @@ function parseKey(key: string): Date {
   return new Date(`${key}T00:00:00`);
 }
 
-/** 合法的日期键（`YYYY-MM-DD` 且可解析）。非法 ⇒ `null`（**fail-closed**，不猜）。 */
+/** 合法的日期键（`YYYY-MM-DD` 且可解析、不越界）。非法 ⇒ `null`（**fail-closed**，不猜）。 */
 export function parseDateKey(value: unknown): string | null {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const date = parseKey(value);
-  return Number.isNaN(date.getTime()) ? null : dateKey(date);
+  if (Number.isNaN(date.getTime())) return null;
+  /* ⚠️ `2026-02-31` 会被 Date 归一化成 3 月 3 日 —— 必须逐字回读比对，否则非法日期
+     会以「另一个合法日期」混进窗口。 */
+  return dateKey(date) === value ? value : null;
 }
 
 /** 今天（本地）的日期键。 */
@@ -82,7 +83,11 @@ export function todayKey(now: number = Date.now()): string {
 
 /** 自定义窗口**可选的最早日期**（今天往前 `USAGE_WINDOW_MAX_DAYS - 1` 天）。 */
 export function usageWindowEarliestKey(now: number = Date.now()): string {
-  return dateKey(new Date(now - (USAGE_WINDOW_MAX_DAYS - 1) * DAY_MS));
+  /* 用日历日回退（`setDate`）而不是减 `N * DAY_MS`：夏令时那天不是 24 小时，
+     减毫秒会让边界在凌晨时段偏一天。 */
+  const earliest = parseKey(todayKey(now));
+  earliest.setDate(earliest.getDate() - (USAGE_WINDOW_MAX_DAYS - 1));
+  return dateKey(earliest);
 }
 
 /**
@@ -117,9 +122,14 @@ export function usageWindowBounds(
     return { from: key, to: key };
   }
   if (window.kind === "custom") return clampCustom(window.from, window.to, now);
+  /* 日历日回退（`setDate`）而不是 `now - (days-1) * DAY_MS`：跨夏令时时减毫秒
+     会让起点偏一天（与 `usageWindowKeys` 的 `setDate` 口径同源）。 */
+  const end = parseKey(todayKey(now));
+  const start = new Date(end);
+  start.setDate(start.getDate() - (window.days - 1));
   return {
-    from: dateKey(new Date(now - (window.days - 1) * DAY_MS)),
-    to: todayKey(now),
+    from: dateKey(start),
+    to: dateKey(end),
   };
 }
 

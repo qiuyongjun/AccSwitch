@@ -207,45 +207,91 @@ export function normalizeTraeGatewayStatus(raw: unknown): TraeGatewayStatus | nu
   };
 }
 
-/** 归一化 `get_trae_gateway_logs` 的返回（按时间升序，与后端一致）。 */
-export function normalizeTraeGatewayLogs(raw: unknown): TraeGatewayLogEntry[] {
+/** 从 `{ logs: [...] }`（或直接数组）里取原始日志数组；非法形状 ⇒ 空数组。 */
+export function gatewayLogList(raw: unknown): unknown[] {
   const record = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  const list = Array.isArray(record.logs)
+  return Array.isArray(record.logs)
     ? record.logs
     : Array.isArray(raw)
       ? (raw as unknown[])
       : [];
-  return list
-    .map((item): TraeGatewayLogEntry | null => {
-      if (!item || typeof item !== "object") return null;
-      const entry = item as Record<string, unknown>;
-      return {
-        ts: asNumber(entry.ts) ?? 0,
-        endpoint: asString(entry.endpoint) ?? "",
-        method: asString(entry.method) ?? "POST",
-        account: asString(entry.account) ?? null,
-        model: asString(entry.model) ?? null,
-        status: asNumber(entry.status) ?? 0,
-        latencyMs: asNumber(pick(entry, "latencyMs", "latency_ms")) ?? 0,
-        promptTokens: asNumber(pick(entry, "promptTokens", "prompt_tokens")) ?? null,
-        completionTokens:
-          asNumber(pick(entry, "completionTokens", "completion_tokens")) ?? null,
-        stream: asBoolean(entry.stream) ?? false,
-        error: asString(entry.error) ?? null,
-        /* ★ issue #76：**必须保留「键不存在」与「值为 null」的区别** ——
-           `null` = 确实没有 Key 的调用，`undefined` = 升级前写入的老条目。
-           用 `hasOwnProperty` 判断而不是 `asString(...) ?? null`（那会把两者都变 null，
-           让「按密钥看用量」凭空多出一批匿名调用）。 */
-        keyId: Object.prototype.hasOwnProperty.call(entry, "keyId")
-          ? (asString(entry.keyId) ?? null)
-          : undefined,
-        /* 归属台账：同 `keyId` 的两种「没有」语义（`null` vs `undefined`）。 */
-        keyScope: Object.prototype.hasOwnProperty.call(entry, "keyScope")
-          ? (asString(entry.keyScope) ?? null)
-          : undefined,
-      };
-    })
+}
+
+/**
+ * 归一化**单条**原始日志；非法条目 ⇒ `null`。
+ *
+ * 单独导出是为了让 Qoder 的归一化**逐条**复用（并在同一轮里补 `region`）——
+ * 先整体过滤再按原始下标回填区域，只要上游混进一条非法项，后面每条的区域归属都会错位。
+ */
+export function normalizeTraeGatewayLogEntry(raw: unknown): TraeGatewayLogEntry | null {
+  if (!raw || typeof raw !== "object") return null;
+  const entry = raw as Record<string, unknown>;
+  return {
+    ts: asNumber(entry.ts) ?? 0,
+    endpoint: asString(entry.endpoint) ?? "",
+    method: asString(entry.method) ?? "POST",
+    account: asString(entry.account) ?? null,
+    model: asString(entry.model) ?? null,
+    status: asNumber(entry.status) ?? 0,
+    latencyMs: asNumber(pick(entry, "latencyMs", "latency_ms")) ?? 0,
+    promptTokens: asNumber(pick(entry, "promptTokens", "prompt_tokens")) ?? null,
+    completionTokens:
+      asNumber(pick(entry, "completionTokens", "completion_tokens")) ?? null,
+    stream: asBoolean(entry.stream) ?? false,
+    error: asString(entry.error) ?? null,
+    /* ★ issue #76：**必须保留「键不存在」与「值为 null」的区别** ——
+       `null` = 确实没有 Key 的调用，`undefined` = 升级前写入的老条目。
+       用 `hasOwnProperty` 判断而不是 `asString(...) ?? null`（那会把两者都变 null，
+       让「按密钥看用量」凭空多出一批匿名调用）。 */
+    keyId: Object.prototype.hasOwnProperty.call(entry, "keyId")
+      ? (asString(entry.keyId) ?? null)
+      : undefined,
+    /* 归属台账：同 `keyId` 的两种「没有」语义（`null` vs `undefined`）。 */
+    keyScope: Object.prototype.hasOwnProperty.call(entry, "keyScope")
+      ? (asString(entry.keyScope) ?? null)
+      : undefined,
+    /* ★ 归属产品线（后端 `record_request` 的 `variant`）：`KeysView` 按它与当前区域
+       过滤；以前这里丢掉会让 Trae 的「密钥」视图无视作用域。 */
+    variant: asString(entry.variant) ?? null,
+  };
+}
+
+/** 归一化 `get_trae_gateway_logs` 的返回（按时间升序，与后端一致）。 */
+export function normalizeTraeGatewayLogs(raw: unknown): TraeGatewayLogEntry[] {
+  return gatewayLogList(raw)
+    .map(normalizeTraeGatewayLogEntry)
     .filter((item): item is TraeGatewayLogEntry => item !== null);
+}
+
+/**
+ * Trae 日志 `variant` → 持久化区域（与 Rust `TraeVariant::region()` /
+ * `TraeTokenScope::parse` 同口径）。
+ *
+ * 未标注（`null` / `undefined` / 未知值）⇒ `null`：单区域视图排掉（与后端
+ * `TraeTokenScope::Cn` 对无 variant 旧日志的处理一致），合并态 `all` 才保留。
+ */
+export function traeVariantRegion(variant: string | null | undefined): "cn" | "global" | null {
+  const value = (variant ?? "").trim().toLowerCase();
+  if (!value) return null;
+  if (
+    value === "cn" ||
+    value === "work" ||
+    value === "trae_work" ||
+    value === "trae_cn" ||
+    value === "trae_merged"
+  ) {
+    return "cn";
+  }
+  if (
+    value === "global" ||
+    value === "intl" ||
+    value === "international" ||
+    value === "global_trae_code" ||
+    value === "global_trae_merged"
+  ) {
+    return "global";
+  }
+  return null;
 }
 
 // 账号状态标签原先在本文件（`TRAE_POOL_STATUS_LABELS`），账号池卡**两侧共用**后

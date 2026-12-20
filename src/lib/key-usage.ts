@@ -39,6 +39,12 @@ export interface KeyUsageLogEntry {
 export interface KeyUsageSlice {
   /** 密钥 id；`null` = 确实没有 Key 的调用（不含老条目）。 */
   keyId: string | null;
+  /**
+   * ★ 归属台账（`"wb"` / `"trae"` / `"qoder"` / `"unified"`；无 keyId 的行为 `null`）。
+   * 同一个 `keyId` 字符串在两套台账里是两把不同的 Key ⇒ 渲染层用它做唯一键，
+   * 否则两条切片会撞 React key。
+   */
+  scope: string | null;
   /** 展示名（Key 名；取不到时用短 id；`null` 时是「无密钥调用」）。 */
   name: string;
   tokens: number;
@@ -113,6 +119,7 @@ export function aggregateByKey(
     if (!hasKey) {
       const slice = buckets.get("__legacy__") ?? {
         keyId: null,
+        scope: null,
         name: labels.legacy,
         tokens: 0,
         requests: 0,
@@ -129,6 +136,7 @@ export function aggregateByKey(
     const bucketKey = id === null ? "__none__" : `${scope ?? selfScope}:${id}`;
     const slice = buckets.get(bucketKey) ?? {
       keyId: id,
+      scope: id === null ? null : (scope ?? selfScope),
       name:
         id === null
           ? labels.anonymous

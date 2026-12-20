@@ -51,7 +51,7 @@
  *   截断由渲染层显式说明「共 M 个」，统计 tile 仍按全量算。理由见该常量注释）。
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CircleAlert, Coins, Gauge, Loader2, MessagesSquare, RefreshCw, Server, Sparkles, TrendingUp, Users } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -205,9 +205,6 @@ function TrendView({
     },
     [source.daily, viewWindow],
   );
-  /** 「被视图参数筛没」：全时段有记录，但当前范围窗口内为 0。 */
-  const filtered = source.summary.records > 0 && rangeRecords === 0;
-
   const total = columns.reduce((sum, column) => sum + column.total, 0);
   /* ★ A1-3：日均的分母是**窗口天数**，不是「有数据的天数」。
      旧实现除以 `columns.length`（补 0 前 = 有数据的天数）⇒ 实测 1500 Token / 5 天
@@ -241,6 +238,12 @@ function TrendView({
     () => gatewayColumns.reduce((sum, column) => sum + column.total, 0),
     [gatewayColumns],
   );
+  /**
+   * 「被视图参数筛没」：全时段有客户端记录，但当前范围窗口内为 0 **且网关窗口内也为 0**。
+   * ⚠️ 必须把网关量算进来：客户端记录在窗口外、网关在窗口内有量时，页面级
+   * `trulyEmpty` 已判定非空；这里若仍早退会把整张网关小图藏掉（谎报「没有用量」）。
+   */
+  const filtered = source.summary.records > 0 && rangeRecords === 0 && gatewayTotal === 0;
 
   if (filtered) {
     return (
@@ -556,6 +559,8 @@ export default function TokenStatsPage({
   const [loading, setLoading] = useState(() => !statisticsCache[region]);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
+  /** 最近一次**已完成**取数对应的 `${region}:${reload}`（用于跳过重复取数，见下方 effect）。 */
+  const fetchedKeyRef = useRef<string | null>(null);
   /* 三处「重试 / 刷新」出口（错误 Alert、两种空态）共用同一个 reload 触发 ⇒ 共用一个实例。 */
   const { busy: reloadBusy, run: runReload } = useRefreshAction();
   const [gatewayTrend, setGatewayTrend] = useState<GatewayTokenTrend | null>(
@@ -564,6 +569,13 @@ export default function TokenStatsPage({
 
   // region 是页面级数据源：切换即重新取数。
   useEffect(() => {
+    /* ★「密钥」走独立数据源（`KeysView` 自己的 loader）⇒ 不需要客户端全量统计与网关趋势。
+       此前本 effect 无条件执行：在密钥 Tab 点页头刷新会重挂本页并白扫一遍所有会话文件。 */
+    if (view === "keys") return;
+    /* 已有同一 `region:reload` 的完整结果时不重取：子 Tab 之间来回切（`view` 变）不会
+       反复触发全量扫描。`reload` / `region` 变了才重新取；进行中被卸载则不强记（见 finally）。 */
+    const requestKey = `${region}:${reload}`;
+    if (fetchedKeyRef.current === requestKey) return;
     let disposed = false;
     /* ★ 2026-11-30：切区域时**先落定该区域自己的快照**。此前无论有没有缓存都保留
        旧区域 `stats`，而页头 `ScopeChip` 已经显示新作用域 —— 加载中甚至失败时，
@@ -584,7 +596,9 @@ export default function TokenStatsPage({
         if (!disposed) setError(api.asError(cause));
       })
       .finally(() => {
-        if (!disposed) setLoading(false);
+        if (disposed) return;
+        fetchedKeyRef.current = requestKey;
+        setLoading(false);
       });
     /* 网关逐日趋势与统计**并行**取（互不依赖）：单 region 命令，`all` 时前端分区取再合并
        （与 `mergeSources` 同哲学）。单区失败只让该区缺席（`.catch(() => null)`）——
@@ -608,7 +622,7 @@ export default function TokenStatsPage({
     return () => {
       disposed = true;
     };
-  }, [region, reload]);
+  }, [region, reload, view]);
 
   const source = useMemo(() => (stats ? mergeSources(stats.sources) : null), [stats]);
   const hasSource = (stats?.sources.length ?? 0) > 0;

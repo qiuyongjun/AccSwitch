@@ -38,7 +38,7 @@
  * 「用量」的首次加载会同时拉多页。分开 lazy 之后，切 Tab 才加载另一个。
  */
 
-import { lazy, Suspense, useState, type ComponentType } from "react";
+import { lazy, Suspense, useEffect, useState, type ComponentType } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -168,6 +168,11 @@ export default function UsagePage({ defaultTab = "trend" }: { defaultTab?: Usage
   const scope = scopeOf(product, region);
   const tabs = PLATFORM_TABS[product];
   const [tab, setTab] = useState<UsageTab>(defaultTab);
+  /* 切换平台时重置子 Tab：否则旧平台的 `tab` 状态会残留，切回原平台时又恢复成上次那个
+     Tab —— 用户看到的是「点了别的平台再回来，定位没变但也没落在默认视图」。 */
+  useEffect(() => {
+    setTab(defaultTab);
+  }, [product, defaultTab]);
   /* 平台切换后若旧 Tab 在新平台不可用（如从 WB 的「模型」切到 Trae），回落到首个可用视图。 */
   const active = tabs.includes(tab) ? tab : tabs[0];
 

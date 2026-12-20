@@ -25,6 +25,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 
+import { Button } from "@/components/ui/button";
+import { asError } from "@/lib/api";
 import {
   aggregateByKey,
   SCOPE_LABELS,
@@ -53,7 +55,7 @@ export function KeyRanking({ slices }: { slices: KeyUsageSlice[] }) {
         const denominator = useTokens ? total : totalRequests;
         const share = sharePercent(value, denominator);
         return (
-          <div key={slice.keyId ?? slice.name} className="min-w-0">
+          <div key={`${slice.scope ?? ""}:${slice.keyId ?? slice.name}`} className="min-w-0">
             <div className="flex min-w-0 items-center gap-3 text-xs">
               <span className="w-5 shrink-0 font-mono text-muted-foreground">
                 {String(index + 1).padStart(2, "0")}
@@ -169,7 +171,7 @@ export function KeysView<E extends KeyUsageLogEntry = KeyUsageLogEntry>({
         setEntries(result.entries);
         setKeyNames(result.keyNames);
       } catch (e) {
-        if (!cancelled) setError(String(e));
+        if (!cancelled) setError(asError(e));
       }
     })();
     return () => {
@@ -189,13 +191,9 @@ export function KeysView<E extends KeyUsageLogEntry = KeyUsageLogEntry>({
   }, [entries, keyNames, window, selfScope, labels, accept]);
 
   const reloadAction = (
-    <button
-      type="button"
-      className="rounded-md border border-border px-2.5 py-1 text-xs hover:bg-muted"
-      onClick={() => setReload((value) => value + 1)}
-    >
+    <Button type="button" size="sm" variant="outline" onClick={() => setReload((value) => value + 1)}>
       {t("wbStats.usage.keys.reread")}
-    </button>
+    </Button>
   );
 
   if (error) {

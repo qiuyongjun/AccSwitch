@@ -985,6 +985,11 @@ export interface TraeGatewayLogEntry {
   keyId?: string | null;
   /** ★ `keyId` 的归属台账（`"trae"` / `"unified"` / `null`）。 */
   keyScope?: string | null;
+  /**
+   * ★ 归属产品线（`trae_work` / `trae_cn` / `global` / …，后端日志的 `variant`）。
+   * 缺省（`null` / `undefined`）= 旧日志未标注。按密钥看用量时据此过滤当前区域。
+   */
+  variant?: string | null;
 }
 
 /** 对外暴露的模型条目（`get_trae_gateway_models`）。 */

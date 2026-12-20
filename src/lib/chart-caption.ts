@@ -64,6 +64,8 @@ export function balanceCaption(
   last: number,
   baseline: number,
   endsToday = true,
+  /** 窗口内没有积分快照的天数（这些天按无变动补 0，曲线会呈平直段）。 */
+  missingDays = 0,
 ): string {
   const key = endsToday
     ? baseline > 0
@@ -77,7 +79,10 @@ export function balanceCaption(
     last: compactNumber(last),
   };
   if (baseline > 0) params.baseline = compactNumber(baseline);
-  return t(key, params);
+  const base = t(key, params);
+  return missingDays > 0
+    ? `${base} · ${t("wbStats.usage.caption.balanceGap", { days: missingDays })}`
+    : base;
 }
 
 /** 会话散点横轴语义：**记录数**，不是消息数。 */

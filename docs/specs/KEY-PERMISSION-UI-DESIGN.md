@@ -347,6 +347,10 @@ pub scope_groups: Vec<String>,    // 允许访问的**分组** id（与 scope_ac
 - `token_daily` 现有：client / gateway 两桶，gateway 桶的维度是 模型 / 账号 / 端点。
 - 要做「按 key 看用量」，需要网关请求日志里带 **key id**（现在只有账号/模型/端点），并在 `token_daily` 增一个 `gateway_keys` 维度。
 - 这一步**独立于本功能**：即便配额不做，用量页按 key 看排行也有价值；可先落地再接配额。
+- **实现补充（2026-12-19）**：用量页「按密钥」视图聚合网关日志的 `keyId`（`keyScope` 区分台账）。
+  单作用域只统计当前区域的日志（WB / Qoder 用日志的 `region`；Trae 用 `variant` 经
+  `traeVariantRegion` 映射，未标注旧日志只在合并态保留），合并态才看全部；
+  跨台账同 id 的切片带 `scope` 作唯一键，避免排行键冲突。
 
 ## 7. 实施拆解
 

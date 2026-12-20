@@ -21,7 +21,10 @@
 
 import type { GatewayPoolSummary } from "@/lib/types";
 import type { TraeGatewayLogEntry } from "@/lib/trae-types";
-import { normalizeTraeGatewayLogs } from "@/lib/trae-gateway";
+import {
+  gatewayLogList,
+  normalizeTraeGatewayLogEntry,
+} from "@/lib/trae-gateway";
 
 /** 默认配置（与 Rust `QoderGatewayConfig::default` 对齐；默认**关**，与另两条产品线同口径）。 */
 export const DEFAULT_QODER_GATEWAY_CONFIG: QoderGatewayConfig = {
@@ -411,14 +414,17 @@ export function normalizeQoderApiKeys(raw: unknown): QoderApiKeyRecord[] {
 
 /** 归一化 `get_qoder_gateway_logs` 的返回（复用 Trae 侧同一实现 + 附加 `region`）。 */
 export function normalizeQoderGatewayLogs(raw: unknown): QoderGatewayLogEntry[] {
-  const entries = normalizeTraeGatewayLogs(raw);
-  const list = (raw && typeof raw === "object" && Array.isArray((raw as { logs?: unknown[] }).logs)
-    ? (raw as { logs: unknown[] }).logs
-    : []) as unknown[];
-  return entries.map((entry, index) => {
-    const item = list[index];
+  /* ★ 逐条归一化并**当场**取同一条原始的 `region`：不能先整体归一化（它会过滤掉
+     非法项）再按原始下标回填 —— 只要上游混进一条非法项，后面所有条目的区域都会错位。 */
+  const entries: QoderGatewayLogEntry[] = [];
+  for (const item of gatewayLogList(raw)) {
+    const entry = normalizeTraeGatewayLogEntry(item);
+    if (!entry) continue;
     const region =
-      item && typeof item === "object" ? asString((item as Record<string, unknown>).region) : undefined;
-    return region ? { ...entry, region } : entry;
-  });
+      item && typeof item === "object"
+        ? asString((item as Record<string, unknown>).region)
+        : undefined;
+    entries.push(region ? { ...entry, region } : entry);
+  }
+  return entries;
 }

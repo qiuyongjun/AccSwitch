@@ -75,7 +75,7 @@ import type {
   TraeTokenStatistics,
   TraeUnsupported,
 } from "@/lib/trae-types";
-import { normalizeTraeGatewayLogs } from "@/lib/trae-gateway";
+import { normalizeTraeGatewayLogs, traeVariantRegion } from "@/lib/trae-gateway";
 import { useCachedResource } from "@/lib/use-cached-resource";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { useScope } from "@/lib/use-scope";
@@ -111,6 +111,7 @@ export default function TraeTokenStatsPage({
   view = "trend",
   viewWindow,
   combineAll,
+  onViewWindowChange,
 }: { view?: UsageTokenView } & UsageViewProps) {
   const t = useT();
   const [region] = useScope("trae");
@@ -165,6 +166,9 @@ export default function TraeTokenStatsPage({
         window={viewWindow}
         selfScope="trae"
         loader={loadTraeKeyUsage}
+        /* 单作用域时排掉另一区域的网关日志（合并态才看全部）——与 WB / Qoder 同口径；
+           日志归属看 `variant`（旧日志没有它，只在合并态保留）。 */
+        accept={combineAll ? undefined : (entry) => traeVariantRegion(entry.variant) === region}
         title={t("wbStats.usage.keys.title")}
         caption={t("wbStats.usage.keys.caption")}
         emptyTitle={t("wbStats.usage.keys.empty")}
@@ -208,6 +212,8 @@ export default function TraeTokenStatsPage({
   const accounts = stats?.accounts ?? [];
   const unsupported = stats?.unsupported ?? [];
   const empty = (summary?.records ?? 0) === 0;
+  /** 当前窗口内的 Token 总量（`columns` 按日历日补齐，窗口被筛空时恒为 0）。 */
+  const windowTotal = columns.reduce((sum, column) => sum + column.total, 0);
 
   return (
     <div className="min-w-0 space-y-6">
@@ -234,6 +240,22 @@ export default function TraeTokenStatsPage({
           action={
             <Button size="sm" variant="outline" onClick={() => void refresh()}>
               {t("trae.stats.token.refresh")}
+            </Button>
+          }
+        />
+      ) : windowTotal === 0 ? (
+        /* 跨度内有记录但当前窗口内为 0 ⇒「被视图参数筛没」，不能画 0 值卡片 / 谎称暂无模型用量。 */
+        <EmptyState
+          icon={MessagesSquare}
+          title={t("wbStats.usage.empty.filtered")}
+          description={t("wbStats.usage.empty.filteredHint")}
+          action={
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => onViewWindowChange({ kind: "preset", days: 30 })}
+            >
+              {t("wbStats.usage.empty.viewAll")}
             </Button>
           }
         />

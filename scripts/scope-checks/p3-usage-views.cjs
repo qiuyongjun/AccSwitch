@@ -2618,4 +2618,61 @@ check("★ §2「检查更新」不是死按钮", () => {
   return "设置项有出口 + App 层接线";
 });
 
+/* ── 用量页审查修复的回归断言（2026-12-19）───────────────────────────────── */
+check("★ 按密钥视图：Trae 日志保留 variant 并映射区域；Qoder 区域逐条绑定不错位", () => {
+  const tg = loadTs(path.join(ROOT, "src/lib/trae-gateway.ts"));
+  const qg = loadTs(path.join(ROOT, "src/lib/qoder-gateway.ts"));
+  const regionOf = tg.traeVariantRegion;
+  for (const value of ["cn", "work", "trae_work", "trae_cn", "trae_merged"]) {
+    if (regionOf(value) !== "cn") throw new Error(`${value} 应归国内区域，实得 ${regionOf(value)}`);
+  }
+  for (const value of ["global", "intl", "international", "global_trae_code", "global_trae_merged"]) {
+    if (regionOf(value) !== "global") throw new Error(`${value} 应归国际区域，实得 ${regionOf(value)}`);
+  }
+  for (const value of [null, undefined, "", "unlabeled"]) {
+    if (regionOf(value) !== null) throw new Error(`${String(value)} 不应归入任一区域`);
+  }
+  const logs = tg.normalizeTraeGatewayLogs({
+    logs: [
+      { ts: 1, variant: "trae_cn", keyId: "k1" },
+      null,
+      { ts: 2, variant: "global", keyId: "k2" },
+    ],
+  });
+  if (logs.length !== 2 || logs[0].variant !== "trae_cn" || logs[1].variant !== "global") {
+    throw new Error("Trae 归一化丢了 variant（密钥视图无法按区域过滤）");
+  }
+  /* 非法项夹在中间：后面条目的 region 不能被错位到前一条。 */
+  const qlogs = qg.normalizeQoderGatewayLogs({
+    logs: [
+      { ts: 1, region: "cn", keyId: "a" },
+      42,
+      { ts: 2, region: "global", keyId: "b" },
+    ],
+  });
+  if (qlogs.length !== 2 || qlogs[0].region !== "cn" || qlogs[1].region !== "global") {
+    throw new Error("Qoder 日志按原始下标回填 region 会错位");
+  }
+  const page = readCode("src/pages/TraeTokenStatsPage.tsx");
+  if (!/accept=\{combineAll\s*\?\s*undefined\s*:\s*\(entry\)\s*=>\s*traeVariantRegion\(entry\.variant\)\s*===\s*region\}/.test(page)) {
+    throw new Error("Trae 密钥视图没有按 variant 过滤当前区域（合并态才看全部）");
+  }
+  return "variant 保留 · 区域映射 · Qoder 逐条绑定 · Trae accept 过滤";
+});
+
+check("★ 窗口日期键拒绝不存在的日期（2026-02-31 不得归一化成 03-03）", () => {
+  const w = loadTs(path.join(ROOT, "src/lib/usage-window.ts"));
+  if (w.parseDateKey("2026-02-31") !== null) {
+    throw new Error("2026-02-31 被当归一化合法日期（会悄悄换成另一天）");
+  }
+  if (w.parseDateKey("2026-12-19") !== "2026-12-19") {
+    throw new Error("合法日期键被误拒");
+  }
+  const preset = w.usageWindowBounds({ kind: "preset", days: 7 });
+  if (w.usageWindowKeys({ kind: "preset", days: 7 }).length !== 7 || preset.to !== w.todayKey()) {
+    throw new Error("预设窗口边界与日期键序列不一致");
+  }
+  return "非法日期拒绝 · 预设窗口仍是 N 个日历日";
+});
+
 };

@@ -110,43 +110,60 @@ export default function QoderCreditsPage() {
     ];
   }, [data, t]);
 
-  if (error) {
-    return (
-      <Alert variant="destructive">
-        <AlertTriangle />
-        <AlertTitle>{t("qoder.page.usage.creditsView.loadFailed")}</AlertTitle>
-        <AlertDescription>
-          <span>{error}</span>
-          <div className="mt-2">{refreshButton}</div>
-        </AlertDescription>
-      </Alert>
-    );
-  }
+  const errorBanner = error ? (
+    <Alert variant="destructive">
+      <AlertTriangle />
+      <AlertTitle>{t("qoder.page.usage.creditsView.loadFailed")}</AlertTitle>
+      <AlertDescription>
+        <span>{error}</span>
+      </AlertDescription>
+    </Alert>
+  ) : null;
 
-  if (!data) return <Skeleton className="h-32" />;
+  /* 刷新失败但已有旧快照 ⇒ **保留旧数据**并在上方给错误条（与 `TraeCreditsPage` /
+     `useCachedResource` 的 stale-while-revalidate 约定一致），不能把仍有效的余额整页替换掉。 */
+  if (!data) {
+    if (errorBanner) {
+      return (
+        <Alert variant="destructive">
+          <AlertTriangle />
+          <AlertTitle>{t("qoder.page.usage.creditsView.loadFailed")}</AlertTitle>
+          <AlertDescription>
+            <span>{error}</span>
+            <div className="mt-2">{refreshButton}</div>
+          </AlertDescription>
+        </Alert>
+      );
+    }
+    return <Skeleton className="h-32" />;
+  }
 
   if (data.accounts.length === 0) {
     return (
-      <Card className="gap-0 py-0">
-        <EmptyState
-          icon={Coins}
-          title={t("qoder.page.usage.creditsView.empty")}
-          description={t("qoder.page.usage.creditsView.note")}
-          action={
-            <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="outline" onClick={() => navigate(`/s/${scope}/accounts`)}>
-                {t("qoder.page.pending.action")}
-              </Button>
-              {refreshButton}
-            </div>
-          }
-        />
-      </Card>
+      <div className="flex min-w-0 flex-col gap-4">
+        {errorBanner}
+        <Card className="gap-0 py-0">
+          <EmptyState
+            icon={Coins}
+            title={t("qoder.page.usage.creditsView.empty")}
+            description={t("qoder.page.usage.creditsView.note")}
+            action={
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" onClick={() => navigate(`/s/${scope}/accounts`)}>
+                  {t("qoder.page.pending.action")}
+                </Button>
+                {refreshButton}
+              </div>
+            }
+          />
+        </Card>
+      </div>
     );
   }
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
+      {errorBanner}
       <div className="flex min-w-0 flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
         <span>{t("shared.credit.autoEvery", { n: REFRESH_INTERVAL_MINUTES })}</span>
         {lastRefreshAt > 0 && (

@@ -149,6 +149,11 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
   );
   const balancePoints = useMemo(() => balanceCurve(bars, merged.total), [bars, merged.total]);
   const buckets = useMemo(() => expiryBuckets(traeCreditExpiry(merged.rows)), [merged.rows]);
+  /** 窗口内没有快照的天数（补齐为 0 会让回推余额出现平直段，图注披露）。 */
+  const missingSnapshotDays = useMemo(() => {
+    const have = new Set(merged.daily.map((point) => point.date));
+    return usageWindowKeys(viewWindow).filter((key) => !have.has(key)).length;
+  }, [merged.daily, viewWindow]);
   const hasExpiry = buckets.some((bucket) => bucket.value > 0);
   /* ★ 2026-11-30：「即将过期」统一为 **7 天**口径（与账号卡的 `expiringSoon` 同源）。
      此前这里把 30 天轴全加总，而 WB 用后端的 7 天字段 ⇒ 同一标签跨域含义不同。 */
@@ -188,6 +193,7 @@ export default function TraeCreditsPage({ viewWindow, combineAll, onViewWindowCh
           balancePoints[balancePoints.length - 1].value,
           balancePoints[0].baseline,
           usageWindowEndsToday(viewWindow),
+          missingSnapshotDays,
         )
       : "";
 

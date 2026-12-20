@@ -371,6 +371,7 @@ export const zh = {
   "wbStats.usage.caption.balanceZero": "{first} → {last}（回推值）",
   "wbStats.usage.caption.balancePast": "{first} → {last}（回推值；末值 = 当前余额，不是窗口末日的余额；基线 {baseline}，非 0）",
   "wbStats.usage.caption.balancePastZero": "{first} → {last}（回推值；末值 = 当前余额，不是窗口末日的余额）",
+  "wbStats.usage.caption.balanceGap": "其中 {days} 天无快照，按无变动补齐",
   "wbStats.usage.caption.scatterAxis": "横轴 = 记录数",
   "wbStats.usage.caption.singleSide": "入账明细不可得，仅画消耗侧",
   // 网关逐日图：**恒披露覆盖率** —— 历史只覆盖 App 运行过的日子，未记录日不是 0。

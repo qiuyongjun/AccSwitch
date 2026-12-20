@@ -333,6 +333,7 @@ export const en = {
   "wbStats.usage.caption.balanceZero": "{first} → {last} (back-derived)",
   "wbStats.usage.caption.balancePast": "{first} → {last} (back-derived; the last value is today's balance, not the balance on the window's last day; baseline {baseline}, not zero)",
   "wbStats.usage.caption.balancePastZero": "{first} → {last} (back-derived; the last value is today's balance, not the balance on the window's last day)",
+  "wbStats.usage.caption.balanceGap": "{days} day(s) without snapshots treated as unchanged",
   "wbStats.usage.caption.scatterAxis": "X axis = records",
   "wbStats.usage.caption.singleSide": "Inflow detail unavailable; usage side only",
   "wbStats.usage.caption.gateway": "Gateway-only log · {recorded}/{total} days recorded; unrecorded days are not zero",
