@@ -102,7 +102,7 @@
 - **热力图数据来自 `hours`**：后端 `crates/buddy-switch-core/src/modules/token_stats.rs:215` 的 key 形如
   `format!("{}-{}", local.weekday().num_days_from_monday(), local.hour())` ⇒ **`{weekday}-{hour}`**，
   weekday 0=周一 … 6=周日，hour 0–23。**这正是 7×24 矩阵**，无需后端新增字段。
-- `CreditStatistics`（`types.ts:551`）：`summary` / `daily: CreditStatsDailyPoint[]`（`date` + `usage` + `models[]`）/ `accounts` / `events` / `officialUsage?`。
+- `CreditStatistics`（`types.ts:551`）：`summary` / `daily: CreditStatsDailyPoint[]`（`date` + `usage` + `models[]`，缺失日补 0）/ `snapshotDays?`（真实有快照的本地日期，图注据此披露无快照天数）/ `accounts` / `events` / `officialUsage?`。
 - `CreditExpiry`（`types.ts:401`）：`resources[].expireAt` ⇒ 到期分布。
 
 > ⚠️ **字段张冠李戴防线**（本项目已出过三次：`lastUsedAt` 属 `TraeApiKeyRecord` / camelCase vs snake_case / `replicaCount` 后端无该字段）：
@@ -143,7 +143,7 @@ expiryBuckets(expiry) -> { day: 1..30, value }[]
 | 图 | 图注口径（PLAN §3.10 第 3/5/7 条） |
 |:---|:---|
 | 累计消耗曲线 | `区间累计 {v}（单日峰值 {peak}）` —— **不写「峰值 = 末值」** |
-| 积分余额曲线 | `{first} → {last}（基线 {lo}，非 0）` —— **必须写明基线非 0** |
+| 积分余额曲线 | `{first} → {last}（基线 {lo}，非 0）` —— **必须写明基线非 0**；窗口内有无快照日时追加「其中 N 天无快照，按无变动补齐」 |
 | 会话散点 | `横轴 = 记录数`（**不写「消息数」**） |
 
 ### 1.6 「无数据不渲染」（§3.4 规则 1 在图表层的落地）

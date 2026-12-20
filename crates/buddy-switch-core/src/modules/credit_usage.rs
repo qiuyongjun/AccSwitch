@@ -337,6 +337,15 @@ fn build_statistics(
         }
     }
 
+    // 真实有快照的本地日期：daily 序列会把缺失日补 0，前端无法从 daily 反推「无快照」，
+    // 因此单独给出快照日期集合，用于图注如实披露无快照的平直段。
+    let mut snapshot_days: Vec<String> = snapshots
+        .iter()
+        .filter_map(|snapshot| local_date_string(snapshot.ts))
+        .collect();
+    snapshot_days.sort();
+    snapshot_days.dedup();
+
     let mut by_account: HashMap<String, Vec<Snapshot>> = HashMap::new();
     for snapshot in snapshots {
         by_account
@@ -543,6 +552,7 @@ fn build_statistics(
         "generatedAt": at_ms,
         "retentionDays": CREDIT_SNAPSHOT_RETENTION_DAYS,
         "coverageStartAt": coverage_start_at,
+        "snapshotDays": snapshot_days,
         "summary": {
             "currentRemaining": current_remaining,
             "currentCapacity": current_capacity,
@@ -741,6 +751,20 @@ fn merge_official_usage(cn: Option<&Value>, global: Option<&Value>) -> Value {
     }
 }
 
+/// 合并两版的有快照日期（去重升序）；缺省字段按无快照处理（兼容旧调用方）。
+fn merge_snapshot_days(cn: &Value, global: &Value) -> Vec<String> {
+    let mut days: Vec<String> = [cn, global]
+        .iter()
+        .filter_map(|source| source.get("snapshotDays").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    days.sort();
+    days.dedup();
+    days
+}
+
 /// 合并两个逐日序列（按 `date` 求和，无数据的天保留）。
 fn merge_daily_series(cn: &Value, global: &Value) -> Vec<Value> {
     let mut order: Vec<String> = Vec::new();
@@ -834,6 +858,7 @@ pub fn merge_credit_statistics(cn: &Value, global: &Value) -> Value {
         "generatedAt": generated_at,
         "retentionDays": retention_days,
         "coverageStartAt": coverage_start_at,
+        "snapshotDays": merge_snapshot_days(cn, global),
         "summary": summary,
         "daily": merge_daily_series(cn, global),
         "accounts": accounts,
@@ -1001,6 +1026,28 @@ mod tests {
 
         assert_eq!(stats["summary"]["usageToday"], 0.0);
         assert_eq!(stats["daily"][0]["usage"], 0.0);
+    }
+
+    #[test]
+    fn snapshot_days_only_include_days_with_actual_snapshots() {
+        let now = at_local_date(0, 12);
+        let two_days_ago = at_local_date(2, 12);
+        let stats = build_statistics(&[snap(two_days_ago, 100.0), snap(now, 80.0)], &[], &[], now);
+
+        let days: Vec<&str> = stats["snapshotDays"]
+            .as_array()
+            .expect("snapshotDays")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            days,
+            vec![
+                local_date_string(two_days_ago).unwrap(),
+                local_date_string(now).unwrap(),
+            ]
+        );
+        assert_eq!(stats["daily"].as_array().unwrap().len(), 3, "daily 仍逐日补 0");
     }
 
     #[test]

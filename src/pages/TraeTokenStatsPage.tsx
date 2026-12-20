@@ -81,6 +81,7 @@ import { useRefreshAction } from "@/lib/use-refresh-action";
 import { useScope } from "@/lib/use-scope";
 import type { UsageTokenView } from "@/lib/usage-tabs";
 import {
+  calendarWindowKeys,
   dailyModelSeries,
   heatmapMatrix,
   modelSlices,
@@ -212,8 +213,14 @@ export default function TraeTokenStatsPage({
   const accounts = stats?.accounts ?? [];
   const unsupported = stats?.unsupported ?? [];
   const empty = (summary?.records ?? 0) === 0;
-  /** 当前窗口内的 Token 总量（`columns` 按日历日补齐，窗口被筛空时恒为 0）。 */
-  const windowTotal = columns.reduce((sum, column) => sum + column.total, 0);
+  /**
+   * 当前窗口内的记录数 —— 判「被视图参数筛空」只能看 records：
+   * 中途断流的请求只记 records、没有 token，用 token 总量会把它们误判成窗口外无数据。
+   */
+  const windowKeys = new Set(calendarWindowKeys(viewWindow));
+  const windowRecords = source
+    ? source.daily.reduce((sum, day) => (windowKeys.has(day.key) ? sum + day.records : sum), 0)
+    : 0;
 
   return (
     <div className="min-w-0 space-y-6">
@@ -243,8 +250,8 @@ export default function TraeTokenStatsPage({
             </Button>
           }
         />
-      ) : windowTotal === 0 ? (
-        /* 跨度内有记录但当前窗口内为 0 ⇒「被视图参数筛没」，不能画 0 值卡片 / 谎称暂无模型用量。 */
+      ) : windowRecords === 0 ? (
+        /* 跨度内有记录但当前窗口内没有记录 ⇒「被视图参数筛没」；窗口内仅有零 token 记录不算筛空。 */
         <EmptyState
           icon={MessagesSquare}
           title={t("wbStats.usage.empty.filtered")}

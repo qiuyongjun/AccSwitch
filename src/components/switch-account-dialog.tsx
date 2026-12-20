@@ -11,7 +11,7 @@
  *    默认只显示目标账号与重启风险；
  * 2. 迁移收进默认**收起**的「同时迁移内容（可选）」折叠区；展开后才出现来源作用域、
  *    会话树、记忆 / 连接器开关与如实汇总。不展开 ⇒ 不请求任何迁移、也不带会话复制；
- * 3. 「复制会话常开」配置只在**第一次展开迁移区**时套用默认勾选，不再影响普通切换。
+ * 3. 「复制会话常开」配置只在**第一次展开迁移区**时套用默认勾选与全选会话，不再影响普通切换。
  *
  * ## 保留的既有行为（不许因简化而弄丢）
  *
@@ -86,7 +86,8 @@ interface Props {
   /**
    * 「复制会话常开」（设置页 → 账号切换）。
    *
-   * 只在用户**首次展开**「同时迁移内容」时决定「复制会话」的初值；默认不迁移时完全不生效。
+   * 只在用户**首次展开**「同时迁移内容」时决定「复制会话」的初值（并全选会话）；
+   * 默认不迁移时完全不生效。
    */
   copySessionsByDefault?: boolean;
   /**
@@ -154,6 +155,8 @@ export function SwitchAccountDialog({
   const reopenAtConfirmRef = useRef(false);
   /** 本次打开是否已套用过「复制会话常开」初值（只在首次展开迁移区时套用一次）。 */
   const migrationOpenedRef = useRef(false);
+  /** 首次展开后会话列表回来时是否补一次全选（消费后置 false，避免切来源版本被悄悄恢复全选）。 */
+  const pendingSelectAllRef = useRef(false);
   /** 降级 / 异常提示（索引库不可读、扫描结果不完整）。普通场景为 null。 */
   const [sessionWarning, setSessionWarning] = useState<string | null>(null);
   /**
@@ -231,6 +234,7 @@ export function SwitchAccountDialog({
     setCurrentUid(null);
     setPermCheck(null);
     migrationOpenedRef.current = false;
+    pendingSelectAllRef.current = false;
     setDefaultAutoReopen(true);
     /* 全新打开：清掉上一次确认留下的重启选择 / 重试标记，避免本次会话列表等
        别的 `permission.denied` 错误误触发对旧操作的自动重试。权限失败重开时上面已提前 return。 */
@@ -268,6 +272,11 @@ export function SwitchAccountDialog({
         // 默认全部展开：类型层与目录层一次可见，用户一眼看到「三层」结构。
         const tree = buildSessionTree(res.sessions, t);
         setExpanded(new Set(tree.flatMap((node) => [node.key, ...node.dirs.map((dir) => dir.key)])));
+        // 「复制会话常开」：首次展开后的第一份会话列表默认全选，用户仍可逐条取消。
+        if (pendingSelectAllRef.current) {
+          pendingSelectAllRef.current = false;
+          setSelected(new Set(res.sessions.map((session) => session.id)));
+        }
       })
       .catch((e) => {
         if (!cancelled) setError(api.asError(e));
@@ -374,7 +383,10 @@ export function SwitchAccountDialog({
     setMigrationOpen(next);
     if (next && !migrationOpenedRef.current) {
       migrationOpenedRef.current = true;
-      if (copySessionsByDefault) setCopySessions(true);
+      if (copySessionsByDefault) {
+        setCopySessions(true);
+        pendingSelectAllRef.current = true;
+      }
     }
   }
 

@@ -142,10 +142,18 @@ export default function CreditStatsPage({
     () => (stats ? balanceCurve(bars, stats.summary.currentRemaining) : []),
     [bars, stats],
   );
-  /** 窗口内没有快照的天数（`creditDailyBars` 会按 0 消耗补齐 ⇒ 回推曲线出现平直段，图注披露）。 */
+  /**
+   * 窗口内没有快照的天数（`creditDailyBars` 会按 0 消耗补齐 ⇒ 回推曲线出现平直段，图注披露）。
+   * 必须用后端给出的真实快照日期：`stats.daily` 对缺失日也补 0，不能反推无快照天。
+   * 旧后端没有 `snapshotDays` 时退回按 `daily` 日期差估算（只能覆盖快照起点之前的天数）。
+   */
   const missingSnapshotDays = useMemo(() => {
     if (!stats) return 0;
-    const have = new Set(stats.daily.map((point) => point.date));
+    const have = new Set(
+      stats.snapshotDays?.length
+        ? stats.snapshotDays
+        : stats.daily.map((point) => point.date),
+    );
     return usageWindowKeys(viewWindow).filter((key) => !have.has(key)).length;
   }, [stats, viewWindow]);
 

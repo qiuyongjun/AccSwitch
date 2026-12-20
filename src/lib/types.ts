@@ -1004,6 +1004,8 @@ export interface CreditStatistics {
   generatedAt: number;
   retentionDays: number;
   coverageStartAt: number | null;
+  /** 真实存在余额快照的本地日期（`YYYY-MM-DD`）；`daily` 会对缺失日补 0，需靠它披露无快照天。缺省兼容旧后端。 */
+  snapshotDays?: string[];
   summary: CreditStatsSummary;
   daily: CreditStatsDailyPoint[];
   accounts: CreditStatsAccount[];
