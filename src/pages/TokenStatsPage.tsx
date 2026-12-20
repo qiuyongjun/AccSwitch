@@ -561,6 +561,8 @@ export default function TokenStatsPage({
   const [reload, setReload] = useState(0);
   /** 最近一次**已完成**取数对应的 `${region}:${reload}`（用于跳过重复取数，见下方 effect）。 */
   const fetchedKeyRef = useRef<string | null>(null);
+  /** 当前 `stats` / `gatewayTrend` 已落定到的区域（快速来回切区域时防止误跳过回填）。 */
+  const hydratedRegionRef = useRef<RegionFilter | null>(null);
   /* 三处「重试 / 刷新」出口（错误 Alert、两种空态）共用同一个 reload 触发 ⇒ 共用一个实例。 */
   const { busy: reloadBusy, run: runReload } = useRefreshAction();
   const [gatewayTrend, setGatewayTrend] = useState<GatewayTokenTrend | null>(
@@ -575,12 +577,16 @@ export default function TokenStatsPage({
     /* 已有同一 `region:reload` 的完整结果时不重取：子 Tab 之间来回切（`view` 变）不会
        反复触发全量扫描。`reload` / `region` 变了才重新取；进行中被卸载则不强记（见 finally）。 */
     const requestKey = `${region}:${reload}`;
-    if (fetchedKeyRef.current === requestKey) return;
+    /* 必须同时确认「当前 state 已落定到该区域」：切到 B（effect 把 state 置为 B 的缓存/空）
+       但 B 取数未完成时切回 A，`fetchedKeyRef` 仍是 A 的旧键；只比键会误跳过 A 的回填
+       ⇒ 页面停在 B 的空态 / 骨架屏。此时重新回填缓存并取数。 */
+    if (fetchedKeyRef.current === requestKey && hydratedRegionRef.current === region) return;
     let disposed = false;
     /* ★ 2026-11-30：切区域时**先落定该区域自己的快照**。此前无论有没有缓存都保留
        旧区域 `stats`，而页头 `ScopeChip` 已经显示新作用域 —— 加载中甚至失败时，
        图表一直以新作用域标签展示旧数据。有缓存则秒开，没有则走骨架屏。 */
     const cachedStats = statisticsCache[region];
+    hydratedRegionRef.current = region;
     setStats(cachedStats ?? null);
     setLoading(!cachedStats);
     setError(null);
