@@ -39,6 +39,7 @@ import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ChartFrame } from "@/components/usage/chart-frame";
@@ -236,25 +237,28 @@ export default function QoderUsagePage({
     );
   }
 
-  if (error) {
-    return (
-      <Alert variant="destructive">
-        <AlertTriangle />
-        <AlertTitle>{t("qoder.page.usage.loadFailed")}</AlertTitle>
-        <AlertDescription>
-          <span>{error}</span>
-          <div className="mt-2">
-            <Button size="sm" variant="outline" onClick={() => void run(() => refresh())} disabled={busy}>
-              {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
-              {t("qoder.page.usage.recheck")}
-            </Button>
-          </div>
-        </AlertDescription>
-      </Alert>
-    );
-  }
+  /* 有旧快照时保留页面内容并只在上方提示错误（stale-while-revalidate），
+     只有完全没有可渲染数据时才用整页错误替换。 */
+  const errorBanner = error ? (
+    <Alert variant="destructive">
+      <AlertTriangle />
+      <AlertTitle>{t("qoder.page.usage.loadFailed")}</AlertTitle>
+      <AlertDescription>
+        <span>{error}</span>
+        <div className="mt-2">
+          <Button size="sm" variant="outline" onClick={() => void run(() => refresh())} disabled={busy}>
+            {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
+            {t("qoder.page.usage.recheck")}
+          </Button>
+        </div>
+      </AlertDescription>
+    </Alert>
+  ) : null;
 
-  if (!data) return <Skeleton className="h-32" />;
+  if (!data) {
+    if (errorBanner) return errorBanner;
+    return <Skeleton className="h-32" />;
+  }
 
   /* ★ 两种空态**绝不混用**：目录不存在（去装客户端 / 去对话）与
      「有目录但这段时间没有记录」（去换个窗口）是两种不同的用户动作。
@@ -262,21 +266,24 @@ export default function QoderUsagePage({
      没有出口等于把用户丢在原地，2026-10-18 接回入口时补上。 */
   if (!data.source.exists) {
     return (
-      <Card className="gap-0 py-0">
-        <EmptyState
-          icon={MessagesSquare}
-          title={t("qoder.page.usage.missing.title")}
-          description={t("qoder.page.usage.missing.description", {
-            path: data.source.paths[0] ?? "~/.qoder-cn/projects",
-          })}
-          action={
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => refresh())}>
-              {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
-              {t("qoder.page.usage.recheck")}
-            </Button>
-          }
-        />
-      </Card>
+      <div className="flex min-w-0 flex-col gap-4">
+        {errorBanner}
+        <Card className="gap-0 py-0">
+          <EmptyState
+            icon={MessagesSquare}
+            title={t("qoder.page.usage.missing.title")}
+            description={t("qoder.page.usage.missing.description", {
+              path: data.source.paths[0] ?? "~/.qoder-cn/projects",
+            })}
+            action={
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => refresh())}>
+                {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
+                {t("qoder.page.usage.recheck")}
+              </Button>
+            }
+          />
+        </Card>
+      </div>
     );
   }
 
@@ -285,42 +292,46 @@ export default function QoderUsagePage({
        两种需要用户做的事不同（换窗口 vs 去用客户端），合成一句会谎报。 */
     const filteredByWindow = (data.days ?? []).length > 0;
     return (
-      <Card className="gap-0 py-0">
-        <EmptyState
-          icon={MessagesSquare}
-          title={
-            filteredByWindow
-              ? t("wbStats.usage.empty.filtered")
-              : t("qoder.page.usage.empty.title")
-          }
-          description={
-            filteredByWindow
-              ? t("wbStats.usage.empty.filteredHint")
-              : t("qoder.page.usage.empty.description")
-          }
-          action={
-            filteredByWindow ? (
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => onViewWindowChange({ kind: "preset", days: 30 })}
-              >
-                {t("wbStats.usage.empty.viewAll")}
-              </Button>
-            ) : (
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => refresh())}>
-                {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
-                {t("qoder.page.usage.recheck")}
-              </Button>
-            )
-          }
-        />
-      </Card>
+      <div className="flex min-w-0 flex-col gap-4">
+        {errorBanner}
+        <Card className="gap-0 py-0">
+          <EmptyState
+            icon={MessagesSquare}
+            title={
+              filteredByWindow
+                ? t("wbStats.usage.empty.filtered")
+                : t("qoder.page.usage.empty.title")
+            }
+            description={
+              filteredByWindow
+                ? t("wbStats.usage.empty.filteredHint")
+                : t("qoder.page.usage.empty.description")
+            }
+            action={
+              filteredByWindow ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onViewWindowChange({ kind: "preset", days: 30 })}
+                >
+                  {t("wbStats.usage.empty.viewAll")}
+                </Button>
+              ) : (
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => refresh())}>
+                  {busy ? <RefreshCw className="animate-spin" /> : <RefreshCw />}
+                  {t("qoder.page.usage.recheck")}
+                </Button>
+              )
+            }
+          />
+        </Card>
+      </div>
     );
   }
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
+      {errorBanner}
       <StatTiles tiles={tiles} />
 
       <ChartFrame
@@ -329,23 +340,33 @@ export default function QoderUsagePage({
         ariaLabel={t("qoder.page.usage.trend")}
         exportable={false}
       >
-        <BarChart data={bars} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
-          <CartesianGrid vertical={false} stroke="var(--border)" />
-          <XAxis
-            dataKey="label"
-            tickLine={false}
-            axisLine={false}
-            tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
-          />
-          <YAxis
-            tickLine={false}
-            axisLine={false}
-            width={48}
-            tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
-            tickFormatter={(value: number) => formatCredits(value)}
-          />
-          <Bar dataKey="credits" fill="var(--primary)" radius={[3, 3, 0, 0]} />
-        </BarChart>
+        <ChartContainer
+          config={{
+            credits: { label: t("qoder.page.usage.unit.credits"), color: "var(--primary)" },
+          }}
+          className="h-[200px] w-full"
+        >
+          <BarChart data={bars} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
+            <CartesianGrid vertical={false} strokeDasharray="3 3" />
+            <XAxis dataKey="label" tickLine={false} axisLine={false} tickMargin={8} minTickGap={24} />
+            <YAxis
+              tickLine={false}
+              axisLine={false}
+              width={48}
+              tickFormatter={(value) => formatCredits(Number(value))}
+            />
+            <ChartTooltip
+              cursor={{ fill: "var(--muted)", opacity: 0.4 }}
+              content={<ChartTooltipContent indicator="dot" />}
+            />
+            <Bar
+              dataKey="credits"
+              fill="var(--color-credits)"
+              radius={[3, 3, 0, 0]}
+              isAnimationActive={false}
+            />
+          </BarChart>
+        </ChartContainer>
       </ChartFrame>
 
       {/* 按模型拆分：**自有列表**（不复用 `ModelRanking` —— 它的单位写死了 Token，见文件头）。 */}

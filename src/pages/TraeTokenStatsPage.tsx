@@ -140,7 +140,11 @@ export default function TraeTokenStatsPage({
     loading,
     error,
     refresh,
-  } = useCachedResource<TraeTokenStatistics>(`trae:token-stats:${spanDays}:${tokenScope}`, load);
+  } = useCachedResource<TraeTokenStatistics>(
+    /* 「密钥」走独立日志数据源，不触发 Token 统计的全量日志扫描。 */
+    view === "keys" ? null : `trae:token-stats:${spanDays}:${tokenScope}`,
+    load,
+  );
 
   /** 重试按钮的进行中态（`loading` 只在无值时 true，点重试那一刻它恒为 false）。 */
   const { busy, run } = useRefreshAction();
@@ -189,24 +193,24 @@ export default function TraeTokenStatsPage({
     );
   }
 
+  const errorAlert = error ? (
+    <Alert variant="destructive">
+      <AlertTriangle />
+      <AlertTitle>{t("trae.stats.token.loadFailed")}</AlertTitle>
+      <AlertDescription className="flex flex-col gap-3">
+        <span>{error}</span>
+        <div>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void run(() => refresh())}>
+            {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+            {t("trae.stats.token.retry")}
+          </Button>
+        </div>
+      </AlertDescription>
+    </Alert>
+  ) : null;
+
   if (error && !stats) {
-    return (
-      <div className="min-w-0">
-        <Alert variant="destructive">
-          <AlertTriangle />
-          <AlertTitle>{t("trae.stats.token.loadFailed")}</AlertTitle>
-          <AlertDescription className="flex flex-col gap-3">
-            <span>{error}</span>
-            <div>
-              <Button variant="outline" size="sm" disabled={busy} onClick={() => void run(() => refresh())}>
-                {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-                {t("trae.stats.token.retry")}
-              </Button>
-            </div>
-          </AlertDescription>
-        </Alert>
-      </div>
-    );
+    return <div className="min-w-0">{errorAlert}</div>;
   }
 
   const summary = stats?.summary;
@@ -224,6 +228,7 @@ export default function TraeTokenStatsPage({
 
   return (
     <div className="min-w-0 space-y-6">
+      {errorAlert}
       {/* 数据源边界：不写清楚，用户会把「数字小」当成 bug。**必须保留**（提示条，非内容块）。 */}
       <Alert>
         <Info />

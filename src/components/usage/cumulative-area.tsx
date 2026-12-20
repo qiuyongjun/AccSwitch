@@ -44,6 +44,8 @@ export function CumulativeArea({ points }: { points: AreaPoint[] }) {
           stroke="var(--primary)"
           strokeWidth={2}
           fill="url(#cumulative-fill)"
+          /* 单日窗口只有一个点，显式画圆点避免只余坐标轴。 */
+          dot={points.length === 1 ? { r: 3, strokeWidth: 0, fill: "var(--primary)" } : false}
           isAnimationActive={false}
         />
       </AreaChart>
