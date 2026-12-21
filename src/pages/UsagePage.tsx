@@ -22,7 +22,8 @@
  * - **WorkBuddy**：五个视图（趋势 / 模型 / 会话 / 密钥 / 积分）；
  * - **Trae**：Token 统计数据源形状不同、且**没有会话副本能力** ⇒
  *   **不渲染缺数据源的 Tab**（不画空壳）：趋势 / 模型 / 密钥 / 积分；
- * - **Qoder**：单位是 credits，模型 / 会话无数据源 ⇒ 趋势 / 密钥 / 积分。
+ * - **Qoder**：单位是 credits；「模型」数据已有（后端逐日 `byModel`，趋势页已含
+ *   按模型拆分，只是未单开 Tab），「会话」视图缺数据源（会话记录没有账号 uid）⇒ 趋势 / 密钥 / 积分。
  *
  * ⚠️ 上表只是**当前快照**，真值在 `PLATFORM_TABS`（平台 → Tab）与
  * `USAGE_PAGES`（平台 → 子页面）。两张表不一致时，门禁
@@ -106,7 +107,9 @@ const PLATFORM_TABS: Record<Product, UsageTab[]> = {
   workbuddy: ["trend", "models", "sessions", "keys", "credits"],
   trae: ["trend", "models", "keys", "credits"],
   /* ⚠️ Qoder 的「趋势」与「密钥」早就有数据源；「积分」在 #111 落地后有了
-     余额快照（`qoder_credits`）⇒ 现在开三项。模型 / 会话仍缺数据源，不画空壳。 */
+     余额快照（`qoder_credits`）⇒ 现在开三项。「模型」数据已有（后端逐日
+     `byModel`，趋势页已含按模型拆分），只是未单开 Tab；「会话」视图缺数据源
+     （会话记录没有账号 uid，反查不到人），不画空壳。 */
   qoder: ["trend", "keys", "credits"],
 };
 
