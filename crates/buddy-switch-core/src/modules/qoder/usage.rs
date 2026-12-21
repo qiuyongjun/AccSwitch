@@ -47,12 +47,20 @@
 //! - **目录不存在不是错误**：客户端没被使用过时 `projects/` 目录并不存在，
 //!   此时返回空序列，并在 `source` 里如实标注（`exists:false`）。
 //!
+//! ## 模型 key → 展示名
+//!
+//! 会话文件里 `message.model` 存的是**内部 key**（如 `dfmodel`），不是用户认得的模型名。
+//! 官方客户端按本机缓存的动态文案 [`paths::cli_dynamic_texts_file`] 翻译展示名
+//! （`locales.*["modelSelector.item.<key>"]`，如 `dfmodel` → `DeepSeek-Flash`）。
+//! 本模块沿用同一张表：缓存优先（官方上新/改名自动跟随），缺失时用内置快照兜底，
+//! 仍查不到则**原样保留 key**（不隐藏、不捏造）；`parse_line` 保持纯解析、不参与翻译。
+//!
 //! ## 只读边界
 //!
 //! 本模块**只读**客户端目录（`~/.qoder-cn/projects` / `~/.qoder/projects`），
 //! 绝不写入、绝不删除客户端任何文件。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -72,7 +80,7 @@ pub struct UsageDay {
     pub credits: f64,
     /// 当日请求数（= 当日带数值 credits 的行数）。
     pub requests: u64,
-    /// 模型 → credits（按 credits 降序；同值按模型名升序，保证确定性）。
+    /// 模型（展示名；查不到时保留原 key）→ credits（按 credits 降序；同值按模型名升序，保证确定性）。
     pub by_model: Vec<(String, f64)>,
 }
 
@@ -83,7 +91,8 @@ pub struct UsageEvent {
     pub date: String,
     /// 该行的 credits（已确认是有限数值）。
     pub credits: f64,
-    /// 模型名；行里缺失时回落为 [`UNKNOWN_MODEL`]。
+    /// 模型名：`parse_line` 原样保留会话里的 key（如 `dfmodel`）；
+    /// `scan_for` 在聚合前按官方动态文案翻成展示名（查不到时保留原 key）。
     pub model: String,
     /// 会话 id；行里缺失时为空串。
     pub session_id: String,
@@ -91,6 +100,56 @@ pub struct UsageEvent {
 
 /// 模型名缺失时的回落标签（不凭空捏造模型名）。
 pub const UNKNOWN_MODEL: &str = "unknown";
+
+/// 官方动态文案里模型展示名的键前缀（`locales.*["modelSelector.item.<key>"]`）。
+const MODEL_NAME_PREFIX: &str = "modelSelector.item.";
+
+/// 模型 key → 展示名的内置兜底快照。
+///
+/// 2026-12-21 取自真机 `~/.qoder-cn/.auth/dynamic-texts.json` 的 `en` 文案
+/// （与网关清单 `display_name` 同口径：`dfmodel` ⇒ `DeepSeek-Flash`、
+/// `gm51model` ⇒ `GLM-5.2`、`q37fmodel` ⇒ `Qwen3.7-Flash`）。
+/// 优先读客户端缓存（官方上新/改名会自动更新）；这里只保证缓存缺失时已知 key 仍可读。
+const BUILTIN_MODEL_DISPLAY_NAMES: [(&str, &str); 38] = [
+    ("auto", "Auto"),
+    ("cmodel", "Cantus"),
+    ("dashscope_qmodel", "Qwen3.7-Plus"),
+    ("dashscope_qwen3_coder", "Qwen3-Coder-Plus"),
+    ("dashscope_qwen_max_latest", "Qwen3-Max"),
+    ("dfmodel", "DeepSeek-Flash"),
+    ("dmodel", "DeepSeek-V4-Pro"),
+    ("efficient", "Efficient"),
+    ("experts-auto", "Auto"),
+    ("experts-ultimate", "Ultimate"),
+    ("fast", "Fast"),
+    ("gfmodel", "GLM-5.3-Flash"),
+    ("gm51model", "GLM-5.2"),
+    ("gmodel", "GLM-5.3"),
+    ("gmodel_latest", "GLM-5.4"),
+    ("hmodel", "HungerG"),
+    ("jmodel", "Step-5"),
+    ("kmodel", "Kimi-K2.8-Preview"),
+    ("kmodel_latest", "Kimi-K3.1-Pro"),
+    ("lite", "Lite"),
+    ("mmodel", "MiniMax-M3.1-Flash"),
+    ("mmodel_latest", "MiniMax-M4"),
+    ("performance", "Performance"),
+    ("q35model", "Qwen3.5-Plus"),
+    ("q35model_preview", "Qwen3.7-Max-DogFooding"),
+    ("q36fmodel", "Qwen3.6-Flash"),
+    ("q37fmodel", "Qwen3.7-Flash"),
+    ("qfmodel", "Qwen3.8-Flash"),
+    ("qmodel", "Qwen3.7-Plus"),
+    ("qmodel_38max", "Qwen3.8-Max"),
+    ("qmodel_38o", "Qwen3.8-Omni-Flash"),
+    ("qmodel_latest", "Qwen4-Max"),
+    ("qmodel_latest_preview", "Qwen4-Max-Preview"),
+    ("qmodel_preview", "Qwen3.8-Max-Preview"),
+    ("quest-auto", "Auto"),
+    ("quest-ultimate", "Ultimate"),
+    ("ultimate", "Ultimate"),
+    ("xmodel", "MiMo-V2.6-Pro"),
+];
 
 /// `source.kind` 的固定值：数据来自客户端本地会话文件。
 pub const SOURCE_KIND: &str = "client-sessions";
@@ -288,6 +347,63 @@ fn read_events_from_file(path: &Path, out: &mut Vec<UsageEvent>) {
     }
 }
 
+/// 内置快照 → 名字表（客户端缓存会覆盖它）。
+fn builtin_model_display_names() -> HashMap<String, String> {
+    BUILTIN_MODEL_DISPLAY_NAMES
+        .iter()
+        .map(|(key, name)| ((*key).to_string(), (*name).to_string()))
+        .collect()
+}
+
+/// 从官方动态文案 JSON 抽出 `modelSelector.item.<key>` → 展示名。
+///
+/// 只认不带子后缀的键（`modelSelector.item.lite.description` 不是模型名）；
+/// 先读 `en` 再读 `zh-CN`（英文名与网关清单 `display_name` 同口径，中文只补缺）。
+fn parse_model_display_names(payload: &Value) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let Some(locales) = payload.get("locales").and_then(Value::as_object) else {
+        return names;
+    };
+    for locale in ["en", "zh-CN"] {
+        let Some(entries) = locales.get(locale).and_then(Value::as_object) else {
+            continue;
+        };
+        for (key, value) in entries {
+            let Some(model_key) = key.strip_prefix(MODEL_NAME_PREFIX) else {
+                continue;
+            };
+            if model_key.is_empty() || model_key.contains('.') {
+                continue;
+            }
+            let Some(display) = value.as_str().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            names
+                .entry(model_key.to_string())
+                .or_insert_with(|| display.to_string());
+        }
+    }
+    names
+}
+
+/// 读客户端本机缓存的动态文案（读不到 / 坏 JSON 都当空表，不报错）。
+fn load_client_model_display_names(region: QoderRegion) -> HashMap<String, String> {
+    let Ok(raw) = std::fs::read_to_string(paths::cli_dynamic_texts_file(region)) else {
+        return HashMap::new();
+    };
+    let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
+        return HashMap::new();
+    };
+    parse_model_display_names(&payload)
+}
+
+/// 本区域的模型展示名表：内置快照打底，客户端缓存覆盖（官方更新优先）。
+fn model_display_names(region: QoderRegion) -> HashMap<String, String> {
+    let mut names = builtin_model_display_names();
+    names.extend(load_client_model_display_names(region));
+    names
+}
+
 /// 扫描某区域的本地会话文件。
 fn scan_for(region: QoderRegion) -> Scan {
     let projects_dir = paths::cli_home_dir(region).join("projects");
@@ -298,6 +414,13 @@ fn scan_for(region: QoderRegion) -> Scan {
     let mut events = Vec::new();
     for file in &files {
         read_events_from_file(file, &mut events);
+    }
+    // 会话里的模型是内部 key（`dfmodel` 等）⇒ 聚合前统一翻成展示名，逐日与跨天同口径。
+    let names = model_display_names(region);
+    for event in &mut events {
+        if let Some(display) = names.get(&event.model) {
+            event.model = display.clone();
+        }
     }
     Scan {
         events,
@@ -792,5 +915,126 @@ mod tests {
         assert_eq!(view["totals"]["requests"], json!(0));
         // source 仍如实反映扫到的文件数（不是 0 —— 文件确实在）。
         assert_eq!(view["source"]["sessions"], json!(1));
+    }
+
+    // -- 模型展示名 ---------------------------------------------------------
+
+    /// 动态文案解析：只认 `modelSelector.item.<key>` 且不带子后缀，`en` 优先、`zh-CN` 补缺。
+    ///
+    /// 反例（改坏会红）：
+    /// - 去掉 `contains('.')` 过滤 ⇒ `lite.description` 会被当成模型名混进表；
+    /// - 把 `or_insert` 改成 `insert` ⇒ `zh-CN` 覆盖 `en`，`efficient` 变成「经济」。
+    #[test]
+    fn parse_model_display_names_extracts_model_keys() {
+        let payload = json!({
+            "locales": {
+                "en": {
+                    "modelSelector.item.dfmodel": "DeepSeek-Flash",
+                    "modelSelector.item.efficient": "Efficient",
+                    "modelSelector.item.lite.description": "不是模型名",
+                    "modelSelector.item.empty": "",
+                    "modelSelector.item.nonstring": 42,
+                    "other.key": "忽略",
+                },
+                "zh-CN": {
+                    "modelSelector.item.dfmodel": "中文名不应覆盖",
+                    "modelSelector.item.efficient": "经济",
+                    "modelSelector.item.cmodel": "Cantus",
+                },
+            },
+        });
+        let names = parse_model_display_names(&payload);
+        assert_eq!(
+            names.get("dfmodel").map(String::as_str),
+            Some("DeepSeek-Flash")
+        );
+        assert_eq!(
+            names.get("efficient").map(String::as_str),
+            Some("Efficient"),
+            "en 必须优先"
+        );
+        assert_eq!(
+            names.get("cmodel").map(String::as_str),
+            Some("Cantus"),
+            "zh-CN 只补 en 缺失的键"
+        );
+        assert!(!names.contains_key("lite.description"));
+        assert!(!names.contains_key("empty"));
+        assert!(!names.contains_key("nonstring"));
+        // locales 缺失 / 坏形状不 panic，返回空表。
+        assert!(parse_model_display_names(&json!({})).is_empty());
+        assert!(parse_model_display_names(&json!({ "locales": [] })).is_empty());
+    }
+
+    /// 扫描时把会话里的内部 key 翻成展示名；客户端缓存优先于内置快照，未收录 key 原样保留。
+    ///
+    /// 反例（改坏会红）：
+    /// - 去掉 `scan_for` 里的翻译循环 ⇒ `byModel[1].model` 仍是 `dfmodel`；
+    /// - 把缓存合并顺序写反（内置覆盖客户端）⇒ 仍显示内置的 `DeepSeek-Flash` 而非缓存值。
+    #[test]
+    fn scan_resolves_model_keys_to_display_names() {
+        let (_guard, root) = isolated_home("model-names");
+        let stamp = Local::now().to_rfc3339();
+        write_cn_session(
+            &root,
+            "proj-a",
+            "sess-1",
+            &[
+                assistant_line(&stamp, Some(1.0), "dfmodel", "sess-1"),
+                assistant_line(&stamp, Some(2.0), "custom-model", "sess-1"),
+            ],
+        );
+        let auth_dir = root.join(".qoder-cn").join(".auth");
+        std::fs::create_dir_all(&auth_dir).expect("建 .auth 目录");
+        std::fs::write(
+            auth_dir.join("dynamic-texts.json"),
+            json!({
+                "locales": {
+                    "en": { "modelSelector.item.dfmodel": "DeepSeek-Flash-Client" },
+                },
+            })
+            .to_string(),
+        )
+        .expect("写动态文案缓存");
+
+        let view = usage_view_for(QoderRegion::Cn, None);
+        let by_model = view["byModel"].as_array().unwrap();
+        assert_eq!(by_model.len(), 2);
+        assert_eq!(
+            by_model[0]["model"],
+            json!("custom-model"),
+            "未收录 key 必须原样保留（不捏造名字）"
+        );
+        assert_eq!(by_model[0]["credits"], json!(2.0));
+        assert_eq!(by_model[1]["model"], json!("DeepSeek-Flash-Client"));
+        assert_eq!(by_model[1]["credits"], json!(1.0));
+        // 逐日 byModel 与跨天 byModel 用同一套展示名（前端按名字合并）。
+        let day_models: Vec<&str> = view["days"][0]["byModel"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["model"].as_str().unwrap())
+            .collect();
+        assert_eq!(day_models, vec!["custom-model", "DeepSeek-Flash-Client"]);
+    }
+
+    /// 客户端动态文案缺失时仍用内置快照翻译已知 key（`dfmodel` ⇒ `DeepSeek-Flash`）。
+    ///
+    /// 反例（改坏会红）：删掉内置快照兜底 ⇒ 没有 `.auth/dynamic-texts.json` 时名字退回 `dfmodel`。
+    #[test]
+    fn scan_falls_back_to_builtin_names_without_client_cache() {
+        let (_guard, root) = isolated_home("model-names-builtin");
+        let stamp = Local::now().to_rfc3339();
+        write_cn_session(
+            &root,
+            "proj-a",
+            "sess-1",
+            &[assistant_line(&stamp, Some(1.0), "dfmodel", "sess-1")],
+        );
+
+        let days = scan_days_for(QoderRegion::Cn, None);
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].by_model.len(), 1);
+        assert_eq!(days[0].by_model[0].0, "DeepSeek-Flash");
     }
 }

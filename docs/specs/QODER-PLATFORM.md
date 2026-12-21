@@ -260,6 +260,20 @@ macOS 上永远查不到钥匙串条目 ⇒ 解密失败 ⇒ 「桌面端检测�
 ⇒ 与本仓「**授权页两轴**（域按区域 / 钥匙按产品线）」同源：Key 出口与模型区域
 不匹配时必须给**通俗 400**，不能把上游的晦涩拒流原样透出去。
 
+### 5.1 会话文件里的模型 key → 展示名（2026-12-21）
+
+本地会话文件（`projects/**/*.jsonl`）的 `message.model` 存的是**内部 key**
+（如 `dfmodel`），不是用户认得的模型名；用量页「按模型拆分」直接展示 key 是缺陷。
+
+- **展示名来源**：官方客户端本机缓存的动态文案 `<cli_home>/.auth/dynamic-texts.json`
+  里的 `modelSelector.item.<key>`（`en` 优先，与网关清单 `display_name` 同口径；
+  `zh-CN` 只补缺；带子后缀的键如 `modelSelector.item.lite.description` 不算模型名）。
+- **读取失败 / 未收录**：先用内置快照兜底（2026-12-21 取自真机动态文案）；仍无则
+  **原样保留 key**（不隐藏、不捏造）。
+- **落点**：`qoder::usage` 的 `scan_for` 在聚合前统一翻译 ⇒ `byModel` 与逐日 `byModel`
+  同一套名字；`parse_line` 仍保留原始 key（纯解析、可单测）。
+- **例**：`dfmodel` → `DeepSeek-Flash`、`dmodel` → `DeepSeek-V4-Pro`、`gm51model` → `GLM-5.2`。
+
 ---
 
 ## 6. 设备指纹

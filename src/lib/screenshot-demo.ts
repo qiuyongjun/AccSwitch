@@ -1607,8 +1607,8 @@ function demoQoderPrograms(scope: string): unknown {
  */
 function demoQoderUsage(scope: string): unknown {
   const global = scope.endsWith("global");
-  const model = global ? "ultimate" : "dfmodel";
-  const model2 = global ? "performance" : "gm51model";
+  const model = global ? "Ultimate" : "DeepSeek-Flash";
+  const model2 = global ? "Performance" : "GLM-5.2";
   /* 固定偏移（不用随机）：演示截图要可复现，随机数会让同一份数据每次截图都不一样。 */
   const rows: Array<[number, number, number]> = [
     [6, 12.4, 9],

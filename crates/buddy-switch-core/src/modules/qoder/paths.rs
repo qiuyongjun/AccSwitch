@@ -144,6 +144,16 @@ pub fn cli_models_cache_dir(region: QoderRegion, uid: &str) -> PathBuf {
     cli_home_dir(region).join(".models").join(uid)
 }
 
+/// 官方客户端缓存的动态文案：`<cli_home>/.auth/dynamic-texts.json`。
+///
+/// `locales.*["modelSelector.item.<key>"]` 是模型 key → 展示名的官方映射
+/// （会话文件里只存内部 key，如 `dfmodel`）。
+pub fn cli_dynamic_texts_file(region: QoderRegion) -> PathBuf {
+    cli_home_dir(region)
+        .join(".auth")
+        .join("dynamic-texts.json")
+}
+
 /// 桌面 App 的 userData 目录：`%APPDATA%\com.qoder[cn].app.stable`。
 pub fn desktop_app_dir(region: QoderRegion) -> PathBuf {
     roaming_dir().join(realm_spec(region).desktop_app_dir)
@@ -247,5 +257,13 @@ mod tests {
         // 模型缓存目录含 uid 一层。
         assert!(cli_models_cache_dir(QoderRegion::Cn, "u-123")
             .ends_with(std::path::Path::new(".models").join("u-123")));
+
+        // 动态文案缓存与凭据同目录，按区域隔离。
+        assert!(cli_dynamic_texts_file(QoderRegion::Cn)
+            .ends_with(std::path::Path::new(".auth").join("dynamic-texts.json")));
+        assert_ne!(
+            cli_dynamic_texts_file(QoderRegion::Cn),
+            cli_dynamic_texts_file(QoderRegion::Global)
+        );
     }
 }
