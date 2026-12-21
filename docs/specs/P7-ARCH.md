@@ -87,8 +87,9 @@
 ```rust
 /// 凭据相关键：**唯一来源**，导出剥离与验收搜索共用同一集合。
 /// ⚠️ 必须用账号库的**真实键**（snake_case）—— 用 camelCase 会让断言**恒真**（假阴性）。
-/// ⚠️ **6 个键**（含 Trae 的 `jwt`）：实现比初版设计多一个 `jwt`，**以实现为准**
-///    （Trae 账号凭据键是 `jwt`，`trae-types.ts`；漏了它 ⇒ 换机备份泄露即可盗号）。
+/// ⚠️ **10 个键**（含 Trae 的 `jwt` 与旧版网关 `apiKey`、Qoder 的 `personal_token`）——
+///    以实现为准（`backup.rs::CREDENTIAL_KEYS`）。漏掉任一真实键 ⇒ 对应凭据原样进
+///    「不含凭据」导出的文件。
 pub const CREDENTIAL_KEYS: &[&str] = &[
     "access_token",   // 账号库真实键（snake_case）
     "refresh_token",  // 账号库真实键（snake_case）
@@ -96,6 +97,10 @@ pub const CREDENTIAL_KEYS: &[&str] = &[
     "refreshToken",   // 保险
     "$wbEncrypted",   // 加密信封标记（信封本身也是凭据载体）
     "jwt",            // Trae 账号真实凭据键（Trae 侧凭据载体）
+    "personal_token", // Qoder 账号真实凭据键（长期 PAT）
+    "personalToken",  // 保险：Qoder 导出文件的 camelCase 写法
+    "apiKey",         // Trae 设置 `trae/settings.json` 的旧版网关 Bearer Token
+    "api_key",        // 保险：snake_case 写法
 ];
 ```
 
@@ -231,8 +236,10 @@ pub fn merge_import_record(
 
 `CREDENTIAL_KEYS` 除 WorkBuddy（`access_token` / `refresh_token` / `$wbEncrypted`）与
 Trae（`jwt`）外，还必须含 **Qoder 的 `personal_token` / `personalToken`**（`pt-` 前缀
-长期令牌，见 `docs/specs/QODER-PLATFORM.md`）。判据是「导出剥离」与「验收搜索」共用同一
-常量 —— 漏一个键，既会让 PAT 原样进文件，也会让那条断言变成**看起来是绿的假阴性**。
+长期令牌，见 `docs/specs/QODER-PLATFORM.md`）以及 **Trae 模块设置里的旧版网关
+`apiKey`**（`trae/settings.json`，`TraeSettings::api_key` 兼容保留；它随 `config` 分区
+导出，见 `docs/specs/trae-parity-design.md`）。判据是「导出剥离」与「验收搜索」共用同一
+常量 —— 漏一个键，既会让凭据原样进文件，也会让那条断言变成**看起来是绿的假阴性**。
 
 #### 1.8.4 Trae 账号分区是**容器**，绑定必须随快照一起还原（2026-12-05 安全审计 P1）
 Trae 的 `scopes["trae-*"].accounts` **不是裸数组**，而是：
@@ -370,7 +377,8 @@ pub const SUPPORTED_FORMAT_VERSION: u32 = 1;
 
 /// ★ 凭据键唯一来源：导出剥离与验收搜索**共用**（真实键是 snake_case，见 §1.3）。
 pub const CREDENTIAL_KEYS: &[&str] = &[
-    "access_token", "refresh_token", "accessToken", "refreshToken", "$wbEncrypted", "jwt",
+    "access_token", "refresh_token", "accessToken", "refreshToken", "$wbEncrypted",
+    "jwt", "personal_token", "personalToken", "api_key", "apiKey",
 ];
 
 /// 导出勾选：每个 scope 的每个分区（三态）。
@@ -746,8 +754,9 @@ sequenceDiagram
 
 > 每条给出「原问题 → ✅ 决策 → 理由」。**正文已同步**（同步清单见 §7.1）。
 
-1. **★ 验收判据的键集** → ✅ **改成 `CREDENTIAL_KEYS`**（含 `access_token` / `refresh_token` / `accessToken` / `refreshToken` / `$wbEncrypted` / **`jwt`** —— **共 6 个**），**导出剥离与验收搜索共用同一常量**。
-   ⚠️ **更正（P7 T04 独立验证发现）**：初版设计此处只列 **5 个键**，**漏了 Trae 的 `jwt`**；实际实现 `backup.rs::CREDENTIAL_KEYS` 是 **6 个键**（含 `jwt`）。**以实现为准** —— Trae 账号凭据键就是 `jwt`，判据漏它 ⇒ Trae 换机备份的 `jwt` 泄露测不出。
+1. **★ 验收判据的键集** → ✅ **改成 `CREDENTIAL_KEYS`**（含 `access_token` / `refresh_token` / `accessToken` / `refreshToken` / `$wbEncrypted` / **`jwt`**），**导出剥离与验收搜索共用同一常量**。
+   ⚠️ **更正（P7 T04 独立验证发现）**：初版设计此处只列 **5 个键**，**漏了 Trae 的 `jwt`**；实际实现 `backup.rs::CREDENTIAL_KEYS` 当时是 **6 个键**（含 `jwt`）。**以实现为准** —— Trae 账号凭据键就是 `jwt`，判据漏它 ⇒ Trae 换机备份的 `jwt` 泄露测不出。
+   ⚠️ **后续扩充**：实现又补入 Qoder 的 `personal_token` / `personalToken` 与 Trae 旧版网关 `apiKey` / `api_key`。**当前键集以实现为准**（`backup.rs::CREDENTIAL_KEYS`，**共 10 个键**，见 §1.3）。
    理由：现判据写 `accessToken`（camelCase），而账号库真实键是 `access_token`（snake_case）⇒ 搜 camelCase **恒 0 命中** ⇒ **即便 token 明文躺在文件里也测不出** ⇒ 这条安全红线**目前是「假断言」**。**最可怕的是它看起来是绿的**——没人会去怀疑一条「通过了」的安全断言。
    ⚠️ **T04 的双向变异验证必须做**：① 让导出漏剥 ⇒ 断言**必须红**；② **把搜索键换回 camelCase ⇒ 证明旧判据抓不到**（②是在**证明原判据无效**，不只是「新判据有效」）。
 

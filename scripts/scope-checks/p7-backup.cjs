@@ -344,8 +344,27 @@ check("★ P7 凭据红线（可证伪）：CREDENTIAL_KEYS 用真实键、剥�
      变异②：把搜索键改成只有 camelCase（丢掉 snake_case）⇒ 本条变红（旧判据的假阴性）。 */
   const code = readCode(BACKUP_RS);
   // 键集必须含**真实** snake_case 键（用 camelCase 会让断言恒真）。
-  for (const key of ["access_token", "refresh_token", "accessToken", "refreshToken", "$wbEncrypted", "jwt"]) {
-    if (!code.includes(`"${key}"`)) {
+  // ⚠️ 只在 `CREDENTIAL_KEYS` 常量定义段内查：整文件 includes 会被同文件测试里的
+  //    同名字面量满足（从常量删键仍是绿 —— 假绿）。
+  const keysMatch = /pub const CREDENTIAL_KEYS:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/.exec(code);
+  if (!keysMatch) {
+    throw new Error("找不到 CREDENTIAL_KEYS 常量定义");
+  }
+  const keyBlock = keysMatch[1];
+  const requiredKeys = [
+    "access_token",
+    "refresh_token",
+    "accessToken",
+    "refreshToken",
+    "$wbEncrypted",
+    "jwt",
+    "personal_token",
+    "personalToken",
+    "api_key",
+    "apiKey",
+  ];
+  for (const key of requiredKeys) {
+    if (!keyBlock.includes(`"${key}"`)) {
       throw new Error(`CREDENTIAL_KEYS 缺真实键 ${key}（缺它则断言漏检）`);
     }
   }
@@ -366,7 +385,7 @@ check("★ P7 凭据红线（可证伪）：CREDENTIAL_KEYS 用真实键、剥�
   if (!/save_accounts_for[\s\S]{0,1500}contains_credential_key/.test(code)) {
     throw new Error("导出测试未种入凭据 —— 「搜不到凭据键」会恒真（假断言）");
   }
-  return "6 真实键 · 剥离/搜索共用常量 · 导出测试真种入凭据";
+  return `${requiredKeys.length} 真实键（含 jwt / personal_token / apiKey）· 剥离/搜索共用常量 · 导出测试真种入凭据`;
 });
 
 check("★ P7 导入幂等：默认保留本地（KeepLocal）· 账号级仍 (Overwrite, Require)", () => {

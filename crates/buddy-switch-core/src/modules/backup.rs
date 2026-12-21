@@ -86,6 +86,8 @@ pub const SUPPORTED_FORMAT_VERSION: u32 = 1;
 /// | `jwt` | Trae 账号库 | Trae 的凭据是 `Cloud-IDE-JWT`，键名 `jwt` |
 /// | `personal_token` | Qoder 账号库（snake_case） | PAT（`pt-` 前缀长期令牌，可用作兜底） |
 /// | `personalToken` | Qoder 导出文件（camelCase） | 同上，保险：防误抄进来 |
+/// | `apiKey` | Trae 模块设置 `trae/settings.json`（camelCase） | 旧版 API 网关 Bearer Token（兼容保留在 `TraeSettings::api_key`） |
+/// | `api_key` | 保险（防误抄 snake_case 写法） | 同上 |
 ///
 /// ⚠️ **`jwt` 是必须的**：全局备份遍历 `SCOPES`，Trae 作用域的账号记录里凭据就是
 /// `jwt`。若只收设计文档列出的 5 个键，Trae 的 JWT 会**原样进文件**（真实泄露）。
@@ -95,6 +97,11 @@ pub const SUPPORTED_FORMAT_VERSION: u32 = 1;
 /// **长期有效**的令牌（`docs/specs/QODER-PLATFORM.md`），它既不是 `access_token` 也不是
 /// `refresh_token`。此前键集漏了它 ⇒「不含凭据」导出的文件里 PAT **原样可读**，
 /// 而断言 `contains_credential_key` 也搜不到 ⇒ 一条看起来是绿的假断言。
+///
+/// ⚠️ **`apiKey` 同理（2026-12-21）**：Trae 的 `config` 分区导出 `trae/settings.json`，
+/// 其中 `apiKey` 是旧版 API 网关 Bearer Token（`TraeSettings::api_key` 兼容保留，
+/// 旧用户的键库缺失时仍会回落到它）。此前键集漏了它 ⇒ 关闭「包含登录凭据」导出时，
+/// 非空的旧 `apiKey` 仍会随 `config` 分区明文落盘。
 pub const CREDENTIAL_KEYS: &[&str] = &[
     "access_token",
     "refresh_token",
@@ -104,6 +111,8 @@ pub const CREDENTIAL_KEYS: &[&str] = &[
     "jwt",
     "personal_token",
     "personalToken",
+    "api_key",
+    "apiKey",
 ];
 
 /// 导出勾选：每个 scope 的每个分区（三态），外加是否含凭据。
@@ -1303,6 +1312,12 @@ mod tests {
                 "personal_token": "pt-PLAIN-PAT",
                 "meta": { "personalToken": "pt-NESTED-PAT" },
             }],
+            // Trae 模块设置（`config` 分区）：旧版网关 Bearer Token 兼容保留为 `apiKey`。
+            "traeSettings": {
+                "proxyPort": 57892,
+                "apiKey": "sk-trae-LEGACY-PLAIN",
+                "nested": { "api_key": "sk-trae-LEGACY-SNAKE" },
+            },
         });
         strip_credentials(&mut value, false);
         let text = serde_json::to_string(&value).unwrap();
@@ -1317,6 +1332,7 @@ mod tests {
         assert_eq!(value["accounts"][0]["createdAt"], json!(1));
         assert_eq!(value["trae"][0]["uid"], json!("t1"));
         assert_eq!(value["qoder"][0]["uid"], json!("q1"));
+        assert_eq!(value["traeSettings"]["proxyPort"], json!(57892));
         // 信封整体剥离 ⇒ nickname 为 null，密文不再出现。
         assert_eq!(value["accounts"][0]["nickname"], Value::Null);
         assert!(
@@ -1328,6 +1344,10 @@ mod tests {
         assert!(
             !text.contains("PLAIN-PAT") && !text.contains("NESTED-PAT"),
             "Qoder PAT（长期令牌）不得残留：{text}"
+        );
+        assert!(
+            !text.contains("LEGACY-PLAIN") && !text.contains("LEGACY-SNAKE"),
+            "Trae 旧版 apiKey 不得残留：{text}"
         );
     }
 
@@ -1535,6 +1555,19 @@ mod tests {
             &[account_with_credentials()],
         )
         .expect("seed accounts");
+        // 种入 Trae 模块设置里的旧版网关 apiKey（`config` 分区会导出该文件）。
+        // `proxyPort` 用非默认值：阳性对照要证明种入的 settings 真被读取，而不是默认值凑数。
+        let trae_settings = crate::modules::trae::paths::settings_file();
+        std::fs::create_dir_all(trae_settings.parent().unwrap()).expect("create trae dir");
+        std::fs::write(
+            &trae_settings,
+            serde_json::json!({
+                "proxyPort": 59999,
+                "apiKey": "sk-trae-LEGACY-EXPORT-LEAK",
+            })
+            .to_string(),
+        )
+        .expect("seed trae settings");
 
         let envelope = export_backup(&BackupSelection::default()).expect("导出应成功");
         let text = serde_json::to_string(&envelope).unwrap();
@@ -1545,8 +1578,16 @@ mod tests {
             "账号 uid 应出现在导出里，否则本条断言恒真（假阴性）：{text}"
         );
         assert!(
+            text.contains("\"proxyPort\":59999"),
+            "种入的 Trae 设置应出现在导出里（阳性对照，证明种入文件真被读取）：{text}"
+        );
+        assert!(
             !text.contains("SECRET-ENVELOPE"),
             "信封密文不得残留：{text}"
+        );
+        assert!(
+            !text.contains("LEGACY-EXPORT-LEAK"),
+            "Trae 旧版 apiKey 明文不得残留：{text}"
         );
 
         // ★★ 红线：搜真实键集 ⇒ 0 命中。
