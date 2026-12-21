@@ -1462,9 +1462,15 @@ fn is_forever_expiry(value: i64) -> bool {
 
 /// 解析额度响应。
 ///
-/// **退化守卫**（与官方客户端的判断一致，保守放行）：两个 quota 键都缺失，
-/// 或 `isQuotaExceeded=true` 且 remain 与 size 合计全 0（「从没有过额度」）⇒ `Err`
-/// —— **拒绝把解析不了的响应写成 0 余额**（0 是谎报，报错是诚实）。
+/// **退化守卫**：两个 quota 键都缺失，或给出的桶里**没有任何可解析的数值字段**
+/// （`remaining` / `used` / `total` 全缺或非数字）⇒ `Err` —— **拒绝把解析不了的响应
+/// 写成 0 余额**（0 是谎报，报错是诚实）。
+///
+/// ⚠️ `isQuotaExceeded=true` 且显式全 0 的桶是**合法读数**，不是退化：套餐没有配额 /
+/// 用完时上游会回 `userQuota: {remaining:0, used:0, total:0}`（2026-12-21 真机实测，
+/// 个人版账号）。旧守卫把「exceeded 且全 0」一律拒绝 ⇒ 该账号每次刷新都落 `ok:false`
+/// （一键刷新恒报「部分数据未更新」、卡片退回旧缓存）。「有没有数值」与「数值是不是 0」
+/// 必须分开判。
 pub fn parse_quota(payload: &Value) -> Result<QuotaView, String> {
     let user_quota = payload.get("userQuota").and_then(Value::as_object);
     let add_on_quota = payload.get("addOnQuota").and_then(Value::as_object);
@@ -1474,16 +1480,26 @@ pub fn parse_quota(payload: &Value) -> Result<QuotaView, String> {
     // ⚠️ 走 [`as_num`]（同时接受浮点）—— 实测上游给的就是 `99.0 / 100.0 / 1.0`，
     //    用 `as_i64` 会把一份**有余额**的额度解析成 `0 / 0 / 0`（谎报「已用完」）。
     let num = |source: Option<&Map<String, Value>>, key: &str| {
-        source
-            .and_then(|object| object.get(key))
-            .and_then(as_num)
-            .unwrap_or(0)
+        source.and_then(|object| object.get(key)).and_then(as_num)
     };
+    /* 退化守卫只看「有没有可解析的数值」：桶存在但没有任何数字（空对象 / 只有单位名）
+    ⇒ 解析不了，拒绝写 0。显式给出的 0 是真读数，放行。 */
+    let has_any_number = [user_quota, add_on_quota]
+        .into_iter()
+        .flatten()
+        .any(|object| {
+            ["remaining", "used", "total"]
+                .iter()
+                .any(|key| num(Some(object), key).is_some())
+        });
+    if !has_any_number {
+        return Err("额度响应缺少可解析的数值字段（解析不了，拒绝写 0）".to_string());
+    }
     let bucket = |source: Option<&Map<String, Value>>| {
         source.map(|object| QuotaBucket {
-            remaining: num(Some(object), "remaining"),
-            used: num(Some(object), "used"),
-            total: num(Some(object), "total"),
+            remaining: num(Some(object), "remaining").unwrap_or(0),
+            used: num(Some(object), "used").unwrap_or(0),
+            total: num(Some(object), "total").unwrap_or(0),
         })
     };
     let plan = bucket(user_quota);
@@ -1496,9 +1512,6 @@ pub fn parse_quota(payload: &Value) -> Result<QuotaView, String> {
         .get("isQuotaExceeded")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if is_exceeded && remaining == 0 && total == 0 {
-        return Err("额度响应为退化形态（exceeded 且全 0）—— 拒绝写入".to_string());
-    }
     /* 顶层 `expiresAt` 是**套餐桶**的刷新时刻（Qoder SDK References：`expiresAt` = 当前
     套餐/额度到期时间，Unix **毫秒**）。⚠️ 它**不**覆盖 `addOnQuota`：资源包逐包独立到期，
     聚合接口不给它的到期时间，逐包到期只在网页会话通道（2026-11-25 用户报障）。
@@ -2495,13 +2508,25 @@ mod tests {
 
         // 两键都缺失 ⇒ 拒绝（不写 0）。
         assert!(parse_quota(&serde_json::json!({"something": 1})).is_err());
-        // 退化形态（exceeded 且全 0）⇒ 拒绝。
+        // 桶存在但没有可解析的数值字段（空对象 / 只有非数字字段）⇒ 仍按解析不了拒绝。
         assert!(parse_quota(&serde_json::json!({
+            "isQuotaExceeded": true,
+            "userQuota": {},
+            "addOnQuota": {"unit": "credits"},
+        }))
+        .is_err());
+        // 显式全 0 的桶是合法读数（额度没有 / 用完），不再按退化拒绝。
+        let zero_quota = parse_quota(&serde_json::json!({
             "isQuotaExceeded": true,
             "userQuota": {"remaining": 0, "used": 0, "total": 0},
             "addOnQuota": {"remaining": 0, "used": 0, "total": 0},
         }))
-        .is_err());
+        .unwrap();
+        assert_eq!(
+            (zero_quota.remaining, zero_quota.used, zero_quota.total),
+            (0, 0, 0)
+        );
+        assert!(zero_quota.is_exceeded);
         // 真·耗尽（size>0 而 remain=0）⇒ 放行（0 是真实余额）。
         let exhausted = parse_quota(&serde_json::json!({
             "isQuotaExceeded": true,
@@ -2510,6 +2535,43 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(exhausted.remaining, 0);
+    }
+
+    /// ★ 真机样本（2026-12-21，Qoder CN `personal_standard` 账号）：上游 200 正常答复，
+    /// `isQuotaExceeded: true` + `userQuota` 显式全 0，且**没有** `addOnQuota`。
+    ///
+    /// 旧守卫把「exceeded 且全 0」当退化响应拒绝 ⇒ 该账号每次刷新都落 `ok:false`，
+    /// 一键刷新恒报「部分数据未更新」，卡片退回旧缓存。本用例钉住它必须正常解析成 0。
+    #[test]
+    fn quota_accepts_exceeded_all_zero_quota_as_a_real_reading() {
+        let view = parse_quota(&serde_json::json!({
+            "isQuotaExceeded": true,
+            "userType": "personal_standard",
+            "usageType": "credits",
+            "expiresAt": 253_402_214_400_000i64,
+            "userQuota": {
+                "total": 0,
+                "used": 0,
+                "remaining": 0,
+                "percentage": 0,
+                "unit": "credits",
+            },
+        }))
+        .unwrap();
+        assert_eq!((view.remaining, view.used, view.total), (0, 0, 0));
+        assert!(view.is_exceeded);
+        assert_eq!(
+            view.plan,
+            Some(QuotaBucket {
+                remaining: 0,
+                used: 0,
+                total: 0,
+            }),
+            "显式给出的套餐桶全 0 也要保留，不能丢成 None"
+        );
+        assert_eq!(view.add_on, None, "上游没给 addOnQuota ⇒ 不编 0/0 桶");
+        assert!(view.expires_forever);
+        assert_eq!(view.expires_at, None);
     }
 
     /// 额度到期时刻：**顶层 `expiresAt`，Unix 毫秒**（Qoder SDK References 的字段口径）。

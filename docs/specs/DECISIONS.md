@@ -897,6 +897,14 @@ is_content_blocked(...) || (status == 400 && sanitized && is_channel_invalid(...
 账号凭据的 `expiresAt` 另由 `normalize_expiry_ms` 归一（见下条），三条字段不要混用
 （门禁 B1b ③ 只约束卡片的 `CredentialExpiryMeta`）。
 
+**2026-12-21（Qoder 显式全 0 额度是合法读数）**：`quota/usage` 对没有套餐配额的账号
+（真机样本：CN `personal_standard`，`isQuotaExceeded: true`）会回
+`userQuota: {remaining:0, used:0, total:0}` 且不带 `addOnQuota`。`parse_quota` 旧的
+「exceeded 且全 0 ⇒ 退化」守卫把这种正常答复当解析失败拒绝 ⇒ 该账号的 `credits` 行
+`ok:false`、`summary.failedAccounts` ≥ 1 ⇒ 一键刷新恒报「已刷新 N 个账号，部分数据未更新」，
+卡片只能退回旧缓存。现行判据只看**有没有可解析的数值字段**：桶缺失 / 桶里没有
+`remaining` / `used` / `total` 任一数字才 `Err`；显式给出的 0 正常落盘（卡片显示 `套餐 0/0`）。
+
 **2026-10-27（Qoder 账号凭据到期归一，T02）**：`qoder/account.rs` 新增
 `normalize_expiry_ms`：`<= 0` / 缺失 ⇒ `None`；`< 1e11` 按秒 ×1000，否则按毫秒。
 账号视图（`account_view`）、保活（`refresh.rs`）与切换写回（`switch.rs`）**共用这一份**
