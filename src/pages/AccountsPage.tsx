@@ -3342,13 +3342,14 @@ function RegionPanel({ region }: { region: Region }) {
           )}
 
           {/* ★ CodeBuddy CLI 接入提示：**压成一行细条**，不再占一整张卡。
-            原型没有这个场景（`viewAccounts` 里没有 CLI 接入提示），但本仓账号页确实会撞上
-            「装了 CodeBuddy 却没接入 CLI」—— 这是**真实待办**，不能删。
+            只在「已接入但配置异常」时出现（环境变量覆盖 / 凭据脱节 / 旧 helper 待升级）；
+            从未接入的用户不常驻提示 —— 接入入口保留在账号卡的 CLI 程序位。
             ⇒ 保留信息与出口，但按原型 `.note-warn`（`demo.css:833-836`）那种
             「一行说明 + 一个按钮」的密度：11.5px 文字、圆角 9px、无标题层级。*/}
           {codebuddyCli &&
-            (!codebuddyCli.configured ||
-              (!codebuddyUsesSettingsEnv && !codebuddyCli.helperSupportsAccountIds) ||
+            ((!codebuddyUsesSettingsEnv &&
+              codebuddyCli.configured &&
+              !codebuddyCli.helperSupportsAccountIds) ||
               codebuddyCli.migrationRequired ||
               codebuddyCli.syncPending) && (
               <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-[9px] border border-border bg-card-2 px-3 py-2">
@@ -3361,14 +3362,10 @@ function RegionPanel({ region }: { region: Region }) {
                       ? t("wbAccounts.page.cliDescEnvOverride")
                       : codebuddyCli.syncPending
                         ? t("wbAccounts.page.cliDescEnvSyncPending")
-                        : codebuddyCli.migrationRequired
-                          ? t("wbAccounts.page.cliDescEnvMigration")
-                          : t("wbAccounts.page.cliDescEnvDefault")
+                        : t("wbAccounts.page.cliDescEnvMigration")
                     : codebuddyCli.migrationRequired
                       ? t("wbAccounts.page.cliDescHelperMigration")
-                      : codebuddyCli.configured
-                        ? t("wbAccounts.page.cliDescHelperConfigured")
-                        : t("wbAccounts.page.cliDescDefault")}
+                      : t("wbAccounts.page.cliDescHelperConfigured")}
                 </span>
                 <DemoAction>
                   <Button
