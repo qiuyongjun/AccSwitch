@@ -1,6 +1,6 @@
 {
   "name": "@nextagentx/buddy-switch-darwin-arm64",
-  "version": "2026.12.221205",
+  "version": "2026.12.221758",
   "description": "AccSwitch platform binary (darwin-arm64)",
   "os": [
     "darwin"
