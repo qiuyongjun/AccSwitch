@@ -1070,8 +1070,9 @@ rebinding 正好绕过它**（恶意页把 `attacker.com` 解析到 `127.0.0.1`�
   桌面版在运行**不再把程序位置灰**，改由确认框告知「会被关闭并在写完后打开」。
 
 Trae 侧不新增后端语义（它早已自动关闭 + 可选 `launch`），本轮只补**进度可见性**：
-接上后端本就有的 `trae-switch-progress` 事件，把「关客户端 / 恢复快照 / 启动」逐步写进
-loading toast —— 之前整个过程只有一枚忙态，慢的时候（上千文件）用户以为卡死。
+接上后端本就有的 `trae-switch-progress` 事件，把「关客户端 / 恢复快照 / 启动」逐步显示在
+页头状态条 —— 之前整个过程只有一枚忙态，慢的时候（上千文件）用户以为卡死。
+（2026-12-22 起进度与结果统一由页头状态条呈现，不再叠加 toast。）
 
 **理由**：同一件事（换客户端登录态）在 WB 是一键、在 Qoder 是「自己先退出客户端、切完
 自己再打开」，差两档；这不是平台限制，纯粹是少写了一段「关/开」。**安全纪律一条没减**：
@@ -1083,8 +1084,8 @@ loading toast —— 之前整个过程只有一枚忙态，慢的时候（上�
 - **定了会动什么**：`qoder/switch.rs`（`SwitchOptions` / `switch_account_with` / `desktop_exe`）、
   `qoder/native.rs`（`desktop_install_dir` 开放给重开复用）、`process.rs`（新增跨平台
   `close_image` / `launch_exe` / `wait_image_gone`）、两宿主命令（`restart` + `qoder-switch-progress`）、
-  `QoderAccountsPage`（统一重启确认框 + 进度 toast）、`qoder-account-card`（运行中不再置灰）、
-  `TraeAccountsPage`（进度 toast）、`qoderPages.*` / `traePages.*` 词条。
+  `QoderAccountsPage`（统一重启确认框 + 页头进度状态条）、`qoder-account-card`（运行中不再置灰）、
+  `TraeAccountsPage`（页头进度状态条）、`qoderPages.*` / `traePages.*` 词条。
 - **选反方案的代价**：维持「请先退出客户端」⇒ Qoder 的换号永远是三步骤，且用户不知道自己
   该在什么时候退、退完要不要再开；只加文案不加关闭能力，等于把成本留在用户身上。
 
@@ -1515,7 +1516,7 @@ Windows 冒烟仍需在真实 CI / 安装包上复核。
 在客户端**启动过**（`icube-dc` 设备身份在）的机器上，可由 `refresh_token` 重建出客户端
 接受的登录态，无需先在客户端登录（`docs/specs/CLIENTLESS-AUTH-PLAN.md` §2.1）。
 用户决定删掉额外的重新登录引导，保留后端补存和材料守卫，切换只经过一次明确确认。
-确认后关闭确认框并执行后台操作，失败原因在现有状态条保留到下一次操作，同时发 toast；
+确认后关闭确认框并执行后台操作，失败原因在现有状态条保留到下一次操作（2026-12-22 起切换不再叠加 toast）；
 重新授权或客户端登录只是文字提醒，
 登录态迁移包继续使用原独立导入入口，不在切换确认里嵌入另一个流程。
 

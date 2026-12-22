@@ -1877,22 +1877,16 @@ function RegionPanel({ region }: { region: Region }) {
     clientLabel,
     loadingTitle,
     loadingDetail,
-    successTitle,
-    failTitle,
     execute,
     refresh,
-    successDetail,
     classifyLaunch,
   }: {
     account: AccountMeta;
     clientLabel: string;
     loadingTitle: string;
     loadingDetail: string;
-    successTitle: string;
-    failTitle: string;
     execute: () => Promise<{ message?: string; account?: string; restarted?: boolean; closedByUs?: boolean }>;
     refresh: () => Promise<void>;
-    successDetail: (result: { message?: string; account?: string }) => string;
     classifyLaunch?: (result: { message?: string; restarted?: boolean; closedByUs?: boolean }) => {
       wait?: boolean;
       failed?: boolean;
@@ -1903,7 +1897,6 @@ function RegionPanel({ region }: { region: Region }) {
     slotSwitchRef.current = true;
     const accountName = accountDisplayName(account);
     const op = switchProgress.begin(loadingTitle, loadingDetail);
-    const toastId = toast.loading(loadingTitle, { description: loadingDetail });
     try {
       op.update({ phase: "switching", detail: loadingDetail });
       const result = await execute();
@@ -1920,13 +1913,6 @@ function RegionPanel({ region }: { region: Region }) {
           }),
           detail,
         });
-        toast.warning(
-          t("shared.switchProgress.switchedNotLaunched", {
-            name: accountName,
-            client: clientLabel,
-          }),
-          { id: toastId, description: detail },
-        );
         return;
       }
       if (launch.wait && launch.probe) {
@@ -1934,13 +1920,9 @@ function RegionPanel({ region }: { region: Region }) {
         const launchTitle = t("shared.switchProgress.launching", { client: clientLabel });
         const launchDetail = t("shared.switchProgress.launchingDetail");
         op.update({ phase: "launching", title: launchTitle, detail: launchDetail });
-        toast.loading(launchTitle, { id: toastId, description: launchDetail });
         await refresh();
         const started = await waitForClientRunning(launch.probe, { signal: op.signal });
-        if (op.signal.aborted) {
-          toast.dismiss(toastId);
-          return;
-        }
+        if (op.signal.aborted) return;
         if (started) {
           op.settle({
             phase: "done",
@@ -1949,10 +1931,6 @@ function RegionPanel({ region }: { region: Region }) {
               client: clientLabel,
             }),
             detail: result.message,
-          });
-          toast.success(successTitle, {
-            id: toastId,
-            description: result.message || t("shared.switchProgress.clientStarted", { client: clientLabel }),
           });
         } else {
           const timeout = t("shared.switchProgress.launchTimeout", { client: clientLabel });
@@ -1965,13 +1943,6 @@ function RegionPanel({ region }: { region: Region }) {
             }),
             detail,
           });
-          toast.warning(
-            t("shared.switchProgress.switchedNotLaunched", {
-              name: accountName,
-              client: clientLabel,
-            }),
-            { id: toastId, description: detail },
-          );
         }
         return;
       }
@@ -1981,7 +1952,6 @@ function RegionPanel({ region }: { region: Region }) {
         title: t("shared.switchProgress.done", { name: accountName }),
         detail: result.message,
       });
-      toast.success(successTitle, { id: toastId, description: successDetail(result) });
     } catch (error) {
       const description = api.asError(error);
       op.settle({
@@ -1989,7 +1959,6 @@ function RegionPanel({ region }: { region: Region }) {
         title: t("shared.switchProgress.failed"),
         detail: description,
       });
-      toast.error(failTitle, { id: toastId, description });
     } finally {
       slotSwitchRef.current = false;
     }
@@ -2016,12 +1985,8 @@ function RegionPanel({ region }: { region: Region }) {
         clientLabel: t("wbAccounts.program.codebuddyCli"),
         loadingTitle: t("wbAccounts.toast.switchCliLoading"),
         loadingDetail: t("wbAccounts.toast.switchCliLoadingDesc", { name: accountName }),
-        successTitle: t("wbAccounts.toast.switchCliUpdated"),
-        failTitle: t("wbAccounts.toast.switchCliFail"),
         execute: () => api.switchCodebuddyCliAccount(account.id),
         refresh: refreshCodebuddyCliStatus,
-        successDetail: (result) =>
-          `${accountName}${t("shared.punct.colon")}${result.message || t("wbAccounts.toast.configUpdated")}`,
       });
     } finally {
       setCodebuddyCliSwitchingId(null);
@@ -2052,11 +2017,8 @@ function RegionPanel({ region }: { region: Region }) {
         loadingDetail: restart
           ? t("wbAccounts.toast.switchIdeLoadingDesc")
           : t("sessions.restart.switchingNoRestart", { client: clientLabel }),
-        successTitle: t("wbAccounts.toast.switchIdeUpdated"),
-        failTitle: t("wbAccounts.toast.switchIdeFail"),
         execute: () => api.switchCodebuddyCnIdeAccount(account.id, restart),
         refresh: refreshCodebuddyCnIdeStatus,
-        successDetail: (result) => result.message || result.account || accountDisplayName(account),
         classifyLaunch: (result) =>
           result.restarted
             ? {
@@ -2108,11 +2070,8 @@ function RegionPanel({ region }: { region: Region }) {
         loadingDetail: restart
           ? t("wbAccounts.toast.switchPluginLoadingDesc", { client: label })
           : t("sessions.restart.switchingNoRestart", { client: label }),
-        successTitle: t("wbAccounts.toast.switchPluginUpdated", { client: label }),
-        failTitle: t("wbAccounts.toast.switchPluginFail", { client: label }),
         execute: () => doSwitch(account.id, restart),
         refresh,
-        successDetail: (result) => result.message || result.account || accountDisplayName(account),
         classifyLaunch: (result) =>
           result.restarted
             ? { wait: true, probe: probeRunning }

@@ -19,7 +19,6 @@
 
 import { useCallback, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { toast } from "sonner";
 
 import type { DetailSwitchTarget } from "@/components/account-detail-drawer";
 import { qoderAccountName } from "@/components/qoder/qoder-account-card";
@@ -115,7 +114,7 @@ export function useQoderSwitchModel({
    * 1. **一键**：`restart=true` 时后端会自动关闭客户端、写完再拉起 —— 用户不再需要
    *    「先自己去退出 Qoder」；
    * 2. **有进度**：关闭客户端可能等好几秒，这里订阅后端的 `qoder-switch-progress`
-   *    把每一步写进 loading toast（webui 没有事件通道，如实只显示一条「正在切换」）；
+   *    把每一步写进页头状态条（webui 没有事件通道，如实只显示一条「正在切换」）；
    * 3. **如实转述**：后端会在写后校验失败时还原备份、在启动失败时把原因放进
    *    `relaunchError` —— 前端不自己编「切换成功」，也不把「客户端没起来」说成失败
    *    （登录态确实已经换好了）。
@@ -136,11 +135,6 @@ export function useQoderSwitchModel({
         ? t("qoder.page.accounts.switch.loadingAuto", { program: program.label })
         : t("qoder.page.accounts.switch.loadingManual", { program: program.label }),
     );
-    const toastId = toast.loading(t("qoder.page.accounts.switch.loading", { name }), {
-      description: restart
-        ? t("qoder.page.accounts.switch.loadingAuto", { program: program.label })
-        : t("qoder.page.accounts.switch.loadingManual", { program: program.label }),
-    });
 
     /* 进度事件（桌面端）：失败不影响主流程，切换本身的返回才是事实来源。 */
     let unlisten: (() => void) | undefined;
@@ -153,13 +147,9 @@ export function useQoderSwitchModel({
           const message = event.payload?.message;
           if (!message) return;
           op.update({ detail: message });
-          toast.loading(t("qoder.page.accounts.switch.loading", { name }), {
-            id: toastId,
-            description: message,
-          });
         });
       } catch {
-        /* 事件通道不可用（非 Tauri 环境）⇒ 只保留初始那条 loading。 */
+        /* 事件通道不可用（非 Tauri 环境）⇒ 状态条停在初始文案。 */
       }
     }
 
@@ -181,12 +171,6 @@ export function useQoderSwitchModel({
           title: t("shared.switchProgress.switchedNotLaunched", { name, client: program.label }),
           detail: description,
         });
-        /* toast 标题与状态条一致（switchedNotLaunched）：这里是警告分支，
-           沿用「已切换到 {name}」会让人以为客户端也起来了。 */
-        toast.warning(t("shared.switchProgress.switchedNotLaunched", { name, client: program.label }), {
-          id: toastId,
-          description,
-        });
       } else if (restart && program.id === "desktop") {
         /* 自动重开：继续等客户端**真的跑起来**，而不是启动命令一发出去就报完成。
            先把状态条切到「正在启动」，再回读程序位（回读可能还要一两秒）。 */
@@ -195,10 +179,6 @@ export function useQoderSwitchModel({
           phase: "launching",
           title: t("shared.switchProgress.launching", { client: program.label }),
           detail: t("shared.switchProgress.launchingDetail"),
-        });
-        toast.loading(t("shared.switchProgress.launching", { client: program.label }), {
-          id: toastId,
-          description: t("shared.switchProgress.launchingDetail"),
         });
         /* 切换改的是**客户端登录态**⇒ 重取程序位状态（「当前登录」徽章才会跟着动）。 */
         await loadEnrichment({ force: true });
@@ -215,8 +195,7 @@ export function useQoderSwitchModel({
           { signal: op.signal },
         );
         if (op.signal.aborted) {
-          /* 页面已卸载 / 新一轮切换已开始：别把 loading toast 永远挂在屏幕上。 */
-          toast.dismiss(toastId);
+          /* 页面已卸载 / 新一轮切换已开始：状态条已不存在，不再落结果。 */
           return;
         }
 
@@ -226,12 +205,6 @@ export function useQoderSwitchModel({
             title: t("shared.switchProgress.doneLaunched", { name, client: program.label }),
             detail: backupNote,
           });
-          toast.success(t("qoder.page.accounts.switch.done", { name }), {
-            id: toastId,
-            description: [t("shared.switchProgress.clientStarted", { client: program.label }), backupNote]
-              .filter(Boolean)
-              .join(t("shared.punct.semicolon")),
-          });
         } else {
           const description = t("shared.switchProgress.launchTimeout", {
             client: program.label,
@@ -239,11 +212,7 @@ export function useQoderSwitchModel({
           op.settle({
             phase: "warning",
             title: t("shared.switchProgress.switchedNotLaunched", { name, client: program.label }),
-            detail: description,
-          });
-          toast.warning(t("shared.switchProgress.switchedNotLaunched", { name, client: program.label }), {
-            id: toastId,
-            description: [description, backupNote].filter(Boolean).join(t("shared.punct.semicolon")),
+            detail: [description, backupNote].filter(Boolean).join(t("shared.punct.semicolon")),
           });
         }
       } else {
@@ -256,10 +225,6 @@ export function useQoderSwitchModel({
             .filter(Boolean)
             .join(t("shared.punct.semicolon")),
         });
-        toast.success(t("qoder.page.accounts.switch.done", { name }), {
-          id: toastId,
-          description: backupNote,
-        });
       }
     } catch (e) {
       const description = api.asError(e);
@@ -267,10 +232,6 @@ export function useQoderSwitchModel({
         phase: "failed",
         title: t("shared.switchProgress.failed"),
         detail: description,
-      });
-      toast.error(t("qoder.page.accounts.switch.failed"), {
-        id: toastId,
-        description,
       });
     } finally {
       unlisten?.();

@@ -33,7 +33,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, ExternalLink, Inbox } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
-import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -528,7 +527,6 @@ export function SwitchAccountDialog({
         const launchDetail = t("shared.switchProgress.launchingDetail");
         launchingRef.current = true;
         op?.update({ phase: "launching", title: launchText, detail: launchDetail });
-        const toastId = toast.loading(launchText, { description: launchDetail });
         onDone?.();
 
         const started = await waitForClientRunning(
@@ -536,34 +534,34 @@ export function SwitchAccountDialog({
           { signal: op?.signal },
         );
         if (op?.signal.aborted) {
-          /* 页面已卸载 / 新一轮切换已开始：别把 loading toast 永远挂在屏幕上。 */
-          toast.dismiss(toastId);
+          /* 页面已卸载 / 新一轮切换已开始：状态条已不存在，不再落结果。 */
           return;
         }
 
         if (started) {
           onClientStarted?.();
+          const warnTitle = warnings.length
+            ? t("wbAccounts.dialog.switchedWarn", { name: nickname })
+            : null;
           op?.settle({
-            phase: "done",
-            title: t("shared.switchProgress.doneLaunched", {
-              name: nickname,
-              client: WORKBUDDY_LABEL,
-            }),
-            detail: parts.join(separator) || undefined,
+            /* 部分迁移失败但未阻断切换：落警告态，标题与详情都明确「部分迁移未完成」。 */
+            phase: warnTitle ? "warning" : "done",
+            title:
+              warnTitle ??
+              t("shared.switchProgress.doneLaunched", {
+                name: nickname,
+                client: WORKBUDDY_LABEL,
+              }),
+            detail: warnTitle
+              ? [
+                  warnings.join(separator),
+                  t("wbAccounts.dialog.switchedDefault"),
+                  parts.join(separator),
+                ]
+                  .filter(Boolean)
+                  .join(separator)
+              : parts.join(separator) || undefined,
           });
-          const restartNote = t("wbAccounts.dialog.switchedDefault");
-          const description = [restartNote, ...parts].join(separator);
-          if (warnings.length) {
-            toast.warning(t("wbAccounts.dialog.switchedWarn", { name: nickname }), {
-              id: toastId,
-              description: `${warnings.join(separator)}${t("shared.punct.period")}${description}`,
-            });
-          } else {
-            toast.success(t("wbAccounts.dialog.switchedOk", { name: nickname }), {
-              id: toastId,
-              description,
-            });
-          }
         } else {
           const timeoutText = t("shared.switchProgress.launchTimeout", {
             client: WORKBUDDY_LABEL,
@@ -574,18 +572,8 @@ export function SwitchAccountDialog({
               name: nickname,
               client: WORKBUDDY_LABEL,
             }),
-            detail: timeoutText,
+            detail: [timeoutText, ...warnings, ...parts].filter(Boolean).join(separator),
           });
-          toast.warning(
-            t("shared.switchProgress.switchedNotLaunched", {
-              name: nickname,
-              client: WORKBUDDY_LABEL,
-            }),
-            {
-              id: toastId,
-              description: [timeoutText, ...warnings, ...parts].join(separator),
-            },
-          );
         }
         return;
       }
@@ -594,19 +582,14 @@ export function SwitchAccountDialog({
       // 用户取消勾选时，绝不能沿用「已重启」的说法（那是假承诺）。
       const restartNote = t("sessions.restart.resultNotRestarted", { client: WORKBUDDY_LABEL });
       const description = [restartNote, ...parts].join(separator);
+      const warnTitle = warnings.length
+        ? t("wbAccounts.dialog.switchedWarn", { name: nickname })
+        : null;
       op?.settle({
-        phase: "done",
-        title: t("shared.switchProgress.done", { name: nickname }),
-        detail: description,
+        phase: warnTitle ? "warning" : "done",
+        title: warnTitle ?? t("shared.switchProgress.done", { name: nickname }),
+        detail: warnTitle ? [warnings.join(separator), description].join(separator) : description,
       });
-      if (warnings.length) {
-        // 部分迁移失败但未阻断切换：明确降级为警告，避免用户误以为全部成功。
-        toast.warning(t("wbAccounts.dialog.switchedWarn", { name: nickname }), {
-          description: `${warnings.join(separator)}${t("shared.punct.period")}${description}`,
-        });
-      } else {
-        toast.success(t("wbAccounts.dialog.switchedOk", { name: nickname }), { description });
-      }
       onDone?.();
     } catch (e) {
       const description = api.asError(e);
@@ -622,10 +605,8 @@ export function SwitchAccountDialog({
         setDefaultAutoReopen(lastRestartRef.current ?? true);
         reopenAtConfirmRef.current = true;
         onOpenChange(true);
-      } else {
-        /* 弹窗已关闭，失败不能只写在弹窗里 —— 主界面状态条 + toast 同时给出。 */
-        toast.error(t("shared.switchProgress.failed"), { description });
       }
+      /* 其余失败：弹窗已关闭，由主界面状态条的失败态展示原因。 */
     } finally {
       launchingRef.current = false;
       opRef.current = null;

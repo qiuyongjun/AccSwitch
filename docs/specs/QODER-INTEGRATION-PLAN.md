@@ -287,9 +287,9 @@ demo 拦截为预期）/ Esc 关抽屉 / **添加抽屉**（本机导入 + PAT�
 | `qoder/switch.rs` | `SwitchOptions { restart }` + `switch_account_with(.., progress)`；顺序固化为**先校验 → 再关 → 写 → 校验 →（可选）重开**；新增 `desktop_exe`（复用 `native::desktop_install_dir`） | 写失败时把客户端拉回来；启动失败**不判**整体失败（登录态已生效） |
 | `qoder/native.rs` | `desktop_install_dir` 由私有改 `pub(crate)` | 重开客户端与原生身份桥共用同一份安装目录探测，避免两套结论 |
 | 两宿主 | `qoder_switch_account(.., restart)` + 事件 `qoder-switch-progress`；webui `POST /api/qoder/accounts/switch` 读 `restart` | 与 Trae 的 `trae-switch-progress` 同形 |
-| `QoderAccountsPage` | 简单确认弹窗 → **统一重启确认框**（`RestartConfirmDialog`，CLI 走例外分支）+ 进度 toast + `relaunchError` 如实转述 | §3.15.3「不要各写一套」 |
+| `QoderAccountsPage` | 简单确认弹窗 → **统一重启确认框**（`RestartConfirmDialog`，CLI 走例外分支）+ 页头进度状态条 + `relaunchError` 如实转述 | §3.15.3「不要各写一套」 |
 | `qoder-account-card` | 桌面版**运行中不再置灰**，tip 改为「切换时会自动关闭并重开」；CLI 运行中仍置灰 | 这是「点了不让切」的直接来源 |
-| `TraeAccountsPage` | 接上后端本就有的 `trae-switch-progress`，loading toast 逐步显示 | 后端语义未变，只补可见性 |
+| `TraeAccountsPage` | 接上后端本就有的 `trae-switch-progress`，页头状态条逐步显示 | 后端语义未变，只补可见性 |
 
 **刻意没做**：
 

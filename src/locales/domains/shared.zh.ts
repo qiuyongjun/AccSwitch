@@ -920,7 +920,6 @@ export const zh = {
   "shared.switchProgress.preparing": "正在准备切换…",
   "shared.switchProgress.launching": "正在启动 {client}…",
   "shared.switchProgress.launchingDetail": "登录态已切换，等待客户端启动",
-  "shared.switchProgress.clientStarted": "{client} 已启动",
   "shared.switchProgress.done": "已切换到「{name}」",
   "shared.switchProgress.doneLaunched": "已切换到「{name}」，{client} 已启动",
   /* 超时不是失败：登录态确实已经换好，只是客户端没在预期时间内出现。 */

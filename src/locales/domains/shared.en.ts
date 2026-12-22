@@ -790,7 +790,6 @@ export const en = {
   "shared.switchProgress.preparing": "Preparing to switch…",
   "shared.switchProgress.launching": "Starting {client}…",
   "shared.switchProgress.launchingDetail": "Login state switched; waiting for the client to start",
-  "shared.switchProgress.clientStarted": "{client} started",
   "shared.switchProgress.done": "Switched to \"{name}\"",
   "shared.switchProgress.doneLaunched": "Switched to \"{name}\"; {client} started",
   "shared.switchProgress.launchTimeout": "{client} did not start in time. The login state is switched; you can open the client manually.",

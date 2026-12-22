@@ -949,7 +949,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
    * 十几秒（多账号快照动辄上千文件）。原先走 `run` 只有一个聊胜于无的忙态 ——
    * 用户看不到「现在卡在关客户端还是卡在恢复」，于是反复点击。
    * 后端本来就是**逐步**回调的（`trae_switch_progress` 事件，见 `trae_switch_account`），
-   * 这里把它接上：loading toast 的副标题直接显示后端当前那一步。
+   * 这里把它接上：页头状态条的副标题直接显示后端当前那一步。
    *
    * 失败仍如实转述后端给出的整句原因（`api.traeSwitchAccount` 抛的 error 已是
    * 「预检查失败 / 关不掉客户端 / 快照缺失」这类可操作的话），并在 error 之后
@@ -979,7 +979,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
     switchRunningRef.current = true;
     setSwitchFailure(null);
     setBusy(key);
-    const label = t("trae.page.accounts.actionSwitch", { line: programLabel });
     /**
      * 页头状态条：切换接口返回时客户端往往**还没起来**（后端只是 `spawn` 了进程），
      * 此前忙态立刻清掉 ⇒ 用户以为切换失败 / 已经不在切了。
@@ -990,11 +989,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         ? t("trae.page.accounts.switchLoadingAuto", { line: programLabel })
         : t("trae.page.accounts.switchLoadingManual", { line: programLabel }),
     );
-    const toastId = toast.loading(t("trae.page.accounts.switchLoading", { line: programLabel }), {
-      description: restart
-        ? t("trae.page.accounts.switchLoadingAuto", { line: programLabel })
-        : t("trae.page.accounts.switchLoadingManual", { line: programLabel }),
-    });
 
     /* 进度事件（桌面端）：通道不可用不影响主流程 —— 返回的整份报告才是事实来源。 */
     let unlisten: (() => void) | undefined;
@@ -1009,13 +1003,9 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
           const message = event.payload?.message;
           if (!message) return;
           op.update({ detail: message });
-          toast.loading(t("trae.page.accounts.switchLoading", { line: programLabel }), {
-            id: toastId,
-            description: message,
-          });
         });
       } catch {
-        /* 非 Tauri 环境：保留初始那条 loading。 */
+        /* 非 Tauri 环境：状态条停在初始文案。 */
       }
     }
 
@@ -1042,10 +1032,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
           title: t("shared.switchProgress.launching", { client: programLabel }),
           detail: t("shared.switchProgress.launchingDetail"),
         });
-        toast.loading(t("shared.switchProgress.launching", { client: programLabel }), {
-          id: toastId,
-          description: t("shared.switchProgress.launchingDetail"),
-        });
         /* 切换已经生效，卡片上的「当前登录」应立刻跟着走。 */
         await loadAll();
 
@@ -1061,8 +1047,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
           { signal: op.signal },
         );
         if (op.signal.aborted) {
-          /* 页面已卸载 / 新一轮切换已开始：别把 loading toast 永远挂在屏幕上。 */
-          toast.dismiss(toastId);
+          /* 页面已卸载 / 新一轮切换已开始：状态条已不存在，不再落结果。 */
           return { ok: true };
         }
 
@@ -1074,12 +1059,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
               client: programLabel,
             }),
             detail: launchStep?.message,
-          });
-          /* 成功时把**最后一步**（「已启动客户端」/「切换完成」）留在提示里 ——
-             那正是用户最想确认的一句；没有步骤时退回程序位名字。 */
-          toast.success(t("trae.page.accounts.actionDone", { label }), {
-            id: toastId,
-            description: t("shared.switchProgress.clientStarted", { client: programLabel }),
           });
         } else {
           const description = t("shared.switchProgress.launchTimeout", {
@@ -1093,18 +1072,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
             }),
             detail: description,
           });
-          /* toast 标题与状态条一致（switchedNotLaunched）：这里是警告分支，
-             「{label}完成」会让人以为客户端也起来了。 */
-          toast.warning(
-            t("shared.switchProgress.switchedNotLaunched", {
-              name: accountName,
-              client: programLabel,
-            }),
-            {
-              id: toastId,
-              description,
-            },
-          );
         }
       } else if (restart) {
         /* launch 步骤明确失败 / 跳过（没装、找不到可执行文件）：切换本身已成功。 */
@@ -1120,16 +1087,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
           }),
           detail: description,
         });
-        toast.warning(
-          t("shared.switchProgress.switchedNotLaunched", {
-            name: accountName,
-            client: programLabel,
-          }),
-          {
-            id: toastId,
-            description,
-          },
-        );
       } else {
         await loadAll();
         op.settle({
@@ -1141,10 +1098,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
           ]
             .filter(Boolean)
             .join(t("shared.punct.semicolon")),
-        });
-        toast.success(t("trae.page.accounts.actionDone", { label }), {
-          id: toastId,
-          description: last?.message ?? programLabel,
         });
       }
     } catch (e) {
@@ -1171,10 +1124,6 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
         phase: "failed",
         title: t("shared.switchProgress.failed"),
         detail,
-      });
-      toast.error(t("trae.page.accounts.actionFailed", { label }), {
-        id: toastId,
-        description: detail,
       });
     } finally {
       unlisten?.();
