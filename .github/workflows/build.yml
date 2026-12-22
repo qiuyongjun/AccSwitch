@@ -78,9 +78,10 @@ jobs:
                   "update_os": "windows",
                   "update_arch": "x86_64",
                   "update_bundle": "nsis",
-                  "update_archive_name": "AccSwitch-windows-x86_64-setup.exe",
-              },
-              {
+                  # update_archive_name 留空：更新的就是带版本的安装包本身，
+                  # 清单 URL 直接指向 AccSwitch_<ver>_x64-setup.exe，不再复制固定名副本。
+                },
+                {
                   # 桌面端只发 deb + AppImage，但**只有 AppImage 能自更新**
                   # （tauri-plugin-updater 在 Linux 上仅支持 AppImage，deb 无法原地升级）。
                   # update_* 四个字段必须给全：Generate updater manifest 的进入条件是
@@ -98,8 +99,9 @@ jobs:
                   "update_os": "linux",
                   "update_arch": "x86_64",
                   "update_bundle": "appimage",
-                  "update_archive_name": "AccSwitch-linux-x86_64.AppImage",
-              },
+                  # 同上：AppImage 本身就是更新包，按版本名直接发布，不再复制固定名副本
+                  # （否则 Release 里会有两份内容相同、约 90 MB 的 AppImage）。
+                },
               {
                   # ⚠️ **只编 CLI，不编桌面 App**（`bundles` 为空 ⇒ 跳过 `Build desktop app`）。
                   # 桌面 App 走 Tauri，需要 webkit2gtk；在 x64 runner 上交叉编译 arm64 版
@@ -430,10 +432,15 @@ jobs:
             echo "error: missing signed updater archive ($ARCHIVE)" >&2
             exit 1
           fi
-          cp "$ARCHIVE" "dist-bin/$UPDATE_ARCHIVE_NAME"
-          cp "$ARCHIVE.sig" "dist-bin/$UPDATE_ARCHIVE_NAME.sig"
+          # Windows / Linux 的更新包就是带版本的安装包本身（`Build desktop app`
+          # 已放进 dist-bin），清单 URL 直接指向它，不再复制一份固定名副本。
+          # macOS 的 .app.tar.gz 是区别于 DMG 的自动更新包，仍按固定名复制。
+          if [ -n "$UPDATE_ARCHIVE_NAME" ]; then
+            cp "$ARCHIVE" "dist-bin/$UPDATE_ARCHIVE_NAME"
+            cp "$ARCHIVE.sig" "dist-bin/$UPDATE_ARCHIVE_NAME.sig"
+          fi
           if [ "$UPDATE_OS" = "windows" ]; then
-            cmp -s "dist-bin/$UPDATE_ARCHIVE_NAME" "dist-bin/AccSwitch_${VER}_x64-setup.exe"
+            test -f "dist-bin/AccSwitch_${VER}_x64-setup.exe"
           fi
           UPDATE_VERSION="$VER" sh scripts/gen-update-json.sh
           MANIFEST="$BUNDLE_DIR/latest-${UPDATE_OS}-${UPDATE_ARCH}.json"
@@ -599,6 +606,16 @@ jobs:
               mv "artifacts/$f" "artifacts/AccSwitch-${f#buddy-switch-}"
             fi
           done
+          ls -1 artifacts
+
+      # 精简 Release 资产：签名与构建追溯清单留在 Actions 产物里即可，不再随 Release
+      # 上传 —— 它们会淹没真正要下载的安装包（Release 页少 9 个干扰文件）。
+      #   - *.sig：签名内容已写入 latest*.json 的 signature 字段，客户端不读独立 .sig；
+      #   - release-manifest-*.json：提交 / 哈希追溯清单，build job 的 artifact 已保留。
+      - name: Prune internal build assets
+        run: |
+          rm -f artifacts/*.sig artifacts/release-manifest-*.json
+          echo "--- release assets after prune ---"
           ls -1 artifacts
 
       - name: Merge updater manifests

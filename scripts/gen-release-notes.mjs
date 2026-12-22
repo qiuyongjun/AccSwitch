@@ -196,6 +196,37 @@ function customNotes(tag) {
   return null;
 }
 
+/**
+ * 每版发布正文顶部的「下载哪个」对照表。
+ *
+ * Release 页的 Assets 里同时有安装包、自动更新包与更新清单，文件名相近，用户容易
+ * 找不到该下哪个。这里给出唯一答案（带本版版本号），并说明其余资产无需手动下载。
+ * 人工稿与自动稿都会带上；人工稿的 JSON 解析读取的是原文件，不受此块影响。
+ */
+function downloadGuide(tag) {
+  const version = String(tag ?? "").replace(/^v/, "");
+  const v = version || "<版本>";
+  return [
+    "## ⬇️ 下载哪个",
+    "",
+    "| 你的系统 | 下载这个文件 |",
+    "|:--|:--|",
+    `| Windows x64 | \`AccSwitch_${v}_x64-setup.exe\` |`,
+    `| macOS Apple Silicon（M 系列） | \`AccSwitch_${v}_aarch64.dmg\` |`,
+    `| macOS Intel | \`AccSwitch_${v}_x86_64.dmg\` |`,
+    `| Linux x64（Debian / Ubuntu） | \`AccSwitch_${v}_amd64.deb\` |`,
+    `| Linux x64（通用） | \`AccSwitch_${v}_amd64.AppImage\` |`,
+    "",
+    "> **只需下载上表中的一个文件**。其余资产供客户端自动更新使用，手动安装不用管：",
+    "> `latest*.json` / `release-notes.json` 是更新清单与版本说明，`AccSwitch-macos-*.app.tar.gz` 是 macOS 自动更新包。",
+    "> 无界面（webui）用户按需下载 `AccSwitch-<平台>-<架构>` 裸二进制（如 `AccSwitch-linux-x64`）。",
+    "",
+    "---",
+    "",
+    "",
+  ].join("\n");
+}
+
 function render({ tag, prev, commits, repo }) {
   const groups = new Map();
   for (const commit of commits) {
@@ -245,7 +276,7 @@ function render({ tag, prev, commits, repo }) {
     footer.push("", "---", "", `**提交历史**：https://github.com/${repo}/commits/${tag}`);
   }
   footer.push(
-    "**安装包**：Windows（NSIS）· macOS（DMG，Apple Silicon / Intel）· Linux（deb / AppImage）；桌面端也可在应用内直接更新。",
+    "**自动更新**：已安装的桌面端用户可在应用内直接检查并安装更新（macOS / Windows / Linux AppImage）。",
     "**许可**：PolyForm Noncommercial 1.0.0 —— 源码公开（source-available）· 非商业使用。",
     "",
   );
@@ -610,8 +641,9 @@ function main(argv) {
   const outPath = opts.out ? resolve(REPO_ROOT, opts.out) : opts.json ? null : resolve(REPO_ROOT, "release-notes.md");
 
   const write = (body) => {
+    const fullBody = `${downloadGuide(tag)}${body}`;
     if (!outPath) return;
-    writeFileSync(outPath, body.endsWith("\n") ? body : `${body}\n`, "utf8");
+    writeFileSync(outPath, fullBody.endsWith("\n") ? fullBody : `${fullBody}\n`, "utf8");
     console.log(`gen-release-notes: 已写入 ${outPath}`);
   };
 

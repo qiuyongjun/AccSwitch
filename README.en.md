@@ -202,6 +202,8 @@ flowchart TB
 | Windows x64 | `AccSwitch_<version>_x64-setup.exe` | Run the installer |
 | Linux x64 | `AccSwitch_<version>_amd64.deb` / `.AppImage` | Install the `.deb`, or make the AppImage executable and run it |
 
+> **Files you do not need**: `latest*.json` and `release-notes.json` are update manifests and release notes read by the in-app updater, and `AccSwitch-macos-*.app.tar.gz` is the macOS auto-update package. Manual installation only needs the DMG / EXE / deb / AppImage above. The same table is shown at the top of every Release body.
+
 **webui (build from source)**: the frontend bundle is embedded into the server **at compile time** (`rust-embed`), so the order matters.
 
 ```bash

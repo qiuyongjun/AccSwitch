@@ -109,7 +109,7 @@ flowchart LR
 
 安装包统一在 [Releases](https://github.com/qiuyongjun/AccSwitch/releases/latest) 下载。
 
-> **哪些文件不用下载**：`latest*.json`、`release-notes.json` 与所有 `.sig` 是应用内「检查更新」用的清单与签名，客户端会自己读取；手动安装只需要上表里的 DMG / EXE / deb / AppImage。
+> **哪些文件不用下载**：`latest*.json`、`release-notes.json` 是应用内「检查更新」读取的清单与版本说明，`AccSwitch-macos-*.app.tar.gz` 是 macOS 自动更新包；手动安装只需要上表里的 DMG / EXE / deb / AppImage。Release 正文顶部也附有同一张对照表。
 >
 > **webui / headless**：`AccSwitch-<平台>-<架构>` 是无界面的服务端裸二进制（Linux arm64 只有这一形态），不需要桌面版时用它。下载后直接运行该文件即可，例如 `./AccSwitch-linux-x64 serve --port 57890`；它只跑服务端，不切换本机客户端。
 
