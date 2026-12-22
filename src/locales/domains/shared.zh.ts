@@ -810,13 +810,13 @@ export const zh = {
   "shared.addDrawer.title": "添加账号",
   "shared.addDrawer.scopePrefix": "当前作用域：",
   "shared.addDrawer.scopeSuffix": "。选择一种方式添加账号。",
-  "shared.addDrawer.oauthTitle": "OAuth 登录",
-  "shared.addDrawer.oauthDesc": "打开官方授权页，用浏览器登录后自动导入",
+  "shared.addDrawer.oauthTitle": "浏览器登录",
+  "shared.addDrawer.oauthDesc": "在浏览器中完成官方授权，自动导入账号",
   "shared.addDrawer.localTitle": "从本机导入",
   "shared.addDrawer.localDesc": "读取当前客户端的登录态，把正在用的账号加进来",
   "shared.addDrawer.backupTitle": "导入备份文件",
   "shared.addDrawer.backupDesc": "从导出的 JSON 备份批量恢复账号",
-  "shared.addDrawer.notInstalled": "当前作用域未检测到客户端，「从本机导入」不可用。可先用 OAuth 登录。",
+  "shared.addDrawer.notInstalled": "当前未检测到客户端，「从本机导入」不可用；可改用「浏览器登录」。",
 
   // =====================================================================
   // ---- 账号列表空态（两种，绝不混用 —— §3.4 规则 3）----
@@ -877,7 +877,7 @@ export const zh = {
   "shared.srv.capOff.programs": "程序位切换 —— 要改客户端自己的配置",
   "shared.srv.capOff.usage": "客户端用量扫描 —— 数据源是客户端会话文件",
   "shared.srv.capOff.sessions": "会话浏览与复制 —— 同上",
-  "shared.srv.traeNote": "Trae 例外：授权与续期都依赖客户端里的设备私钥，纯浏览器登录走不通 —— 点「浏览器授权登录」看两条现实路径。",
+  "shared.srv.traeNote": "Trae 例外：浏览器登录与自动续期都需要客户端 storage.json 里的 icube 设备凭证。本机完全没有客户端时，请先从装了客户端的机器拷贝 storage.json 到同一路径，再点「浏览器授权登录」；也可以改用「导入备份文件」（不含设备私钥，到期后需手动更新）。",
   "shared.srv.help.title": "无客户端说明",
   "shared.srv.help.whyTitle": "为什么「没客户端」不是故障",
   "shared.srv.help.why1": "账号库里存的是凭据（access / refresh token），网关转发、签到、积分统计都只用它。客户端在不在同一台机器上，对这三件事没有影响。",

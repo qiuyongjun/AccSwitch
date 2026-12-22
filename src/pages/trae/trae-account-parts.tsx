@@ -33,18 +33,16 @@ import type { TraeAccountsOverview, TraeVariantId } from "@/lib/trae-types";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 
 /**
- * 空态卡：与 WorkBuddy 的 `EmptyRegionCard` 同构（可能原因 + 期望产物 + 动作）。
+ * 空态卡：行动优先的首次上手引导 + 按实际探测状态给出的排障提示。
  *
- * ## 文案必须说实话：旧版说「登录一次即可自动识别」，那是错的
+ * ## 文案口径
  *
- * 这张卡原先写着「Cloud-IDE-JWT 存放在该目录下，登录一次 Trae 后即可自动识别」，
- * 并把「从本机导入」作为**主**按钮。但实测 Trae 1.107.1 已改为**加密存储**凭据
- * （`storage.json` / `state.vscdb` / `Local Storage\leveldb` 里都搜不到明文
- * `Cloud-IDE-JWT`），本机导入在这条产品线上**注定失败**。
- *
- * 于是用户看到的正是那句文案：明明已经登录，却怎么都识别不到——这不是探测 bug，
- * 是我们给了一条走不通的路还写了包票。现在把 OAuth 登录提为主入口，
- * 并把本机导入的真实适用范围讲清楚。
+ * 1. **先给行动**：已在本机登录客户端时账号会自动导入；没出现就选
+ *    「浏览器登录」或「从本机导入」—— 技术细节不再占据首屏主路径。
+ * 2. **再给诊断**：按 `installed / dataDirExists / storageJsonExists`
+ *    三档实际状态给对应的下一步，不再罗列与当前机器无关的「可能原因」。
+ * 3. **事实准确**：Trae 1.107.x 只是不再保存明文 JWT，客户端仍把当前登录态写进
+ *    `storage.json` 的 iCube tc 信封；本机导入的主来源就是解密它。
  */
 
 export function EmptyTraeCard({
@@ -94,6 +92,14 @@ export function EmptyTraeCard({
    * 只用前者的后果见 `storageJsonExists` 的文档（issue #136）。
    */
   const sessionPresent = dataDirExists && storageJsonExists;
+  /** 按当前探测状态给出**下一步**，而不是罗列所有可能性。 */
+  const stateHint = !installed
+    ? t("trae.page.accounts.emptyHintNotInstalled")
+    : !dataDirExists
+      ? t("trae.page.accounts.emptyHintNotLaunched")
+      : !storageJsonExists
+        ? t("trae.page.accounts.emptyHintNotLoggedIn")
+        : t("trae.page.accounts.emptyHintUnreadable");
   /** 「重新检测」的进行中态（最小展示 500ms，本地探测快于 500ms 时也能看见转圈）。 */
   const { busy, run } = useRefreshAction();
   return (
@@ -102,37 +108,25 @@ export function EmptyTraeCard({
         <AlertTriangle className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">
           <h2 className="text-sm font-medium">{t("trae.page.accounts.emptyTitle")}</h2>
-
-          <div className="mt-3 text-sm text-muted-foreground">
-            <p className="font-medium text-foreground/80">{t("trae.page.accounts.emptyReasons")}</p>
-            <ul className="mt-1 list-disc space-y-1 pl-5">
-              <li>{t("trae.page.accounts.emptyReasonNotInstalled")}</li>
-              {installed && <li>{t("trae.page.accounts.emptyReasonNoSession")}</li>}
-              <li>
-                <span className="text-foreground/80">{t("trae.page.accounts.emptyReasonEncryptedLead")}</span>
-                {t("trae.page.accounts.emptyReasonEncryptedMid")}
-                <code className="mx-1 rounded bg-muted/60 px-1 py-0.5 font-mono text-[11px]">storage.json</code>
-                {t("trae.page.accounts.emptyReasonEncryptedTail")}
-              </li>
-              <li>{t("trae.page.accounts.emptyReasonEmpty")}</li>
-            </ul>
-          </div>
-
-          <div className="mt-4 rounded-lg border border-border bg-muted/30 px-3.5 py-3">
-            <p className="text-sm text-foreground/80">
-              <span className="font-medium">{t("trae.page.accounts.emptyRecommendLabel")}</span>
-              {t("trae.page.accounts.emptyRecommendBody")}
-            </p>
-          </div>
+          <p className="mt-2 text-sm text-muted-foreground">{t("trae.page.accounts.emptyLead")}</p>
 
           <div className="mt-4 flex flex-wrap gap-2">
             <Button size="sm" onClick={onOAuth}>
               <QrCode />
               {t("trae.page.accounts.oauthLogin")}
             </Button>
-            {/* 启动客户端是「客户端从没启动过 ⇒ 没有设备凭证」的唯一解。
-                放在这里而不是只放在 OAuth 弹窗里：本空态的「尝试从本机导入」
-                同样依赖客户端数据目录，两个入口的前置条件是一样的。 */}
+            {/* 本机导入与浏览器登录并列：客户端已登录但自动导入没出现时，这是最快的一步。 */}
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={onImport}
+              disabled={importing}
+              title={t("trae.page.accounts.emptyImportHint")}
+            >
+              {importing ? <Loader2 className="animate-spin" /> : <Download />}
+              {t("trae.page.accounts.emptyImportTry")}
+            </Button>
+            {/* 启动客户端是「客户端从没启动过 ⇒ 没有设备凭证」的唯一解。 */}
             <Button size="sm" variant="outline" onClick={onLaunch} disabled={launching}>
               {launching ? <Loader2 className="animate-spin" /> : <Rocket />}
               {t("trae.page.accounts.emptyLaunchClient")}
@@ -146,48 +140,42 @@ export function EmptyTraeCard({
               {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
               {t("trae.page.accounts.emptyRecheck")}
             </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={onImport}
-              disabled={importing}
-              title={t("trae.page.accounts.emptyImportHint")}
-            >
-              {importing ? <Loader2 className="animate-spin" /> : <Download />}
-              {t("trae.page.accounts.emptyImportTry")}
-            </Button>
           </div>
 
-          <div className="mt-4">
-            {/* 只有「目录在 **且** storage.json 在」才配写「已探测的登录态目录」——
-                目录存在只说明客户端跑过，不代表它写出过设备凭证（issue #136）。
-                拿一个没有 storage.json 的空壳目录当「探测结果」，用户会读成
-                「文件在、只是读不出」，于是反复重启客户端，永远解决不了。 */}
-            <p className="text-sm font-medium text-foreground/80">
-              {sessionPresent ? t("trae.page.accounts.emptyDetectedDir") : t("trae.page.accounts.emptyExpectedDir")}
+          <div className="mt-4 rounded-lg border border-border bg-muted/30 px-3.5 py-3">
+            <p className="text-sm text-foreground/80">
+              <span className="font-medium">{t("trae.page.accounts.emptyTroubleshootLabel")}</span>
+              {stateHint}
             </p>
-            <div className="mt-1.5 flex flex-wrap items-center gap-2">
-              <code className="min-w-0 break-all rounded-md border border-border bg-muted/40 px-2 py-1 font-mono text-[11px] text-muted-foreground">
-                {dataDir ? `${dataDir}\\User\\globalStorage\\storage.json` : t("trae.page.accounts.emptyNoDataDir")}
-              </code>
-              {!dataDirExists && (
-                <span className="text-xs text-warning">
-                  {t("trae.page.accounts.dataDirMissing")}
-                </span>
-              )}
-              {/* 目录在、文件不在：必须单独说一句，否则与上一行的「预期位置」自相矛盾
-                  （用户看着一个真实存在的目录，被告诉「预期位置」）。 */}
-              {dataDirExists && !storageJsonExists && (
-                <span className="text-xs text-warning">
-                  {t("trae.page.accounts.storageJsonMissing")}
-                </span>
+            <div className="mt-2.5">
+              {/* 只有「目录在 **且** storage.json 在」才配写「已探测的登录态目录」——
+                  目录存在只说明客户端跑过，不代表它写出过设备凭证（issue #136）。 */}
+              <p className="text-xs font-medium text-muted-foreground">
+                {sessionPresent ? t("trae.page.accounts.emptyDetectedDir") : t("trae.page.accounts.emptyExpectedDir")}
+              </p>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                <code className="min-w-0 break-all rounded-md border border-border bg-muted/40 px-2 py-1 font-mono text-[11px] text-muted-foreground">
+                  {dataDir ? `${dataDir}\\User\\globalStorage\\storage.json` : t("trae.page.accounts.emptyNoDataDir")}
+                </code>
+                {!dataDirExists && (
+                  <span className="text-xs text-warning">
+                    {t("trae.page.accounts.dataDirMissing")}
+                  </span>
+                )}
+                {/* 目录在、文件不在：必须单独说一句，否则与上一行的「预期位置」自相矛盾
+                    （用户看着一个真实存在的目录，被告诉「预期位置」）。 */}
+                {dataDirExists && !storageJsonExists && (
+                  <span className="text-xs text-warning">
+                    {t("trae.page.accounts.storageJsonMissing")}
+                  </span>
+                )}
+              </div>
+              {sessionPresent && (
+                <p className="mt-1.5 text-xs text-muted-foreground">
+                  {t("trae.page.accounts.emptyDirNote")}
+                </p>
               )}
             </div>
-            {sessionPresent && (
-              <p className="mt-1.5 text-xs text-muted-foreground">
-                {t("trae.page.accounts.emptyDirNote")}
-              </p>
-            )}
           </div>
         </div>
       </div>

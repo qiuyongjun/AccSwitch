@@ -210,14 +210,14 @@ export const zh = {
   // =====================================================================
   // trae-oauth-login-dialog.tsx —— OAuth 网页登录
   // =====================================================================
-  "trae.comp.oauth.title": "OAuth 网页登录 · {variant}",
+  "trae.comp.oauth.title": "浏览器登录 · {variant}",
   "trae.comp.oauth.desc.lead": "在浏览器中登录",
-  "trae.comp.oauth.desc.mid": "并授权，应用会自动接住回调并把账号采集到",
-  "trae.comp.oauth.desc.tail": "的账号库，无需粘贴任何令牌。",
+  "trae.comp.oauth.desc.mid": "并授权，应用会自动接住回调并把账号加入",
+  "trae.comp.oauth.desc.tail": "的账号库，无需粘贴令牌，且可自动续期。",
   "trae.comp.oauth.error.fallback": "登录失败",
-  "trae.comp.oauth.error.timeout": "等待授权超时（{seconds} 秒）。请确认浏览器里已完成授权；若已授权但仍超时，通常是授权页没有把回调打回本机监听端口（端口见下方）。可先关闭弹窗后重试；若反复超时，请确认本机 17388 端口未被其它程序占用。也可改用「导入本机账号」。",
-  "trae.comp.oauth.start": "开始 {variant} 网页登录",
-  "trae.comp.oauth.startBusy": "正在为 {variant} 发起登录…",
+  "trae.comp.oauth.error.timeout": "等待授权超时（{seconds} 秒）。请确认浏览器里已完成授权；若已授权但仍超时，通常是授权页没有把回调打回本机监听端口（端口见下方）。可先关闭弹窗后重试；若反复超时，请确认本机 17388 端口未被其它程序占用。也可改用「从本机导入」。",
+  "trae.comp.oauth.start": "开始 {variant} 浏览器登录",
+  "trae.comp.oauth.startBusy": "正在为 {variant} 发起浏览器登录…",
   "trae.comp.oauth.waiting": "正在等待授权，请在浏览器完成登录…",
   "trae.comp.oauth.remaining": "剩余 {time}",
   "trae.comp.oauth.callback": "本机回调监听：",

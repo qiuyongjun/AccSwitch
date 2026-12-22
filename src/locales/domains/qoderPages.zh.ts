@@ -19,16 +19,15 @@ export const zh = {
 
   "qoder.page.accounts.empty.title": "这个区域还没有 Qoder 账号",
   "qoder.page.accounts.empty.description":
-    "可以从本机已登录的 Qoder 客户端导入，或粘贴一个 PAT。",
+    "用「浏览器登录」授权一次，或从本机已登录的 Qoder 客户端导入；也可以粘贴 PAT 或导入备份。",
   "qoder.page.accounts.empty.action": "添加账号",
+  "qoder.page.accounts.empty.importLocal": "从本机导入",
   "qoder.page.accounts.empty.sources": "本机来源",
 
   "qoder.page.accounts.import.description":
     "只读探测桌面版与 CLI 的登录态。不会修改客户端里的任何文件。",
   "qoder.page.accounts.import.result": "新增 {imported} 个，更新 {updated} 个",
   "qoder.page.accounts.import.none": "两处来源都没有可导入的账号",
-  "qoder.page.accounts.addDrawer.notInstalled":
-    "两处本机来源都未检测到。可以先用官方客户端登录后导入，或直接粘贴 PAT。",
 
   "qoder.page.accounts.source.desktop": "Qoder 桌面版",
   "qoder.page.accounts.source.cli": "Qoder CLI",
@@ -198,17 +197,15 @@ export const zh = {
   "qoder.page.usage.creditsView.partial": "{n} 个账号读取失败（其余照常显示）",
 
   // ── OAuth 设备授权（2026-10-15 补齐：能力声明里早就有 oauth，此前是空头支票） ──
-  "qoder.page.accounts.oauth.title": "设备码登录",
+  "qoder.page.accounts.oauth.title": "浏览器登录（设备码）",
   "qoder.page.accounts.oauth.description":
-    "在浏览器里完成 Qoder 授权，回到这里会自动采集账号（双区域的授权页不同，由当前作用域决定）。",
+    "在浏览器里完成 Qoder 授权，回到这里会自动采集账号（国内版 / 国际版的授权页不同，由当前作用域决定）。",
   "qoder.page.accounts.oauth.start": "开始登录",
   "qoder.page.accounts.oauth.starting": "正在发起…",
   "qoder.page.accounts.oauth.waiting": "等待浏览器完成授权…",
   "qoder.page.accounts.oauth.collected": "已采集账号：{name}",
   "qoder.page.accounts.oauth.failed": "登录失败",
   "qoder.page.accounts.oauth.close": "关闭",
-  "qoder.page.accounts.oauth.entry": "设备码登录",
-  "qoder.page.accounts.oauth.entryDesc": "用浏览器授权，适合本机还没装 Qoder 客户端的情况",
 
   // ── 回收站（软删除）──
   "qoder.page.accounts.trash.restored": "已恢复 {name}",

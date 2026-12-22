@@ -16,7 +16,6 @@ export const zh = {
   // TraeAccountsPage.tsx —— 「账号管理」页
   // =====================================================================
   "trae.page.accounts.title": "账号",
-  "trae.page.accounts.subtitle": "管理 {line} 账号的登录凭据、签到与登录态切换。与 WorkBuddy 的账号库彼此独立。",
   "trae.page.accounts.loadFailed": "无法读取 Trae 数据",
   "trae.page.accounts.probeUnknown": "未能读取本机客户端状态（探测失败或后端未返回数据）。这不代表客户端未安装 —— 请点「重新检测」重试。",
 
@@ -110,12 +109,10 @@ export const zh = {
   "trae.page.accounts.importLocalUid": "{name} · UID {uid}",
   "trae.page.accounts.importLocalFailed": "导入本机账号失败",
 
-  // ---- 「添加与迁移账号」横幅 ----
-  "trae.page.accounts.addTitle": "添加与迁移账号",
-  "trae.page.accounts.addSubtitle": "快速接入新账号，或从已有环境恢复",
-  "trae.page.accounts.oauthLogin": "OAuth 网页登录",
+  // ---- 添加账号 / 首次上手入口 ----
+  "trae.page.accounts.oauthLogin": "浏览器登录（推荐）",
   "trae.page.accounts.pasteJwt": "粘贴 JWT",
-  "trae.page.accounts.pasteJwtTitle": "手动粘贴 Cloud-IDE-JWT（兜底方式，优先用上方网页登录）",
+  "trae.page.accounts.pasteJwtTitle": "手动粘贴令牌（仅兜底，优先用浏览器登录）",
 
   // ---- 首屏空态（`EmptyTraeCard`）----
   // ⚠️ 2026-10-10：原「客户端环境说明行」（`client` / `runtime` / `checkedTodayLabel` /
@@ -125,7 +122,7 @@ export const zh = {
   "trae.page.accounts.dataDirMissing": "（尚未生成，请先启动一次 Trae 并登录）",
   // ★ issue #136：目录在、storage.json 不在。与上一句是**两种不同状态**：
   //   上一句是「连目录都没有」，本句是「目录有了但客户端从没写出设备凭据」。
-  "trae.page.accounts.storageJsonMissing": "（目录存在，但 storage.json 还没生成 —— 客户端从未完成首次登录）",
+  "trae.page.accounts.storageJsonMissing": "（目录存在，但客户端还没写出登录态文件 —— 请完成一次客户端登录）",
 
   // ---- 账号工具栏 ----
   "trae.page.accounts.sectionTitle": "账号",
@@ -208,8 +205,8 @@ export const zh = {
 
   // ---- 粘贴 JWT 添加账号 ----
   "trae.page.accounts.addDialogTitle": "粘贴 JWT 添加账号",
-  "trae.page.accounts.addDialogDesc": "兜底方式，仅在无法使用网页登录时使用。填 `Cloud-IDE-JWT …` 令牌（可从代理日志或旧版客户端的明文存储中取得）。用户名留空时按 UID 尾部自动命名。",
-  "trae.page.accounts.addDialogNote": "注意：这种方式添加的账号无法自动续期，登录过期后需要重新粘贴；网页登录的账号会自动续期。",
+  "trae.page.accounts.addDialogDesc": "仅在无法使用浏览器登录时的兜底方式。填 `Cloud-IDE-JWT …` 令牌；用户名留空时按 UID 尾部自动命名。",
+  "trae.page.accounts.addDialogNote": "注意：这种方式添加的账号无法自动续期，登录过期后需要重新粘贴；浏览器登录的账号会自动续期。",
   "trae.page.accounts.addDialogName": "账号名（可选）",
   "trae.page.accounts.addDialogNamePlaceholder": "例如 主号",
   "trae.page.accounts.addDialogGroup": "分组（可选）",
@@ -218,24 +215,21 @@ export const zh = {
   "trae.page.accounts.addFailed": "添加失败",
   "trae.page.accounts.add": "添加",
 
-  // ---- 空态卡 ----
+  // ---- 空态卡（行动优先，技术细节放进「仍识别不到？」）----
   "trae.page.accounts.emptyTitle": "还没有 Trae 账号",
-  "trae.page.accounts.emptyReasons": "可能原因：",
-  "trae.page.accounts.emptyReasonNotInstalled": "未安装 Trae 桌面客户端",
-  "trae.page.accounts.emptyReasonNoSession": "客户端已安装，但当前无可用登录态",
-  "trae.page.accounts.emptyReasonEncryptedLead": "客户端已登录，但凭据是加密存储的",
-  "trae.page.accounts.emptyReasonEncryptedMid": "——Trae 1.107.x 起不再把明文 JWT 写入",
-  "trae.page.accounts.emptyReasonEncryptedTail": "，因此本机导入读不到它。这是**当前版本最常见**的原因。",
-  "trae.page.accounts.emptyReasonEmpty": "账号库为空，且尚未通过网页登录或备份文件添加过账号",
-  "trae.page.accounts.emptyRecommendLabel": "推荐做法：",
-  "trae.page.accounts.emptyRecommendBody": "用「OAuth 网页登录」在浏览器里登录一次并授权。应用会自己接住回调，无需查找任何本地文件，也无需粘贴令牌——这是唯一不受加密存储影响的方式。",
+  "trae.page.accounts.emptyLead": "已在本机登录 Trae 客户端时，打开本页会自动把当前账号加入列表；没有出现就选一种方式添加。",
+  "trae.page.accounts.emptyTroubleshootLabel": "仍识别不到？",
+  "trae.page.accounts.emptyHintNotInstalled": "未检测到 Trae 客户端。可以先安装并登录客户端，或直接使用「浏览器登录」。",
+  "trae.page.accounts.emptyHintNotLaunched": "客户端已安装但还没启动过。启动一次并完成登录，账号会自动出现在这里。",
+  "trae.page.accounts.emptyHintNotLoggedIn": "客户端数据目录已就绪，但还没写出登录态文件。请在 Trae 客户端完成登录，再点「重新检测」。",
+  "trae.page.accounts.emptyHintUnreadable": "本机已有登录态文件，但当前没读到可用账号：可能尚未登录、登录态副本已过期或不可读，或当前区域选错（国内版 / 国际版）。可点「重新检测」「从本机导入」，或直接使用「浏览器登录」。",
   "trae.page.accounts.emptyRecheck": "重新检测",
-  "trae.page.accounts.emptyImportHint": "仅适用于旧版客户端或凭据仍是明文的安装；1.107.x 起通常读不到",
-  "trae.page.accounts.emptyImportTry": "尝试从本机导入",
+  "trae.page.accounts.emptyImportHint": "读取客户端 storage.json 中的登录态（含 1.107.x 的加密副本）；已登录后可直接尝试",
+  "trae.page.accounts.emptyImportTry": "从本机导入",
   "trae.page.accounts.emptyDetectedDir": "已探测的登录态目录：",
   "trae.page.accounts.emptyExpectedDir": "客户端数据目录（预期位置）：",
   "trae.page.accounts.emptyNoDataDir": "尚未探测到客户端数据目录",
-  "trae.page.accounts.emptyDirNote": "该文件在新版客户端里已不再保存明文凭据；仅供确认客户端数据目录位置。",
+  "trae.page.accounts.emptyDirNote": "本机导入会直接解密这里保存的登录态副本（新版客户端为加密存储）。",
   "trae.page.accounts.emptyLaunchClient": "启动客户端",
 
   // =====================================================================

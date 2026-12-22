@@ -156,14 +156,14 @@ export const en = {
   // =====================================================================
   // trae-oauth-login-dialog.tsx —— OAuth web login
   // =====================================================================
-  "trae.comp.oauth.title": "OAuth web login · {variant}",
+  "trae.comp.oauth.title": "Browser sign-in · {variant}",
   "trae.comp.oauth.desc.lead": "Sign in to",
   "trae.comp.oauth.desc.mid": "in your browser and authorize. The app catches the callback automatically and adds the account to",
-  "trae.comp.oauth.desc.tail": "'s account library — no token pasting needed.",
+  "trae.comp.oauth.desc.tail": "'s account library — no token pasting needed, and the account renews automatically.",
   "trae.comp.oauth.error.fallback": "Sign-in failed",
-  "trae.comp.oauth.error.timeout": "Timed out waiting for authorization ({seconds}s). Confirm that you finished authorizing in the browser; if you did and it still timed out, the authorization page usually failed to send the callback back to the local listening port (see the port below). Close this dialog and try again; if it keeps timing out, make sure port 17388 on this machine is not taken by another program. You can also use “Import local accounts” instead.",
-  "trae.comp.oauth.start": "Start {variant} web sign-in",
-  "trae.comp.oauth.startBusy": "Starting sign-in for {variant}…",
+  "trae.comp.oauth.error.timeout": "Timed out waiting for authorization ({seconds}s). Confirm that you finished authorizing in the browser; if you did and it still timed out, the authorization page usually failed to send the callback back to the local listening port (see the port below). Close this dialog and try again; if it keeps timing out, make sure port 17388 on this machine is not taken by another program. You can also use “Import from this machine” instead.",
+  "trae.comp.oauth.start": "Start {variant} browser sign-in",
+  "trae.comp.oauth.startBusy": "Starting browser sign-in for {variant}…",
   "trae.comp.oauth.waiting": "Waiting for authorization; please finish signing in in your browser…",
   "trae.comp.oauth.remaining": "{time} left",
   "trae.comp.oauth.callback": "Local callback listener: ",

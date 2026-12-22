@@ -1682,6 +1682,8 @@ function QoderAccountsPanel({
         error={error}
         sources={sources}
         onAdd={() => setAddDrawerOpen(true)}
+        onImportLocal={() => void onImportLocal()}
+        importing={importing}
         onReload={async () => {
           await reload();
         }}

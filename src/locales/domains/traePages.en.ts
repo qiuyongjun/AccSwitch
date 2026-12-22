@@ -9,7 +9,6 @@ export const en = {
   // TraeAccountsPage.tsx — Accounts page
   // =====================================================================
   "trae.page.accounts.title": "Accounts",
-  "trae.page.accounts.subtitle": "Manage credentials, check-in and sign-in state for {line} accounts. The account store is kept separate from WorkBuddy's.",
   "trae.page.accounts.loadFailed": "Cannot read Trae data",
   "trae.page.accounts.probeUnknown": "Could not read the local client status (probe failed or the backend returned nothing). This does NOT mean the client is not installed — click “Re-check” to retry.",
 
@@ -95,12 +94,10 @@ export const en = {
   "trae.page.accounts.importLocalUid": "{name} · UID {uid}",
   "trae.page.accounts.importLocalFailed": "Failed to import local account",
 
-  // ---- "Add & migrate accounts" banner ----
-  "trae.page.accounts.addTitle": "Add & migrate accounts",
-  "trae.page.accounts.addSubtitle": "Add an account quickly, or restore from an existing environment",
-  "trae.page.accounts.oauthLogin": "OAuth web sign-in",
+  // ---- Add account / first-run entry ----
+  "trae.page.accounts.oauthLogin": "Browser sign-in (recommended)",
   "trae.page.accounts.pasteJwt": "Paste JWT",
-  "trae.page.accounts.pasteJwtTitle": "Paste Cloud-IDE-JWT manually (fallback — prefer the web sign-in above)",
+  "trae.page.accounts.pasteJwtTitle": "Paste a token manually (fallback only — prefer browser sign-in)",
 
   // ---- First-run empty state (`EmptyTraeCard`) ----
   // 2026-10-10: the old "client environment line" keys were deleted along with that strip
@@ -108,7 +105,7 @@ export const en = {
   // Only the key still referenced by `EmptyTraeCard` remains.
   "trae.page.accounts.dataDirMissing": "(Not created yet — start Trae once and sign in first)",
   // issue #136: directory exists but storage.json does not — a different state from the line above.
-  "trae.page.accounts.storageJsonMissing": "(Directory exists, but storage.json was never written — the client has not completed its first sign-in)",
+  "trae.page.accounts.storageJsonMissing": "(Directory exists, but the client has not written a sign-in state file yet — complete one client sign-in)",
 
   // ---- Accounts toolbar ----
   "trae.page.accounts.sectionTitle": "Accounts",
@@ -183,8 +180,8 @@ export const en = {
 
   // ---- Add account by pasting JWT ----
   "trae.page.accounts.addDialogTitle": "Add account by pasting JWT",
-  "trae.page.accounts.addDialogDesc": "A fallback for when web sign-in is unavailable. Paste the `Cloud-IDE-JWT …` token (grab it from the proxy log or the plaintext storage of older clients). If the name is left empty, the account is named after the UID suffix.",
-  "trae.page.accounts.addDialogNote": "Note: accounts added this way cannot renew automatically and must be pasted again after sign-in expires; accounts added via web sign-in renew automatically.",
+  "trae.page.accounts.addDialogDesc": "A fallback only when browser sign-in is unavailable. Paste a `Cloud-IDE-JWT …` token; if the name is left empty, the account is named after the UID suffix.",
+  "trae.page.accounts.addDialogNote": "Note: accounts added this way cannot renew automatically and must be pasted again after sign-in expires; accounts added via browser sign-in renew automatically.",
   "trae.page.accounts.addDialogName": "Account name (optional)",
   "trae.page.accounts.addDialogNamePlaceholder": "e.g. Main account",
   "trae.page.accounts.addDialogGroup": "Group (optional)",
@@ -193,24 +190,21 @@ export const en = {
   "trae.page.accounts.addFailed": "Failed to add",
   "trae.page.accounts.add": "Add",
 
-  // ---- Empty state card ----
+  // ---- Empty state card (action first; technical details under "Still can't find it?") ----
   "trae.page.accounts.emptyTitle": "No Trae accounts yet",
-  "trae.page.accounts.emptyReasons": "Possible causes:",
-  "trae.page.accounts.emptyReasonNotInstalled": "The Trae desktop client is not installed",
-  "trae.page.accounts.emptyReasonNoSession": "The client is installed, but there is no usable sign-in state",
-  "trae.page.accounts.emptyReasonEncryptedLead": "You are signed in to the client, but the credentials are stored encrypted",
-  "trae.page.accounts.emptyReasonEncryptedMid": "— since Trae 1.107.x the plaintext JWT is no longer written to",
-  "trae.page.accounts.emptyReasonEncryptedTail": ", so importing from this machine cannot read it. This is the most common cause on current versions.",
-  "trae.page.accounts.emptyReasonEmpty": "The account store is empty and no account has been added yet via web sign-in or a backup file",
-  "trae.page.accounts.emptyRecommendLabel": "Recommended:",
-  "trae.page.accounts.emptyRecommendBody": "Sign in and authorize once in your browser with “OAuth web sign-in”. The app catches the callback itself — no local file to hunt for and no token to paste. It is the only path unaffected by encrypted storage.",
+  "trae.page.accounts.emptyLead": "If you are signed in to the Trae client on this machine, its current account is added automatically when this page opens. If it does not appear, pick a way to add it.",
+  "trae.page.accounts.emptyTroubleshootLabel": "Still can't find your account? ",
+  "trae.page.accounts.emptyHintNotInstalled": "No Trae client detected. Install and sign in to the client first, or use “Browser sign-in” directly.",
+  "trae.page.accounts.emptyHintNotLaunched": "The client is installed but has never been launched. Launch it and finish signing in; the account will appear here automatically.",
+  "trae.page.accounts.emptyHintNotLoggedIn": "The client data directory exists, but no sign-in state file has been written. Finish signing in in the Trae client, then click “Re-detect”.",
+  "trae.page.accounts.emptyHintUnreadable": "A sign-in state file exists, but no usable account was read: you may still be signed out, the sign-in copy may be expired or unreadable, or the wrong region (CN / Global) may be selected. Try “Re-detect”, “Import from this machine”, or “Browser sign-in”.",
   "trae.page.accounts.emptyRecheck": "Re-detect",
-  "trae.page.accounts.emptyImportHint": "Only for older clients or installs that still keep credentials in plaintext; usually unreadable since 1.107.x",
-  "trae.page.accounts.emptyImportTry": "Try importing from this machine",
+  "trae.page.accounts.emptyImportHint": "Reads the sign-in state in the client's storage.json (including the encrypted copy on 1.107.x); try it directly while signed in",
+  "trae.page.accounts.emptyImportTry": "Import from this machine",
   "trae.page.accounts.emptyDetectedDir": "Detected sign-in directory:",
   "trae.page.accounts.emptyExpectedDir": "Client data directory (expected location):",
   "trae.page.accounts.emptyNoDataDir": "No client data directory detected yet",
-  "trae.page.accounts.emptyDirNote": "This file no longer stores plaintext credentials in newer clients; it only confirms where the client data directory is.",
+  "trae.page.accounts.emptyDirNote": "Local import decrypts the sign-in copy stored here directly (newer clients keep it encrypted).",
   "trae.page.accounts.emptyLaunchClient": "Launch the client",
 
   // =====================================================================

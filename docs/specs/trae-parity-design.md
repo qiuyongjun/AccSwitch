@@ -829,6 +829,8 @@ graph TD
 
 本轮沿用 `AccountWorkbench`、`AccountTable`、`AccountBatchBar`、`AccountMoreMenu`、`AccountDetailDrawer` 及现有 shadcn/Radix 组件。平台页面负责 API 调用和数据适配，共用组件不直接判断平台或调用 API。保持既有登录、切换、重启确认、回收站、凭据保密及账号库归属规则。
 
+**本机账号识别（2026-12-22）**：Trae 1.107.x 不再把明文 JWT 写入 `storage.json` / `state.vscdb`，但客户端仍把当前登录态写入 `storage.json` 的 `iCubeAuthInfo://icube.cloudide` tc 信封；后端 `profile::local_login_from_dir` 以解密信封为主来源，明文与扩展日志只是「该目录没有信封键」时的兜底，因此 1.107.x 的本机导入仍然可用。Trae 账号页挂载或刷新后，若本区域客户端当前登录的 uid 不在账号库且也不在回收站中，会自动导入一次（按 uid 记账、失败静默，与 WorkBuddy 账号页同形）；已被用户软删除的账号不会被自动导入重新加回。空态卡改为**行动优先**：首屏先说明自动导入与「浏览器登录 / 从本机导入」主路径，技术性排障内容收敛到「仍识别不到？」并按 `installed / dataDirExists / storageJsonExists` 实际状态给下一步；OAuth 弹窗、添加账号抽屉与错误提示统一使用「浏览器登录」「从本机导入」两个说法。
+
 **Trae 快照提示（2026-12-07；谱系升级 2026-12-08）**：`snapshotState` 的代次判定以
 `trae/credential_lineage.json` 的**指纹 + 前驱链**为准：同指纹 = 同代；账号库是快照的后代 = `stale`；
 反之 = `newer`；两侧都登记过却互不为祖先 = `divergent`（两条独立登录会话，**不得按到期时间排序**）。

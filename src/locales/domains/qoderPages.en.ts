@@ -10,16 +10,15 @@ export const en = {
 
   "qoder.page.accounts.empty.title": "No Qoder account in this realm yet",
   "qoder.page.accounts.empty.description":
-    "Import from a signed-in Qoder client on this machine, or paste a PAT.",
+    "Use “Browser sign-in” once, or import from a signed-in Qoder client on this machine; you can also paste a PAT or import a backup.",
   "qoder.page.accounts.empty.action": "Add account",
+  "qoder.page.accounts.empty.importLocal": "Import from this machine",
   "qoder.page.accounts.empty.sources": "Sources on this machine",
 
   "qoder.page.accounts.import.description":
     "Read-only probe of the desktop app and CLI sessions. No client file is modified.",
   "qoder.page.accounts.import.result": "{imported} added, {updated} updated",
   "qoder.page.accounts.import.none": "Neither source has an importable account",
-  "qoder.page.accounts.addDrawer.notInstalled":
-    "Neither source was detected. Sign in with the official client first, or paste a PAT directly.",
 
   "qoder.page.accounts.source.desktop": "Qoder desktop",
   "qoder.page.accounts.source.cli": "Qoder CLI",
@@ -183,7 +182,7 @@ export const en = {
   "qoder.page.usage.creditsView.partial": "{n} accounts failed (others shown as usual)",
 
   // ── OAuth device authorization (added 2026-10-15: the capability was declared long ago) ──
-  "qoder.page.accounts.oauth.title": "Device-code sign-in",
+  "qoder.page.accounts.oauth.title": "Browser sign-in (device code)",
   "qoder.page.accounts.oauth.description":
     "Authorize Qoder in your browser; the account is collected here automatically. The two realms use different authorization pages, chosen by the current scope.",
   "qoder.page.accounts.oauth.start": "Start sign-in",
@@ -192,8 +191,6 @@ export const en = {
   "qoder.page.accounts.oauth.collected": "Account collected: {name}",
   "qoder.page.accounts.oauth.failed": "Sign-in failed",
   "qoder.page.accounts.oauth.close": "Close",
-  "qoder.page.accounts.oauth.entry": "Device-code sign-in",
-  "qoder.page.accounts.oauth.entryDesc": "Authorize in a browser — useful when the Qoder client is not installed",
 
   // ── Recycle bin (soft delete) ──
   "qoder.page.accounts.trash.restored": "Restored {name}",

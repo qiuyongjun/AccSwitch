@@ -2215,6 +2215,65 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
   const clientMissing = regionStatus?.installed === false && !probeUnknown;
 
   /**
+   * 自动导入「客户端已登录、但还不在账号库里」的当前账号（对齐 WorkBuddy 账号页）。
+   *
+   * ## 为什么必须补这一条
+   *
+   * Trae 客户端登录后，账号库不会自动多出这条记录；旧实现只能靠用户在空态卡点
+   * 「尝试从本机导入」。而 1.107.x 起客户端不再保存明文 JWT，旧空态文案又写着
+   * 「本机导入读不到」，用户看到空列表就以为识别不了 —— 明明后端的 tc 信封主来源
+   * （`profile::local_login_from_dir`）能正常解密出 `storage.json` 里的登录态。
+   *
+   * 这里与 WorkBuddy 的 `autoImportTriedUids` 同一做法：**按 uid 记账**、每个 uid
+   * 只试一次；成功才回读账号列表与辅助快照，失败静默（空态卡与「添加账号」抽屉仍有
+   * 手动入口与报错）。
+   *
+   * 导入前还必须查一次回收站：用户删除当前登录账号后账号库会去掉该 uid，但客户端
+   * 登录态不变、快照仍报告它；若不排除已软删除的 uid，自动导入会立刻把刚删的账号
+   * 新建回账号库（删除被静默撤销，回收站还留下同 uid 副本）。
+   */
+  const autoImportTriedUids = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (api.isDemoMode() || loading || !overview || !snapshot) return;
+    const currentProgram = regionStatus?.programs.find(
+      (program) => Boolean(logins[program.variant]?.userId),
+    );
+    if (!currentProgram) return;
+    const uid = logins[currentProgram.variant]?.userId;
+    if (!uid || accounts.some((account) => account.userId === uid)) return;
+    const triedKey = `${scope}:${currentProgram.variant}:${uid}`;
+    if (autoImportTriedUids.current.has(triedKey)) return;
+    autoImportTriedUids.current.add(triedKey);
+    void (async () => {
+      try {
+        // 已软删除进回收站的账号不得被自动导入复活（跨页面挂载同样成立）。
+        const trash = await api.accountTrashList(scope);
+        if (
+          (trash.entries ?? []).some(
+            (entry) => entry.userId === uid || entry.key === uid,
+          )
+        ) {
+          return;
+        }
+        await api.traeImportLocalAccount(currentProgram.variant);
+        await Promise.all([refreshAccounts(), refreshSnapshot()]);
+      } catch {
+        /* 回收站不可读或本机登录态副本不可用时静默：空态卡仍给出手动出口。 */
+      }
+    })();
+  }, [
+    accounts,
+    loading,
+    logins,
+    overview,
+    refreshAccounts,
+    refreshSnapshot,
+    regionStatus,
+    scope,
+    snapshot,
+  ]);
+
+  /**
    * 「客户端环境」那一行要用的**本区域**客户端状态。
    *
    * ## ★ 为什么不能再用 `env`（`get_trae_env`）—— 用户报障现场
