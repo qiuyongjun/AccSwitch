@@ -13,7 +13,9 @@
 //! - **快照槽位**（`profiles[_<variant>]/<uid>`）：切换流程恢复的就是它。
 //! - **客户端实时目录**：直接启动 Trae 读的是它。客户端**未运行**且实时目录
 //!   仍属于该账号时，必须先同步它再更新快照，否则「只修快照」挡不住启动降级；
-//!   客户端**运行中**则跳过（客户端是这一代的所有者，由它的保存流程接管）。
+//!   客户端**运行中**则跳过实时目录（客户端是这一代的所有者），但快照槽位不受
+//!   客户端锁影响，仍会用账号库当前一代收敛 —— 账号库这一代通常正是刚从实时
+//!   目录采纳上来的。
 //!
 //! ## 边界（改之前先读）
 //!
@@ -83,6 +85,26 @@ pub(crate) fn update_snapshot_credentials_locked(
     variant: TraeVariant,
     user_id: &str,
 ) -> Result<SnapshotUpdateOutcome, String> {
+    update_snapshot_credentials_impl(variant, user_id, platform::is_running_for(variant))
+}
+
+/// 同 [`update_snapshot_credentials_locked`]，但由调用方提供「客户端是否运行中」的取证。
+///
+/// 自动补存已经持锁并做过 [`platform::is_running_for`]，不必重复探测进程表；
+/// 单测也用它固定运行态。取证为 `true` 时只写快照槽位，**绝不写实时目录**。
+pub(crate) fn update_snapshot_credentials_with_running(
+    variant: TraeVariant,
+    user_id: &str,
+    client_running: bool,
+) -> Result<SnapshotUpdateOutcome, String> {
+    update_snapshot_credentials_impl(variant, user_id, client_running)
+}
+
+fn update_snapshot_credentials_impl(
+    variant: TraeVariant,
+    user_id: &str,
+    client_running: bool,
+) -> Result<SnapshotUpdateOutcome, String> {
     let account = account::find_for(variant, user_id).ok_or("账号不存在")?;
     if account.jwt.trim().is_empty() {
         return Err("账号库没有可用的 JWT，无法更新快照".into());
@@ -131,20 +153,22 @@ pub(crate) fn update_snapshot_credentials_locked(
     }
 
     // 客户端此刻登录着这个账号：
-    // - 运行中 ⇒ 客户端是这一代的所有者，快照由「保存登录态 / 自动补存」更新；
+    // - 运行中 ⇒ **不写实时目录**（客户端是这一代的所有者，文件也被它持有），
+    //   但快照槽位不属于运行中的客户端，仍继续用账号库当前一代收敛它 ——
+    //   账号库这一代通常正是请求前同步刚从实时目录采纳上来的，否则「快照较旧」
+    //   会一直挂到用户手动「保存登录态」；
     // - 已关闭 ⇒ 先把**实时目录**同步到同一代（用户直接启动客户端读的就是它，
     //   只更新快照挡不住启动降级），再继续更新快照。
     let mut live_synced = false;
+    let mut live_dir_skipped_running = false;
     if let Some(live) = credential_sync::live_credential_for(variant) {
         if live.user_id == user_id {
-            if platform::is_running_for(variant) {
-                return Ok(outcome(
-                    false,
-                    "客户端正运行并登录着该账号，快照交由客户端的保存流程更新",
-                ));
+            if client_running {
+                live_dir_skipped_running = true;
+            } else {
+                live_synced =
+                    sync_live_dir_locked(variant, user_id, &account, refresh_exp, &account_fp)?;
             }
-            live_synced =
-                sync_live_dir_locked(variant, user_id, &account, refresh_exp, &account_fp)?;
         }
     }
 
@@ -189,6 +213,8 @@ pub(crate) fn update_snapshot_credentials_locked(
         true,
         if live_synced {
             "已同步客户端实时目录，并用账号库最新凭据更新快照"
+        } else if live_dir_skipped_running {
+            "客户端运行中（未写实时目录），已用账号库最新凭据更新快照"
         } else {
             "已用账号库最新凭据更新快照"
         },
@@ -1004,6 +1030,59 @@ mod tests {
         let error = update_snapshot_credentials_locked(TraeVariant::TraeWork, uid)
             .expect_err("不同会话必须拒绝");
         assert!(error.contains("不是同一条登录会话"), "{error}");
+    }
+
+    /// 客户端运行中且正登录该账号：不写实时目录，但仍用账号库当前一代更新快照槽位
+    /// （否则「快照较旧」会一直挂到用户手动「保存登录态」）。
+    #[test]
+    fn running_client_still_converges_snapshot_without_touching_live_dir() {
+        let _env = TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "1000000000000208";
+        seed_account(uid, 2000, Some("rt-new"));
+        let slot = seed_complete_snapshot(uid, 1000);
+
+        let live = platform::detect_data_dir_for(variant).expect("应能定位写侧数据目录");
+        let global = live.join("User").join("globalStorage");
+        std::fs::create_dir_all(&global).unwrap();
+        let live_storage = json!({
+            icube::CLOUDIDE_KEY: icube::test_support::synthetic_cloudide_envelope(uid, 1000),
+            icube::SERVER_DATA_KEY: "{}",
+            format!("{}dev-test-1", icube::ICUBE_DC_PREFIX):
+                icube::test_support::synthetic_device_envelope(),
+        });
+        let live_path = icube::storage_path_in_dir(&live);
+        std::fs::write(&live_path, serde_json::to_vec(&live_storage).unwrap()).unwrap();
+        let live_before = std::fs::read(&live_path).unwrap();
+
+        let outcome = update_snapshot_credentials_with_running(variant, uid, true)
+            .expect("客户端运行中收敛快照槽位不应失败");
+        assert!(outcome.updated, "{}", outcome.message);
+        assert!(outcome.message.contains("未写实时目录"), "{}", outcome.message);
+
+        // 槽位换到账号库这一代。
+        let cloudide = decrypt_cloudide(&slot);
+        assert_eq!(
+            jwt::normalize(cloudide["token"].as_str().expect("token")),
+            jwt::normalize(&crate::modules::trae::icube::test_support::bare_jwt(
+                uid, 2000
+            ))
+        );
+        assert_eq!(cloudide["refreshToken"], json!("rt-new"));
+        assert_eq!(
+            credential_sync::inspect_for(variant, uid).state,
+            SnapshotCredentialState::Current
+        );
+
+        // 实时目录（运行中的客户端）一个字节都不能动。
+        assert_eq!(std::fs::read(&live_path).unwrap(), live_before);
+        let live_cloudide = decrypt_cloudide(&live);
+        assert_eq!(
+            jwt::normalize(live_cloudide["token"].as_str().expect("token")),
+            jwt::normalize(&crate::modules::trae::icube::test_support::bare_jwt(
+                uid, 1000
+            ))
+        );
     }
 
     /// 客户端关闭、实时目录仍属该账号：先同步实时目录，再更新快照

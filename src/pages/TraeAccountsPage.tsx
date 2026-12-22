@@ -811,7 +811,14 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
             .map((item) => item.name || item.userId)
             .filter(Boolean)
             .join("、");
-          if (names) {
+          /* 客户端运行中时，后端会把旧快照槽位收敛到账号库当前一代；回读一次
+             让卡片上的「快照较旧」及时消失，但这不是整目录保存，不弹保存提示。 */
+          const converged = (result.refreshed ?? [])
+            .filter((item) => traeRegionOf(item.variant as TraeVariantId) === scope)
+            .map((item) => item.name || item.userId)
+            .filter(Boolean)
+            .join("、");
+          if (names || converged) {
             /* 先回读再报成功：卡片上的保存时间必须已经是这一代。
                回读失败**不影响「已保存」这个事实** —— 不能把已保存误报成保存失败。 */
             try {
@@ -820,7 +827,7 @@ function TraeAccountsPanel({ variant }: { variant: TraeRegionId }) {
               /* 忽略：下面仍按已保存报成功 */
             }
             if (seq !== autoSaveSeqRef.current || autoSaveVariantRef.current !== scope) return;
-            toast.success(t("trae.page.accounts.autosaveSaved", { names }));
+            if (names) toast.success(t("trae.page.accounts.autosaveSaved", { names }));
           }
           /* 真正的失败才提示；客户端运行中 / 没有变化属于正常跳过，后端不报错。
              同一轮可能有多条（两条产品线各一条）：**合并成一条**再弹 ——

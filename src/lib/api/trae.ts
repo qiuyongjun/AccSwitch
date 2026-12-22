@@ -637,6 +637,14 @@ export function traeAutosaveLogin(): Promise<{
     name: string | null;
     fileCount: number;
   }>;
+  /** 客户端运行中时，只把旧快照槽位收敛到账号库当前一代的账号（没有整目录复制）。 */
+  refreshed?: Array<{
+    variant: string;
+    variantLabel: string;
+    userId: string;
+    name: string | null;
+    fileCount: number;
+  }>;
   errors: string[];
 }> {
   return call("trae_autosave_login");

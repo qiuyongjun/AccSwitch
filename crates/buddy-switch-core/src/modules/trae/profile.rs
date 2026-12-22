@@ -3684,6 +3684,8 @@ pub struct AutosaveOutcome {
     pub user_id: String,
     pub file_count: u64,
     pub adopted_fingerprint: Option<String>,
+    /// 客户端运行中，仅把旧快照槽位的凭据收敛到账号库当前一代（没有整目录复制）。
+    pub credentials_only: bool,
 }
 
 /// 自动保存 / 更新「客户端当前登录账号」的登录态快照（幂等、**不关客户端**）。
@@ -3693,7 +3695,11 @@ pub struct AutosaveOutcome {
 /// 快照是切换 Trae 账号的前提，但用户不知道「登录态快照」是什么，也不该被要求
 /// 手动点「保存登录态」。所以只要**条件允许**，就把客户端此刻的登录态顺手存下来。
 ///
-/// ## 触发条件（全部满足才写）
+/// ## 两条路径
+///
+/// ### 客户端未在运行：整目录补存 / 更新
+///
+/// 满足以下条件时，把客户端此刻的登录态整份复制到账号槽位：
 ///
 /// 1. 客户端数据目录在，且能解出**客户端自己记录的**登录 uid（不拿 `current_account.txt` 猜）；
 /// 2. 该账号在账号库里 —— 否则会留下界面不可见、也永远不会被切到的孤儿槽位；
@@ -3705,7 +3711,17 @@ pub struct AutosaveOutcome {
 /// 覆盖方向永远是「新 → 旧」：实时凭据解不出 / 比快照旧时一律不动，
 /// 旧快照不会被更旧的实时状态回灌。
 ///
-/// 返回 `Some(结果)` = 本次真的保存了；`None` = 条件不满足（静默跳过）。
+/// ### 客户端在运行：只收敛已有快照槽位的凭据
+///
+/// 不复制实时目录；若当前登录账号在账号库中、且已有快照槽位，会用账号库当前一代
+/// 就地更新槽位（只写槽位，不写运行中的客户端），成功后返回
+/// `credentials_only = true`、`file_count = 0` 的结果；槽位缺失 / 同代 / 不满足
+/// 更新条件时静默返回 `None`，失败只留日志。
+///
+/// ## 返回值
+///
+/// `Some(结果)` = 本次真的有写入（`credentials_only = false` 是整目录补存，
+/// `true` 是运行中仅收敛槽位凭据）；`None` = 条件不满足（静默跳过）。
 /// 客户端还在跑时不要调用 [`save_current_login_for`] 兜底：那会关掉并重启客户端。
 pub fn autosave_login_for(variant: TraeVariant) -> Result<Option<AutosaveOutcome>, String> {
     let _profile_guard = profile_op_lock();
@@ -3741,7 +3757,45 @@ fn autosave_login_impl(
         .accounts
         .iter()
         .any(|record| account::resolve_user_id(record) == user_id);
-    if !known || client_running || !client_state_looks_complete(&dir) {
+    if !known {
+        return Ok(None);
+    }
+    if client_running {
+        // 客户端持有这一代：不能复制实时目录（文件被锁，且客户端自己会续期），
+        // 但账号库可能已经比快照槽位新（请求前同步刚采纳了客户端的新凭据）。
+        // 快照槽位不受客户端锁影响，仍就地收敛到账号库当前一代 —— 只写槽位，
+        // 不写运行中的客户端；失败只留日志，不影响自动补存结果。
+        let has_slot = paths::profile_dir_for(variant, &user_id)
+            .is_some_and(|slot| slot.is_dir());
+        if has_slot {
+            match crate::modules::trae::snapshot_update::update_snapshot_credentials_with_running(
+                variant, &user_id, true,
+            ) {
+                Ok(outcome) if outcome.updated => {
+                    store::append_log(
+                        &paths::switcher_log_file_for(variant),
+                        &format!(
+                            "客户端运行中: 已用账号库凭据更新快照: user={user_id}（{}）",
+                            outcome.message
+                        ),
+                    );
+                    return Ok(Some(AutosaveOutcome {
+                        user_id,
+                        file_count: 0,
+                        adopted_fingerprint: None,
+                        credentials_only: true,
+                    }));
+                }
+                Ok(_) => {}
+                Err(error) => store::append_log(
+                    &paths::switcher_log_file_for(variant),
+                    &format!("客户端运行中自动更新快照失败: user={user_id} 原因={error}"),
+                ),
+            }
+        }
+        return Ok(None);
+    }
+    if !client_state_looks_complete(&dir) {
         return Ok(None);
     }
     // 守卫的取证目录与 `backup_to_slot_for` 的源目录同源；不合就静默跳过，交给用户手动保存。
@@ -3792,6 +3846,7 @@ fn autosave_login_impl(
         user_id,
         file_count: count,
         adopted_fingerprint,
+        credentials_only: false,
     }))
 }
 
@@ -5191,6 +5246,91 @@ mod tests {
         // ② 对照：没有采纳证据时，同代仍按「无法证实」中止（防假成功回归）。
         credential_gate_for_switch(variant, uid, false, true, None, &mut |_| {})
             .expect_err("没有采纳证据的同代仍须中止");
+    }
+
+    /// 客户端运行中：自动补存不做整目录复制，但仍把「账号库已领先」的旧快照槽位
+    /// 收敛到账号库当前一代，并报告为 `credentials_only`（不弹保存提示）。
+    #[test]
+    fn running_client_autosave_converges_stale_snapshot_without_copying_live() {
+        let _env = crate::modules::trae::test_support::TempEnv::empty();
+        let variant = TraeVariant::TraeWork;
+        let uid = "u-running-converge";
+        let data_dir = platform::detect_data_dir_for(variant).expect("应能定位写侧数据目录");
+        let live_global = data_dir.join("User").join("globalStorage");
+        std::fs::create_dir_all(&live_global).unwrap();
+        let live_storage = serde_json::json!({
+            icube::CLOUDIDE_KEY: icube::test_support::synthetic_cloudide_envelope(uid, 2000),
+            icube::SERVER_DATA_KEY: "{}",
+            format!("{}dev-1", icube::ICUBE_DC_PREFIX): icube::test_support::synthetic_device_envelope(),
+            "runningMarker": "must-not-be-copied",
+        });
+        let live_path = icube::storage_path_in_dir(&data_dir);
+        std::fs::write(&live_path, serde_json::to_vec(&live_storage).unwrap()).unwrap();
+        let live_before = std::fs::read(&live_path).unwrap();
+
+        // 账号库已推进到新一代（请求前同步刚从实时目录采纳上来的效果）。
+        let mut bindings = std::collections::HashMap::new();
+        bindings.insert(uid.to_string(), "dev-1".to_string());
+        account::save_accounts_for(
+            variant,
+            &account::AccountsFile {
+                accounts: vec![account::RawAccount {
+                    name: "running".into(),
+                    user_id: Some(uid.into()),
+                    jwt: icube::test_support::bare_jwt(uid, 2000),
+                    refresh_token: Some("rt-new".into()),
+                    added_at: None,
+                    updated_at: None,
+                    remark: None,
+                }],
+                device_bindings: bindings,
+            },
+        )
+        .unwrap();
+
+        // 快照槽位仍是旧一代（完整现场）。
+        let slot = paths::profile_dir_for(variant, uid).expect("槽位路径");
+        let slot_global = slot.join("User").join("globalStorage");
+        std::fs::create_dir_all(&slot_global).unwrap();
+        let slot_storage = serde_json::json!({
+            icube::CLOUDIDE_KEY: icube::test_support::synthetic_cloudide_envelope(uid, 1000),
+            icube::SERVER_DATA_KEY: "{}",
+            format!("{}dev-1", icube::ICUBE_DC_PREFIX): icube::test_support::synthetic_device_envelope(),
+        });
+        std::fs::write(
+            icube::storage_path_in_dir(&slot),
+            serde_json::to_vec(&slot_storage).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            credential_sync::inspect_for(variant, uid).state,
+            SnapshotCredentialState::Stale {
+                snapshot_exp: 1000,
+                account_exp: 2000
+            }
+        );
+
+        let outcome = autosave_login_impl(variant, true)
+            .expect("不应报错")
+            .expect("旧快照必须被收敛并报告");
+        assert_eq!(outcome.user_id, uid);
+        assert!(
+            outcome.credentials_only,
+            "运行中只收敛凭据，不做整目录复制"
+        );
+        assert_eq!(outcome.file_count, 0);
+        assert_eq!(
+            credential_sync::inspect_for(variant, uid).state,
+            SnapshotCredentialState::Current,
+            "快照槽位必须已收敛到账号库这一代"
+        );
+        // 实时目录未被整目录复制到槽位，实时目录本身也一个字节未动。
+        let slot_text = std::fs::read_to_string(icube::storage_path_in_dir(&slot)).unwrap();
+        assert!(
+            !slot_text.contains("runningMarker"),
+            "不得用实时目录覆盖槽位"
+        );
+        assert_eq!(std::fs::read(&live_path).unwrap(), live_before);
     }
 
     /// 铺一份「客户端实时目录」：写侧目录 + 完整的 `storage.json`（可去掉服务端数据）

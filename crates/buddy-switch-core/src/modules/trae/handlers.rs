@@ -830,28 +830,35 @@ pub fn save_login_for(variant: TraeVariant, user_id: &str) -> Result<Value, Stri
 /// 把「客户端此刻登录着」的账号存下来 —— 没有快照就补一份，旧快照则用更新的实时凭据覆盖。
 ///
 /// 设计约束见 [`profile::autosave_login_for`]：覆盖方向永远「新 → 旧」，
-/// 客户端运行时一律跳过（不为自动保存去关用户的 IDE）。
+/// 客户端运行时不做整目录复制（不为自动保存去关用户的 IDE），但仍会把当前登录
+/// 账号的旧快照槽位收敛到账号库当前一代（进 `refreshed`，不弹保存提示）。
 /// 失败只进 `errors`，**不阻断页面** —— 自动保存失败时用户仍可手动点「保存登录态」。
 pub fn autosave_logins() -> Value {
     let mut saved: Vec<Value> = Vec::new();
+    let mut refreshed: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for variant in TraeVariant::all() {
         match profile::autosave_login_for(variant) {
             Ok(Some(outcome)) => {
                 let name = account::display_name_for(variant, &outcome.user_id);
-                saved.push(json!({
+                let entry = json!({
                     "variant": variant.as_str(),
                     "variantLabel": variant.display_name(),
                     "userId": outcome.user_id,
                     "name": name,
                     "fileCount": outcome.file_count,
-                }));
+                });
+                if outcome.credentials_only {
+                    refreshed.push(entry);
+                } else {
+                    saved.push(entry);
+                }
             }
             Ok(None) => {}
             Err(error) => errors.push(format!("{}: {error}", variant.display_name())),
         }
     }
-    json!({ "saved": saved, "errors": errors })
+    json!({ "saved": saved, "refreshed": refreshed, "errors": errors })
 }
 
 /// 备份当前登录态到指定账号槽位（等价于 [`save_login`]，语义更贴近前端的「备份」按钮）。
