@@ -1058,7 +1058,11 @@ mod tests {
         let outcome = update_snapshot_credentials_with_running(variant, uid, true)
             .expect("客户端运行中收敛快照槽位不应失败");
         assert!(outcome.updated, "{}", outcome.message);
-        assert!(outcome.message.contains("未写实时目录"), "{}", outcome.message);
+        assert!(
+            outcome.message.contains("未写实时目录"),
+            "{}",
+            outcome.message
+        );
 
         // 槽位换到账号库这一代。
         let cloudide = decrypt_cloudide(&slot);

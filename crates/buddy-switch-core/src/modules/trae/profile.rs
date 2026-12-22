@@ -3765,8 +3765,7 @@ fn autosave_login_impl(
         // 但账号库可能已经比快照槽位新（请求前同步刚采纳了客户端的新凭据）。
         // 快照槽位不受客户端锁影响，仍就地收敛到账号库当前一代 —— 只写槽位，
         // 不写运行中的客户端；失败只留日志，不影响自动补存结果。
-        let has_slot = paths::profile_dir_for(variant, &user_id)
-            .is_some_and(|slot| slot.is_dir());
+        let has_slot = paths::profile_dir_for(variant, &user_id).is_some_and(|slot| slot.is_dir());
         if has_slot {
             match crate::modules::trae::snapshot_update::update_snapshot_credentials_with_running(
                 variant, &user_id, true,
@@ -5314,10 +5313,7 @@ mod tests {
             .expect("不应报错")
             .expect("旧快照必须被收敛并报告");
         assert_eq!(outcome.user_id, uid);
-        assert!(
-            outcome.credentials_only,
-            "运行中只收敛凭据，不做整目录复制"
-        );
+        assert!(outcome.credentials_only, "运行中只收敛凭据，不做整目录复制");
         assert_eq!(outcome.file_count, 0);
         assert_eq!(
             credential_sync::inspect_for(variant, uid).state,
