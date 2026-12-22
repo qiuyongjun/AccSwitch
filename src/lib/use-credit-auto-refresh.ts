@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useLocation } from "react-router-dom";
 
 import * as api from "@/lib/api";
+import { CREDIT_FRESHNESS_TTL_MS } from "@/lib/credit-freshness";
 import { platformOfPath } from "@/lib/platforms/registry";
 import { readLastScope } from "@/lib/scope";
 import type { Region } from "@/lib/types";
@@ -10,13 +11,15 @@ import { resolveRegion } from "@/lib/use-scope";
 import { selectRegionSlice, useAccountsStore } from "@/stores/accounts";
 
 /**
- * 界面积分的**新鲜度窗口**。
+ * 界面积分的**新鲜度窗口**（三平台统一契约，阈值见 `src/lib/credit-freshness.ts`）。
  *
  * 用户明确表示「通常自己点一键刷新」，因此这里不再保留 30 分钟静默定时器
  * （那会在任何页面、任何时间对全部账号打一轮上游，且用户完全看不见）。
- * 只在**进入 WorkBuddy 账号页**或窗口重新可见时检查一次：
- * - 距上次**覆盖全区的强制刷新**超过本窗口 ⇒ 强制刷新该区域；
+ * 只在**进入 WorkBuddy 账号页**、窗口重新可见 / 获得焦点时检查一次：
+ * - 距上次**覆盖全区的强制刷新**超过 `CREDIT_FRESHNESS_TTL_MS`（15 分钟）⇒ 强制刷新该区域；
  * - 否则只补「从未取到 / 上次失败」的条目，成功过的值不重复请求。
+ * 同一 TTL 也是 Qoder 账号页的额度新鲜窗口；积分 / 统计页只读缓存 + 手动同步。
+ * Trae 例外：积分由后端积分循环维护本地快照，页面只读快照、不打上游。
  *
  * ⚠️ 判据读 `creditFullRefreshedAt`，**不是** `creditRefreshedAt`：后者的写入方包含
  * `ensureCredits`（只补失败账号），存在长期失败账号时会 60 秒一次地把它推后，
@@ -24,7 +27,6 @@ import { selectRegionSlice, useAccountsStore } from "@/stores/accounts";
  *
  * 路由数据（网关选号权重、Trae 自动解冻）仍由后端后台循环刷新，与本钩子无关。
  */
-export const CREDIT_REFRESH_TTL_MS = 15 * 60 * 1000;
 
 /** 只认「WorkBuddy 账号页」：新作用域路由 `/s/wb-<region>/accounts` 与旧扁平路由。 */
 function isWorkbuddyAccountsPath(pathname: string): boolean {
@@ -54,7 +56,7 @@ function refreshIfStale(region: Region) {
   const ids = accounts.map((account) => account.id);
   if (ids.length === 0) return;
   const last = state.creditFullRefreshedAt[region] ?? 0;
-  if (last === 0 || Date.now() - last >= CREDIT_REFRESH_TTL_MS) {
+  if (last === 0 || Date.now() - last >= CREDIT_FRESHNESS_TTL_MS) {
     /* 不静默：进入页面就是可见上下文，静默刷新让用户看不出在刷新，
        只好再点一次「一键刷新」（白打一轮上游）。卡片对 loading 的处理是
        「有读数不顶掉内容、下方补一行小字」，不会闪烁。 */

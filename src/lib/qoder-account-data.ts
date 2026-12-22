@@ -18,8 +18,9 @@
  *    请求（实测 ~4s）。谁先回来谁先回调，本地程序位绝不等慢上游。
  * 2. **单路失败保留旧值**：某一路失败时该路回调不触发，快照里的旧值原样保留；
  *    整批失败也不清缓存（清空会把「暂时取不到」显示成「没有额度」）。
- * 3. **额度与签到都成功才刷新新鲜窗口**：任一失败时不写时间戳，下次重挂载仍会
- *    重试，不让失败被缓存 30 秒。
+ * 3. **两条新鲜窗口各管各的**（2026-12-22 统一积分契约）：额度走
+ *    `CREDIT_FRESHNESS_TTL_MS`（15 分钟，与 WorkBuddy 账号页同一闸门），签到保留
+ *    30 秒短窗口；每条通道**成功时**只写自己的时间戳，失败不写、下次重挂载仍会重试。
  * 4. **旧响应不覆盖当前**：按**作用域**维护请求序号；被取代的那一轮连回调都不发，
  *    收尾也不清「正在同步」。
  *
@@ -29,6 +30,7 @@
  * 测试可注入独立实例，避免用例之间互相污染。
  */
 import type { Scope } from "@/lib/scope";
+import { CREDIT_FRESHNESS_TTL_MS } from "@/lib/credit-freshness";
 import type {
   QoderCheckinRow,
   QoderCreditsRow,
@@ -43,20 +45,28 @@ export interface QoderEnrichmentSnapshot {
   programs: QoderProgramStatus[] | null;
 }
 
-/** 控制器持有的两份表：快照 + 新鲜窗口时间戳。 */
+/** 控制器持有的三份表：快照 + 额度 / 签到各自的新鲜窗口时间戳。 */
 export interface QoderEnrichmentStore {
   snapshots: Map<string, QoderEnrichmentSnapshot>;
-  fetchedAt: Map<string, number>;
+  /** 各作用域额度上次成功读取时刻（长窗口：统一积分 TTL）。 */
+  creditsFetchedAt: Map<string, number>;
+  /** 各作用域签到上次成功读取时刻（短窗口：30 秒）。 */
+  checkinFetchedAt: Map<string, number>;
 }
 
 export function createQoderEnrichmentStore(): QoderEnrichmentStore {
-  return { snapshots: new Map(), fetchedAt: new Map() };
+  return {
+    snapshots: new Map(),
+    creditsFetchedAt: new Map(),
+    checkinFetchedAt: new Map(),
+  };
 }
 
 /** 模块级默认 store：跨挂载 / 跨作用域复用，进程内唯一。 */
 const defaultStore = createQoderEnrichmentStore();
 
-export const QODER_ENRICHMENT_FRESH_MS = 30_000;
+/** 签到状态的新鲜窗口（非积分窗口，不随统一积分 TTL 改动）。 */
+export const QODER_CHECKIN_FRESH_MS = 30_000;
 
 /** 三路 loader 的最小返回形状（真实 API 函数结构兼容，测试可自由造假）。 */
 export interface QoderProgramsSource {
@@ -72,7 +82,14 @@ export interface QoderCheckinSource {
 
 export interface QoderAccountDataLoaders {
   loadPrograms(scope: Scope): Promise<QoderProgramsSource>;
-  loadCredits(scope: Scope): Promise<QoderCreditsSource>;
+  /**
+   * `options.force` 与 `load(scope, { force })` 同源：控制器强制回读时 loader 也必须
+   * 绕过自己的共享缓存（见 `fetchQoderCreditsView`），不能把 `force` 当普通读取吞掉。
+   */
+  loadCredits(
+    scope: Scope,
+    options?: { force?: boolean },
+  ): Promise<QoderCreditsSource>;
   loadCheckin(scope: Scope): Promise<QoderCheckinSource>;
 }
 
@@ -87,8 +104,8 @@ export interface QoderAccountDataCallbacks {
   onCheckin?(rows: Record<string, QoderCheckinRow>, unavailable: boolean): void;
   /** 签到失败（页面据此标记「已尝试」，避免补取永久挂起）。 */
   onCheckinFailed?(): void;
-  /** 新鲜窗口命中、本轮没发请求（同样算「已尝试」）。 */
-  onFreshSkipped?(): void;
+  /** 签到通道因新鲜窗口未重取（同样算「已尝试」）。 */
+  onCheckinWindowHit?(): void;
   /** 是否在飞（页头「正在同步」判据）。只在**当前批次**收尾时置回 false。 */
   onLoadingChange?(loading: boolean): void;
 }
@@ -97,7 +114,10 @@ export interface QoderAccountDataOptions {
   loaders: QoderAccountDataLoaders;
   callbacks?: QoderAccountDataCallbacks;
   store?: QoderEnrichmentStore;
-  freshMs?: number;
+  /** 签到状态的新鲜窗口（默认 30 秒；测试可注入小值）。 */
+  checkinFreshMs?: number;
+  /** 额度的新鲜窗口（默认统一积分 TTL；测试可注入小值）。 */
+  creditsFreshMs?: number;
   /** 可注入的时钟（测试用；默认 `Date.now`）。 */
   now?: () => number;
 }
@@ -116,7 +136,8 @@ export interface QoderAccountDataController {
 export function createQoderAccountData(options: QoderAccountDataOptions): QoderAccountDataController {
   const { loaders, callbacks = {} } = options;
   const store = options.store ?? defaultStore;
-  const freshMs = options.freshMs ?? QODER_ENRICHMENT_FRESH_MS;
+  const checkinFreshMs = options.checkinFreshMs ?? QODER_CHECKIN_FRESH_MS;
+  const creditsFreshMs = options.creditsFreshMs ?? CREDIT_FRESHNESS_TTL_MS;
   const now = options.now ?? Date.now;
 
   /** 每个作用域独立的请求序号：切区后的旧响应不得写新区的状态。 */
@@ -126,15 +147,28 @@ export function createQoderAccountData(options: QoderAccountDataOptions): QoderA
   return {
     async load(scope, loadOptions) {
       const force = loadOptions?.force === true;
+      const snapshot = store.snapshots.get(scope);
+      /* 两条窗口独立判定：额度长窗口（统一积分 TTL）、签到短窗口（30 秒）。
+         「没有快照」或「没有该通道的成功时间戳」（含被 `invalidate` 清掉）一律视为过期；
+         不能拿 `now() - 0 < TTL` 兜底 —— 注入小值时钟的测试里那会被误判成「还新鲜」。 */
+      const creditsFetchedAt = store.creditsFetchedAt.get(scope);
+      const checkinFetchedAt = store.checkinFetchedAt.get(scope);
+      const creditsFresh =
+        !force &&
+        snapshot !== undefined &&
+        creditsFetchedAt !== undefined &&
+        now() - creditsFetchedAt < creditsFreshMs;
+      const checkinFresh =
+        !force &&
+        snapshot !== undefined &&
+        checkinFetchedAt !== undefined &&
+        now() - checkinFetchedAt < checkinFreshMs;
 
-      if (!force) {
-        const snapshot = store.snapshots.get(scope);
-        const fetchedAt = store.fetchedAt.get(scope) ?? 0;
-        if (snapshot && now() - fetchedAt < freshMs) {
-          callbacks.onFreshSkipped?.();
-          return;
-        }
-      }
+      /* 签到窗口命中 ⇒ 本轮不重取签到，但仍要告诉页面「已尝试」（否则首屏签到补取
+         会把「窗口内不重复请求」当成「没试过」，再逐账号补一轮上游）。 */
+      if (checkinFresh) callbacks.onCheckinWindowHit?.();
+
+      if (creditsFresh && checkinFresh) return;
 
       const mySeq = (seqOf.get(scope) ?? 0) + 1;
       seqOf.set(scope, mySeq);
@@ -143,6 +177,7 @@ export function createQoderAccountData(options: QoderAccountDataOptions): QoderA
       callbacks.onLoadingChange?.(true);
 
       // 三路独立结算：失败只吃掉自己那一路，不拖垮 / 不拖慢其它两路。
+      // 窗口命中的通道本轮不发起请求（返回 null，快照合并时保留旧值）。
       const programTask = loaders.loadPrograms(scope).then(
         (view) => {
           if (!isLive()) return null;
@@ -152,29 +187,36 @@ export function createQoderAccountData(options: QoderAccountDataOptions): QoderA
         },
         () => null,
       );
-      const creditTask = loaders.loadCredits(scope).then(
-        (view) => {
-          if (!isLive()) return null;
-          const next = Object.fromEntries(view.accounts.map((row) => [row.uid, row]));
-          callbacks.onCredits?.(next);
-          callbacks.onCreditsLoaded?.(view.accounts);
-          return next;
-        },
-        () => null,
-      );
-      const checkinTask = loaders.loadCheckin(scope).then(
-        (view) => {
-          if (!isLive()) return null;
-          const rows = Object.fromEntries(view.accounts.map((row) => [row.uid, row]));
-          const unavailable = Boolean(view.unavailable);
-          callbacks.onCheckin?.(rows, unavailable);
-          return { rows, unavailable };
-        },
-        () => {
-          if (isLive()) callbacks.onCheckinFailed?.();
-          return null;
-        },
-      );
+      const creditTask: Promise<Record<string, QoderCreditsRow> | null> = creditsFresh
+        ? Promise.resolve(null)
+        : loaders.loadCredits(scope, { force }).then(
+            (view) => {
+              if (!isLive()) return null;
+              const next = Object.fromEntries(view.accounts.map((row) => [row.uid, row]));
+              callbacks.onCredits?.(next);
+              callbacks.onCreditsLoaded?.(view.accounts);
+              return next;
+            },
+            () => null,
+          );
+      const checkinTask: Promise<{
+        rows: Record<string, QoderCheckinRow>;
+        unavailable: boolean;
+      } | null> = checkinFresh
+        ? Promise.resolve(null)
+        : loaders.loadCheckin(scope).then(
+            (view) => {
+              if (!isLive()) return null;
+              const rows = Object.fromEntries(view.accounts.map((row) => [row.uid, row]));
+              const unavailable = Boolean(view.unavailable);
+              callbacks.onCheckin?.(rows, unavailable);
+              return { rows, unavailable };
+            },
+            () => {
+              if (isLive()) callbacks.onCheckinFailed?.();
+              return null;
+            },
+          );
 
       const [nextPrograms, nextCredits, nextCheckin] = await Promise.all([
         programTask,
@@ -195,13 +237,16 @@ export function createQoderAccountData(options: QoderAccountDataOptions): QoderA
           checkinUnavailable: nextCheckin?.unavailable ?? previous?.checkinUnavailable ?? false,
           programs: nextPrograms ?? previous?.programs ?? null,
         });
-        // 额度与签到**都成功**才开新鲜窗口；任一失败下次仍会重试。
-        if (nextCredits && nextCheckin) store.fetchedAt.set(scope, now());
       }
+      /* 每条通道各自按「本轮是否真的成功」推进新鲜窗口；失败不写，下次重挂载仍重试。 */
+      const at = now();
+      if (nextCredits) store.creditsFetchedAt.set(scope, at);
+      if (nextCheckin) store.checkinFetchedAt.set(scope, at);
     },
 
     invalidate(scope) {
-      store.fetchedAt.delete(scope);
+      store.creditsFetchedAt.delete(scope);
+      store.checkinFetchedAt.delete(scope);
     },
 
     peek(scope) {
@@ -217,4 +262,32 @@ export function createQoderAccountData(options: QoderAccountDataOptions): QoderA
 /** 读某作用域的快照（不创建控制器；供首屏占位与签到模型初值）。 */
 export function peekQoderEnrichment(scope: Scope): QoderEnrichmentSnapshot | undefined {
   return defaultStore.snapshots.get(scope);
+}
+
+/**
+ * 用别处（积分页 / 账号页一键刷新）刚取到的整区额度行写入默认快照。
+ *
+ * ## 为什么需要（共享视图缓存的**反向**同步，2026-12-22）
+ *
+ * 积分页刷新成功后若只写 `stores/resources` 的共享视图缓存，账号页控制器仍按自己的
+ * `creditsFetchedAt`（更早的一轮）判定「还新鲜」⇒ 15 分钟窗口内进入账号页会跳过
+ * 额度 loader、继续显示账号页那一轮旧读数 —— 用户刚点过「同步上游积分」却看不到新值。
+ * 把同一份成功读数写进默认快照并推进额度时间戳，账号页首屏直接读到新行，
+ * 也不会再为同一份数据多打一轮上游。
+ *
+ * 只更新 `credits` 与 `creditsFetchedAt`：签到 / 程序位沿用旧快照（没有旧快照时以空值
+ * 占位，**不写签到时间戳** —— 下次进入账号页仍按 30 秒窗口重取签到）。
+ */
+export function primeQoderCreditsFor(
+  scope: Scope,
+  rows: Record<string, QoderCreditsRow>,
+): void {
+  const previous = defaultStore.snapshots.get(scope);
+  defaultStore.snapshots.set(scope, {
+    credits: rows,
+    checkinRows: previous?.checkinRows ?? {},
+    checkinUnavailable: previous?.checkinUnavailable ?? false,
+    programs: previous?.programs ?? null,
+  });
+  defaultStore.creditsFetchedAt.set(scope, Date.now());
 }

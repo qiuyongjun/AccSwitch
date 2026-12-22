@@ -1313,6 +1313,76 @@ check("★ 积分刷新：单航班 · 全量时刻与任意请求时刻分离 �
   return "单航班复用 · 全量时刻独立 · TTL 读全量时刻 · 无 30 分钟定时器 · 一键刷新按层判定 · Qoder 快照契约 · 首屏签到补取 · 身份探测单航班";
 });
 
+check("★ 2026-12-22 积分新鲜度统一契约：切页不全量刷上游 · Qoder 两页共用整区视图缓存", () => {
+  /* 变异清单：
+       ① 统一 TTL 改回各页各写一份 / Qoder 积分页重新加回定时轮询 ⇒ 本条变红；
+       ② 删掉共享视图缓存，账号页与积分页各持一套 ⇒ 缓存模块断言变红；
+       ③ 账号页部分刷新不回写 / 不作废共享视图 ⇒ 页面断言变红；
+       ④ 控制器把 `force` 当普通读取（共享缓存的 peek 吞掉强制回读）⇒ 透传断言变红。 */
+  const freshness = stripComments(readCode("src/lib/credit-freshness.ts"));
+  if (!/export const CREDIT_FRESHNESS_TTL_MS = 15 \* 60 \* 1000;/.test(freshness)) {
+    throw new Error("统一积分新鲜度 TTL 不是 15 分钟 —— 三平台契约的单一出处被改");
+  }
+  const wbHook = stripComments(readCode("src/lib/use-credit-auto-refresh.ts"));
+  if (!/CREDIT_FRESHNESS_TTL_MS/.test(wbHook)) {
+    throw new Error("WorkBuddy 账号页 TTL 闸门没有使用统一常量");
+  }
+  const controller = stripComments(readCode("src/lib/qoder-account-data.ts"));
+  if (!/creditsFreshMs = options\.creditsFreshMs \?\? CREDIT_FRESHNESS_TTL_MS/.test(controller)) {
+    throw new Error("Qoder 账号页额度新鲜窗口没有使用统一常量");
+  }
+  if (!/checkinFreshMs = options\.checkinFreshMs \?\? QODER_CHECKIN_FRESH_MS/.test(controller)) {
+    throw new Error("Qoder 签到短窗口与额度窗口被混成一个（签到状态会被拖到 15 分钟才更新）");
+  }
+  if (!/loadCredits\(scope, \{ force \}\)/.test(controller)) {
+    throw new Error("Qoder 控制器没有把 force 透传给额度 loader —— 共享缓存的 peek 会吞掉强制回读");
+  }
+  const creditsPage = stripComments(readCode("src/pages/QoderCreditsPage.tsx"));
+  if (!/freshMs: CREDIT_FRESHNESS_TTL_MS/.test(creditsPage)) {
+    throw new Error("Qoder 积分页缓存没有使用统一积分 TTL");
+  }
+  if (/useAutoRefreshWhenVisible|CREDIT_REFRESH_INTERVAL_MS|setInterval\(/.test(creditsPage)) {
+    throw new Error("Qoder 积分页又有了自动轮询 —— 积分页的统一契约是「缓存 + 手动同步」");
+  }
+  if (!/resourceKeys\.qoder\.usageCredits\(scope\)/.test(creditsPage)) {
+    throw new Error("Qoder 积分页没有使用与账号页共用的整区视图缓存键");
+  }
+  if (!/primeQoderCreditsFor\(/.test(creditsPage)) {
+    throw new Error(
+      "Qoder 积分页刷新没有回填账号页控制器快照 —— 账号页 15 分钟内会按自己更早的快照继续显示旧读数",
+    );
+  }
+  if (!/export function primeQoderCreditsFor\(/.test(controller)) {
+    throw new Error("Qoder 控制器缺少积分页回填入口 primeQoderCreditsFor");
+  }
+  const cache = stripComments(readCode("src/lib/qoder-credits-cache.ts"));
+  for (const anchor of [
+    "peekFreshQoderCreditsView",
+    "writeQoderCreditsView",
+    "invalidateQoderCreditsView",
+    "fetchQoderCreditsView",
+  ]) {
+    if (!cache.includes(anchor)) throw new Error(`Qoder 共享额度视图缓存缺 \`${anchor}\``);
+  }
+  if (!/api\.qoderCredits\(scope\)/.test(cache)) {
+    throw new Error("Qoder 共享额度视图缓存没有走整区 qoder_credits 取数");
+  }
+  const qoderPage = stripComments(readCode("src/pages/QoderAccountsPage.tsx"));
+  if (!/writeQoderCreditsView\(scope, creditsResult\.value\)/.test(qoderPage)) {
+    throw new Error("账号页一键刷新没有把整区额度视图写回共享缓存 —— 积分页会继续显示旧视图");
+  }
+  const invalidations = (qoderPage.match(/invalidateQoderCreditsView\(scope\)/g) || []).length;
+  if (invalidations < 3) {
+    throw new Error(
+      `账号页部分刷新只作废了 ${invalidations} 处共享视图（单账号 / 勾选批量 / 单账号补取应各一处）`,
+    );
+  }
+  if (!/document\.addEventListener\("visibilitychange", refreshOnEvent\)[\s\S]{0,400}?loadEnrichment/.test(qoderPage)) {
+    throw new Error("Qoder 账号页缺少窗口可见 / 聚焦补查 —— 窗口恢复后要等切页才判定 TTL");
+  }
+  return "统一 TTL 单一出处 · 额度 / 签到窗口分离 · force 透传 · 积分页无轮询 · 视图缓存共享 · 账号页刷新回写 / 作废 · 可见性补查";
+});
+
 check("★ 冷启动提速（spec §12.9）：负缓存期保便宜层 · Trae 单航班 · 状态闸门只挡事件路径", () => {
   /* 变异清单（每条都对应一个**用户能看见**的退化）：
        ① 负缓存直接返回 None ⇒ 运行中新装客户端停在「未安装」占位，而「重新检测」

@@ -126,8 +126,18 @@ import { useQoderDetailModel } from "@/lib/use-qoder-detail-model";
 import { useQoderCheckinModel } from "@/lib/use-qoder-checkin-model";
 import type { FailedItem } from "@/lib/use-qoder-checkin-model";
 import { useQoderSwitchModel } from "@/lib/use-qoder-switch-model";
-import { peekQoderEnrichment } from "@/lib/qoder-account-data";
+import { peekQoderEnrichment, primeQoderCreditsFor } from "@/lib/qoder-account-data";
+import {
+  invalidateQoderCreditsView,
+  writeQoderCreditsView,
+} from "@/lib/qoder-credits-cache";
 import { useQoderAccountData } from "@/lib/use-qoder-account-data";
+
+/**
+ * 焦点 / 可见性触发补充数据补查的最小间隔（与 `useVisibleRevalidate` / WorkBuddy 状态刷新
+ * 同档 10 秒）：请求成功才写新鲜时间戳，窗口本身拦不住同一秒内的 alt-tab 抖动叠轮。
+ */
+const QODER_FOCUS_REFRESH_MIN_INTERVAL_MS = 10_000;
 
 
 /**
@@ -387,6 +397,32 @@ function QoderAccountsPanel({
       return;
     }
     void loadEnrichment();
+  }, [hasAccounts, loadEnrichment]);
+
+  /**
+   * 窗口重新可见 / 获得焦点时按同一套新鲜窗口补查一次（2026-12-22 统一契约，
+   * 对齐 WorkBuddy 账号页的 TTL 闸门）：额度 ≥15 分钟、签到 ≥30 秒才真正打上游；
+   * 两条窗口都命中时 `loadEnrichment` 直接返回、不发请求。
+   */
+  useEffect(() => {
+    if (!hasAccounts) return;
+    /* 初值取当前时刻而不是 `-Infinity`：挂载那一轮 `loadEnrichment` 已在前面发起，
+       若在它尚未落地时就让首次 focus 事件放行，会把同一批请求再叠一轮（控制器按序号
+       取代前一轮，白打一次上游）。与 `useVisibleRevalidate` 的 10 秒闸门同款口径。 */
+    let lastAt = performance.now();
+    function refreshOnEvent() {
+      if (document.visibilityState === "hidden") return;
+      const now = performance.now();
+      if (now - lastAt < QODER_FOCUS_REFRESH_MIN_INTERVAL_MS) return;
+      lastAt = now;
+      void loadEnrichment();
+    }
+    document.addEventListener("visibilitychange", refreshOnEvent);
+    window.addEventListener("focus", refreshOnEvent);
+    return () => {
+      document.removeEventListener("visibilitychange", refreshOnEvent);
+      window.removeEventListener("focus", refreshOnEvent);
+    };
   }, [hasAccounts, loadEnrichment]);
 
   /** `/` 键聚焦搜索框（与另两平台同一条规则）；在输入框里打字时不劫持。 */
@@ -731,6 +767,8 @@ function QoderAccountsPanel({
             setCredits((prev) => ({ ...prev, [current.uid]: current }));
             rememberCredits([current]);
             invalidateEnrichmentFreshness();
+            /* 单账号查询不是整区视图 ⇒ 作废积分页共用的整区缓存，避免它继续展示旧汇总。 */
+            invalidateQoderCreditsView(scope);
           } else if (kind === "checkin") {
             /* 只问这一个账号（批量接口传 1 个 id 即可，不新增「单账号」变体）。 */
             const map = await api.qoderCheckinStatusMap(scope, [account.uid]);
@@ -1031,6 +1069,8 @@ function QoderAccountsPanel({
         });
         rememberCredits(view.accounts);
         invalidateEnrichmentFreshness();
+        /* 勾选批量只覆盖部分账号，summary 不是整区的 ⇒ 作废积分页共用的整区视图缓存。 */
+        invalidateQoderCreditsView(scope);
         const failed = ids.filter((uid) => !view.accounts.some((row) => row.uid === uid && row.ok));
         if (!aliveRef.current) return;
         if (failed.length > 0) {
@@ -1089,6 +1129,8 @@ function QoderAccountsPanel({
       if (creditsResult.status === "fulfilled") {
         setCredits(Object.fromEntries(creditsResult.value.accounts.map((row) => [row.uid, row])));
         rememberCredits(creditsResult.value.accounts);
+        /* 整区视图，与积分页共用同一份缓存：写回后 15 分钟内进积分页不再二次打上游。 */
+        writeQoderCreditsView(scope, creditsResult.value);
       }
       /* 只合并仍属当前写入代次的条目：期间签到成功 / 手动刷新的账号以新写入为准。 */
       const freshCheckin =
@@ -1103,6 +1145,14 @@ function QoderAccountsPanel({
       }
       if (creditsResult.status === "fulfilled" || checkinTask.status === "fulfilled") {
         invalidateEnrichmentFreshness();
+      }
+      if (creditsResult.status === "fulfilled") {
+        /* 整区额度已在上面写进共享视图缓存；同时推进账号页控制器快照，
+           下次进入账号页首屏即新值（不会先用控制器旧快照占位）。 */
+        primeQoderCreditsFor(
+          scope,
+          Object.fromEntries(creditsResult.value.accounts.map((row) => [row.uid, row])),
+        );
       }
       const failed =
         Number(creditsResult.status === "rejected") +
@@ -1180,6 +1230,8 @@ function QoderAccountsPanel({
       if (Object.keys(rows).length > 0) {
         setCredits((prev) => ({ ...prev, ...rows }));
         rememberCredits(view.accounts);
+        /* 单账号补取不是整区视图 ⇒ 作废积分页共用的整区视图缓存。 */
+        invalidateQoderCreditsView(scope);
       }
     } catch {
       /* 聚合失败不打扰：逐包合计已可用于展示（见 `creditForDisplay`）。 */

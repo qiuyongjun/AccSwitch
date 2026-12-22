@@ -2466,12 +2466,12 @@ B="file:///D:/_03_WorkBuddy/workbuddy-switch/docs/prototype/index.html"
 
 **文件**：新增 `src/lib/qoder-account-data.ts`、`use-qoder-account-data.ts`、`scripts/behavior-test/qoder-account-data.test.mjs`；迁移 Qoder 账号页的 `enrichmentCache / enrichmentFetchedAt / loadEnrichment / rememberCredits / invalidateEnrichmentFreshness`。
 
-**边界**：控制模块管理按 scope 的补充快照、30 秒新鲜窗口和三路读取；hook 管订阅及 React 生命周期。保留既有签到、切换和详情模型，签到结果通过明确回调传递，避免循环依赖。页面保留列表筛选、动作、提示和界面装配。
+**边界**：控制模块管理按 scope 的补充快照、额度统一 15 分钟 / 签到 30 秒两条新鲜窗口和三路读取；hook 管订阅及 React 生命周期。保留既有签到、切换和详情模型，签到结果通过明确回调传递，避免循环依赖。页面保留列表筛选、动作、提示和界面装配。
 
 **验收**：
 
 - 首次仍并行读取额度、签到、程序位，本地程序位不等待慢额度。
-- 单路失败保留该路旧值；额度和签到均成功才更新新鲜时间。
+- 单路失败保留该路旧值；额度与签到各自成功时推进自己的新鲜时间（额度统一 15 分钟 / 签到 30 秒）。
 - force 绕过窗口、区域缓存隔离、旧响应不覆盖当前结果。
 - 冷启动、返回页面、切区、切换后刷新和详情内容保持一致；依赖单向。
 - 使用 E08 同一数据集复测，出现明显退化时先定位原因。

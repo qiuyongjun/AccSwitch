@@ -41,6 +41,12 @@ suite.scenario("Qoder 账号与来源键与改造前逐字一致", async () => {
     "注意是 local-sources（连字符），不是 localSources",
   );
   assert.equal(keys.qoder.localSources("qoder-global"), "qoder:local-sources:qoder-global");
+  assert.equal(
+    keys.qoder.usageCredits("qoder-cn"),
+    "qoder:usage-credits:qoder-cn",
+    "账号页与积分页共用这把整区额度视图键（改动等于让两侧缓存静默分裂）",
+  );
+  assert.equal(keys.qoder.usageCredits("qoder-global"), "qoder:usage-credits:qoder-global");
 });
 
 suite.scenario("两平台 × 两区域的键两两不碰撞", async () => {
@@ -52,6 +58,8 @@ suite.scenario("两平台 × 两区域的键两两不碰撞", async () => {
     keys.qoder.accounts("qoder-global"),
     keys.qoder.localSources("qoder-cn"),
     keys.qoder.localSources("qoder-global"),
+    keys.qoder.usageCredits("qoder-cn"),
+    keys.qoder.usageCredits("qoder-global"),
   ];
 
   assert.equal(new Set(all).size, all.length, `键发生碰撞：${all.join(", ")}`);

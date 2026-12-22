@@ -33,6 +33,9 @@ export type QoderAccountsKey = `qoder:accounts:${Scope}`;
 /** Qoder 本地来源探测快照键（按作用域隔离）。 */
 export type QoderLocalSourcesKey = `qoder:local-sources:${Scope}`;
 
+/** Qoder 整区额度视图快照键（按作用域隔离；账号页与积分页共用同一份）。 */
+export type QoderUsageCreditsKey = `qoder:usage-credits:${Scope}`;
+
 export const resourceKeys = {
   trae: {
     /** `trae:account-list:cn` / `trae:account-list:global` */
@@ -54,6 +57,15 @@ export const resourceKeys = {
     /** `qoder:local-sources:qoder-cn` / `qoder:local-sources:qoder-global` */
     localSources(scope: Scope): QoderLocalSourcesKey {
       return `qoder:local-sources:${scope}`;
+    },
+    /**
+     * `qoder:usage-credits:qoder-cn` / `qoder:usage-credits:qoder-global`
+     *
+     * 账号页与积分页取的是**同一条 `qoder_credits`（整区）**，共用这一把键：
+     * 谁先取到谁写回，另一页在统一 TTL 内直接复用（见 `qoder-credits-cache.ts`）。
+     */
+    usageCredits(scope: Scope): QoderUsageCreditsKey {
+      return `qoder:usage-credits:${scope}`;
     },
   },
 } as const;

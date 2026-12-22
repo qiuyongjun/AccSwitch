@@ -1,11 +1,13 @@
 # 接口约定：Trae / Qoder 的「按账号 · 今日」只读重取
 
 **日期**：2026-10-18（最后更新 2026-11-25：Qoder 卡片只留汇总，逐包明细与到期仅详情抽屉；
+2026-12-22：§12.6 统一三平台积分新鲜度契约（Qoder 额度窗口 / 积分页 TTL、取消积分页轮询）；
 2026-11-11：补 §12.9 冷启动 / 切换账号页耗时整改）
 **提出方**：账号页（`AccountsPage` / `TraeAccountsPage` / `QoderAccountsPage`）
 **状态**：**已实现**（2026-10-18；`get_trae_account_token_today` / `get_trae_checkin_status_map` /
 `qoder_checkin_status_map` 三条命令 + 两端接线 + 抽屉指标块）。§12 为 2026-11-10 追加的
-WorkBuddy 前端策略补充，已落地；§12.9 为 2026-11-11 的冷启动 / 切换账号页耗时整改，已落地。
+WorkBuddy 前端策略补充，已落地；§12.6 于 2026-12-22 统一为三平台契约，已落地；
+§12.9 为 2026-11-11 的冷启动 / 切换账号页耗时整改，已落地。
 **影响面**：卡片「更多」菜单与详情抽屉指标块的刷新项（此前两平台各只有「积分 / 凭据状态」）
 
 > **实现期对本文的两处修订**（实现与初稿不一致的地方，以本文为准）：
@@ -395,16 +397,46 @@ Qoder 卡片菜单的「刷新积分」与页头「一键刷新」都走现有 `
   写回仍是每个结果一次短暂写锁；`refresh_pool_and_refresh_with_agree` 与
   「不持锁跨 fetch」两条护栏继续生效。
 
-### 12.6 界面积分自动刷新：取消 30 分钟定时器，改 TTL 触发
+### 12.6 界面积分自动刷新：取消 30 分钟定时器，改 TTL 触发（2026-12-22 统一三平台契约）
 
 - **不再**在 App 层常驻 30 分钟静默刷新（它会在任何页面、任何时间打一轮上游，用户看不见）。
-- `useCreditAutoRefresh` 只在以下时机检查：
+- **三平台统一契约**（阈值唯一出处：`src/lib/credit-freshness.ts` 的
+  `CREDIT_FRESHNESS_TTL_MS = 15 分钟`）：
+  1. **切页 / 进入页面不做全量上游积分刷新**：先渲染内存 / 本地快照，只补「从未取到 /
+     上次失败（60 秒重试窗口）」的条目（`ensureCredits` 语义）；
+  2. **自动全量刷新只有一个入口**：进入账号页且距上次全量刷新 ≥ 15 分钟或从未刷新
+     ⇒ 只刷新**当前可见区域**；窗口不可见不刷；过程必须可见（页头「正在同步…」）；
+  3. **积分 / 统计页只读缓存 + 手动同步上游**，不自动轮询。
+- **WorkBuddy**：`useCreditAutoRefresh` 在以下时机检查：
   1. 进入 WorkBuddy 账号页（含区域切换）；
   2. 窗口重新可见（`visibilitychange` / Tauri `main-window-visible`）；
   3. 窗口重新获得焦点。
-- 判定口径：只处理**当前可见区域**（与 `useScope` 同一套优先级）；
-  `creditFullRefreshedAt` 距今 ≥ **15 分钟**或从未全量刷新 ⇒ `refreshCredits(force)`；
-  否则 `ensureCredits`（只补从未取到 / 上次失败的条目）。
+  判定口径：只处理**当前可见区域**（与 `useScope` 同一套优先级）；
+  `creditFullRefreshedAt` 距今 ≥ `CREDIT_FRESHNESS_TTL_MS`（15 分钟）或从未全量刷新
+  ⇒ `refreshCredits(force)`；否则 `ensureCredits`（只补从未取到 / 上次失败的条目）。
+- **Qoder**（原 30 秒额度窗口 / 60 秒积分页缓存 / 10 分钟定时轮询已取消）：
+  - 账号页补充数据控制器把新鲜窗口拆成两条：**额度**用统一的 `CREDIT_FRESHNESS_TTL_MS`
+    （`creditsFetchedAt`，仅成功时推进；失败不缓存），**签到状态**保留 30 秒短窗口
+    （`checkinFetchedAt`）。任一通道窗口命中只跳过该通道；签到窗口命中仍要
+    `onCheckinWindowHit` 标记「已尝试」（首屏签到补取契约不变，见 §13）。
+    缺失时间戳一律视为过期（`invalidate` 清掉后不会被 `now - 0 < TTL` 误判为新鲜）。
+  - 账号页的 TTL 判定时机：挂载 / 切换作用域，以及窗口重新可见 / 获得焦点
+    （10 秒节流，与 `useVisibleRevalidate` 同档）—— 与 WorkBuddy 账号页的触发面一致。
+  - 账号页与积分页共用**同一份整区额度视图缓存**（`src/lib/qoder-credits-cache.ts`，
+    键 `qoder:usage-credits:<scope>`，经 `stores/resources` 的 `put` / `invalidate`）：
+    整区取数（账号页控制器 loader / 积分页 loader）成功后写回；账号页非强制额度取数
+    在 TTL 内直接复用（`force` 透传，强制回读仍打上游）；账号页单账号 / 勾选批量 /
+    单账号补取成功后作废整区缓存（局部行不冒充整区 summary），一键刷新写回整区视图。
+    反向同步：积分页取到整区视图后调用 `primeQoderCreditsFor` 回填账号页控制器快照与
+    额度时间戳（账号页一键刷新同样回填）—— 否则账号页会按自己更早的 `creditsFetchedAt`
+    判定「还新鲜」，15 分钟内继续显示上一轮旧读数。
+  - 积分页会话缓存 TTL 改为 `CREDIT_FRESHNESS_TTL_MS`；删除 10 分钟
+    `useAutoRefreshWhenVisible` 轮询与「每 N 分钟自动刷新」文案，上游刷新只走页头
+    「同步上游积分」按钮（force）。仅它使用的 `use-auto-refresh.ts` 一并删除。
+- **Trae**：不新增前端自动刷新 —— 后端积分循环（`TaskKind::CreditsRefresh`，30 分钟一轮、
+  启动即刷一次）刷新 `TraeMerged` / `GlobalTraeMerged` 并写本地积分快照；账号页 / 积分页
+  只读本地快照（`get_trae_credits`），不在切页时请求上游。上游刷新仍由手动「刷新积分 /
+  同步上游积分」/ 批量 / 一键刷新触发。
 - **强制刷新一律可见**（2026-11-12）：`refreshCredits` 不再提供 `silent` 选项。
   静默刷新在卡片上不留任何痕迹，用户会以为没刷新、再点一次「一键刷新」——白打一轮上游。
   代价（加载态出现）由 §12.1 的「有读数不顶掉内容、刷新中只在下方补一行小字」兜住：
@@ -426,7 +458,9 @@ Qoder 卡片菜单的「刷新积分」与页头「一键刷新」都走现有 `
   见 §11：抽屉的按需补取要等这一拍落地。若用「缓存里有条目」代替它，
   缓存快照恰好缺某账号的签到行时，抽屉会立刻补发 `qoder_checkin_status_map([uid])`，
   与在途的区域快照并发多打一轮上游。
-- 缓存快照是**同一时刻**的三份数据（`loadEnrichment` 批内写入），不要单独替换其中一份。
+- 缓存快照仍由控制器按通道合并写入：2026-12-22 起额度与签到各有独立新鲜窗口，某一路重取
+  只替换该路（失败保留旧值），不再要求「三路必须同一时刻」；占位与 `checkinLoaded` 契约不受影响。
+  `primeQoderCreditsFor` 只替换 `credits` + 推进 `creditsFetchedAt`，不动签到 / 程序位与它们的窗口。
 
 > 复审记录：本项曾在 2026-11-10 首版实现里被改坏（`useState(() => cachedEnrichment !== undefined)`），
 > 同轮整改已恢复为 `useState(false)`，并由 `check-scope-registry` 加断言钉住。

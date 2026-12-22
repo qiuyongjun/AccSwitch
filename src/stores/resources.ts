@@ -130,6 +130,21 @@ interface ResourceState {
     opts?: ResourceLoadOptions,
   ) => Promise<ResourceLoadResult>;
   /**
+   * 写入一份**由其他页面 / 同源请求顺带拿到**的最新成功快照（例：Qoder 账号页的
+   * 整区额度视图，积分页共用同一把键）。
+   *
+   * 与 [`patch`] 的区别：`put` 代表一次更新的校验结果 —— 刷新 `at`、清掉旧错误、
+   * 递增序号让更早的在飞请求作废（避免它晚到后把新值盖回旧值）。
+   */
+  put: (key: string, value: unknown) => void;
+  /**
+   * 作废某键的快照（连同在飞请求）：下一次读取必须重新取数。
+   *
+   * 用于「部分刷新拿到的不是整区视图」这类不能直接回写的场景 —— 留着旧整区快照
+   * 会让另一个页面继续展示刷新前的数据。
+   */
+  invalidate: (key: string) => void;
+  /**
    * 就地改写快照值（乐观更新）。刻意不动 `at`：它表达的是「上次校验时刻」。
    *
    * `updater` 返回 `undefined` 表示「当前没有可改的值，不改动」——
@@ -206,6 +221,32 @@ export const useResourceStore = create<ResourceState>((set, get) => ({
 
     inFlight.set(key, run);
     return run;
+  },
+
+  put(key, value) {
+    /* 新快照 = 更新的一次写入：递增序号并摘掉在飞表，
+       更早发出的请求晚到时会被 `isStale()` 判为已取代，不会把新值盖回旧值。 */
+    const mySeq = (seqOf.get(key) ?? 0) + 1;
+    seqOf.set(key, mySeq);
+    inFlight.delete(key);
+    set((s) => ({
+      entries: pruneOldest({
+        ...s.entries,
+        [key]: { value, error: null, pending: false, at: Date.now() },
+      }),
+    }));
+  },
+
+  invalidate(key) {
+    /* 删序号让旧的在飞请求在 `isStale()` 处被判过期；删在飞表使下一次读取必须重新发请求。 */
+    seqOf.delete(key);
+    inFlight.delete(key);
+    set((s) => {
+      if (!(key in s.entries)) return s;
+      const next = { ...s.entries };
+      delete next[key];
+      return { entries: next };
+    });
   },
 
   patch(key, updater) {

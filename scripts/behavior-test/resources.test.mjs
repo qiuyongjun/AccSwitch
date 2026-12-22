@@ -165,4 +165,60 @@ suite.scenario("patch 只改值，不改校验时刻；undefined 不改动", asy
   );
 });
 
+suite.scenario("put 写入共享快照并让更早的在飞请求作废", async () => {
+  const store = await freshStore();
+  const slow = deferred();
+  const older = store.getState().load("scope:p", () => slow.promise, { force: true });
+
+  store.getState().put("scope:p", { accounts: ["fresh"] });
+  const entry = store.getState().entries["scope:p"];
+  assert.deepEqual(entry.value, { accounts: ["fresh"] }, "put 必须写入传入的快照");
+  assert.equal(entry.pending, false, "put 写入的是已完成快照，不得停在 pending");
+  assert.equal(entry.error, null, "put 成功后旧错误必须清掉");
+  assert.ok(Date.now() - entry.at < 1000, "put 必须刷新校验时刻（freshMs 判据）");
+
+  slow.resolve({ accounts: ["stale"] });
+  const olderResult = await older;
+  assert.equal(olderResult.superseded, true, "put 之后更早的在飞请求应被取代");
+  assert.equal(olderResult.ok, false, "被取代的旧请求不得回报成功");
+  assert.deepEqual(
+    store.getState().entries["scope:p"].value,
+    { accounts: ["fresh"] },
+    "晚到的旧响应不得覆盖 put 的新快照",
+  );
+  assert.equal(store.getState().entries["scope:p"].pending, false);
+});
+
+suite.scenario("invalidate 作废快照：window 内也重新取数，在飞旧请求不落盘", async () => {
+  const store = await freshStore();
+  let calls = 0;
+  const loader = async () => {
+    calls += 1;
+    return { v: calls };
+  };
+
+  await store.getState().load("scope:i", loader, { freshMs: 60_000 });
+  await store.getState().load("scope:i", loader, { freshMs: 60_000 });
+  assert.equal(calls, 1, "基线：窗口内已有值时不发请求");
+
+  store.getState().invalidate("scope:i");
+  assert.equal(store.getState().entries["scope:i"], undefined, "invalidate 必须删掉条目");
+
+  await store.getState().load("scope:i", loader, { freshMs: 60_000 });
+  assert.equal(calls, 2, "invalidate 后即使仍在 freshMs 窗口内也必须重新取数");
+  assert.deepEqual(store.getState().entries["scope:i"].value, { v: 2 });
+
+  const slow = deferred();
+  const pending = store.getState().load("scope:i", () => slow.promise, { force: true });
+  store.getState().invalidate("scope:i");
+  slow.resolve({ v: 3 });
+  const result = await pending;
+  assert.equal(result.superseded, true, "作废时在飞的旧请求应被取代");
+  assert.equal(
+    store.getState().entries["scope:i"],
+    undefined,
+    "作废后旧请求不得把条目又写回来",
+  );
+});
+
 export default suite;

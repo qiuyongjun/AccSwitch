@@ -777,10 +777,6 @@ export const en = {
   "shared.srv.oauthTitle": "Browser authorization",
   "shared.srv.oauthDesc": "Generates a link and QR code; authorize on any device, the server collects the result",
 
-  // ---- Credit views (auto-refresh cadence / last refresh) ----
-  "shared.credit.autoEvery": "Auto-refreshes every {n} min",
-  "shared.credit.lastRefresh": "Last refreshed {time}",
-
   // ---- Page-head "background sync" indicator (components/sync-indicator.tsx, all platforms) ----
   "shared.sync.syncing": "Syncing…",
   "shared.sync.done": "Up to date",

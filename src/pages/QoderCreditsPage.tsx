@@ -33,29 +33,26 @@ import { ChartFrame } from "@/components/usage/chart-frame";
 import { StatTiles, type StatTile } from "@/components/usage/stat-tiles";
 import * as api from "@/lib/api";
 import { formatCredits } from "@/components/usage/format";
+import { CREDIT_FRESHNESS_TTL_MS } from "@/lib/credit-freshness";
 import { displayText } from "@/lib/display-text";
 import { formatDate } from "@/lib/format";
-import { useAutoRefreshWhenVisible, CREDIT_REFRESH_INTERVAL_MS } from "@/lib/use-auto-refresh";
+import { primeQoderCreditsFor } from "@/lib/qoder-account-data";
 import { useT } from "@/lib/i18n";
 import { platformOfPath } from "@/lib/platforms/registry";
+import { resourceKeys } from "@/lib/resource-keys";
 import { scopeOf } from "@/lib/scope";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useScope } from "@/lib/use-scope";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { useCachedResource } from "@/lib/use-cached-resource";
 
-/** 文案里的「每 N 分钟」从间隔常量推导（与账号卡、WB / Trae 积分页同一个来源）。 */
-const REFRESH_INTERVAL_MINUTES = Math.round(CREDIT_REFRESH_INTERVAL_MS / 60_000);
-
 /**
  * 会话级缓存：切 Tab / 切区域回来先渲染快照。
  *
- * TTL = 1 分钟：余额是「此刻」的事实，缓存太久会让用户读到过时数字；
- * 但切一次 Tab 就打一轮上游（逐账号 401/超时都可能发生）显然更糟。
+ * TTL 取三平台统一的积分新鲜度窗口 `CREDIT_FRESHNESS_TTL_MS`（15 分钟）：
+ * 窗口内直接复用、不打上游；超过窗口才在后台重取；手动「同步上游积分」走 force。
+ * 不再按固定分钟定时轮询 —— 积分页的统一契约是「缓存 + 手动同步」。
  */
-const CREDITS_CACHE_TTL_MS = 60_000;
-
-/** 余额只按区域缓存，手动查询绕过短期缓存。 */
 export default function QoderCreditsPage() {
   const t = useT();
   const navigate = useNavigate();
@@ -64,18 +61,28 @@ export default function QoderCreditsPage() {
   const [region] = useScope(product);
   const scope = scopeOf(product, region);
 
-  const { data: snapshot, error, pending, refresh, revalidate } = useCachedResource<{
+  /* 与账号页共用同一把键（`qoder-credits-cache.ts`）：谁先取到整区视图谁写回，
+     TTL 内另一页直接复用，不再各打一轮上游。 */
+  const { data: snapshot, error, pending, refresh } = useCachedResource<{
     data: api.QoderCreditsView;
     at: number;
   }>(
-    `qoder:usage-credits:${scope}`,
-    async () => ({ data: await api.qoderCredits(scope), at: Date.now() }),
-    { freshMs: CREDITS_CACHE_TTL_MS },
+    resourceKeys.qoder.usageCredits(scope),
+    async () => {
+      const view = await api.qoderCredits(scope);
+      /* 积分页刚取到整区视图：同时推进账号页控制器的额度快照 / 时间戳，
+         否则 15 分钟窗口内进账号页会按自己更早那一轮判定「还新鲜」而不更新。 */
+      primeQoderCreditsFor(
+        scope,
+        Object.fromEntries(view.accounts.map((row) => [row.uid, row])),
+      );
+      return { data: view, at: Date.now() };
+    },
+    { freshMs: CREDIT_FRESHNESS_TTL_MS },
   );
   const data = snapshot?.data;
   const lastRefreshAt = snapshot?.at ?? 0;
   const { busy, run } = useRefreshAction();
-  useAutoRefreshWhenVisible(lastRefreshAt, revalidate);
   const refreshButton = (
     <Button
       size="sm"
@@ -178,7 +185,6 @@ export default function QoderCreditsPage() {
     <div className="flex min-w-0 flex-col gap-4">
       {errorBanner}
       <div className="flex min-w-0 flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
-        <span>{t("shared.credit.autoEvery", { n: REFRESH_INTERVAL_MINUTES })}</span>
         {lastRefreshAt > 0 && (
           <span className="tabular-nums">
             {t("wbStats.usage.refresh.updatedAt", { time: formatDate(lastRefreshAt) })}

@@ -25,6 +25,7 @@ import type { Dispatch, SetStateAction } from "react";
 
 import * as api from "@/lib/api";
 import type { QoderCheckinRow, QoderCreditsRow, QoderProgramStatus } from "@/lib/api/qoder";
+import { fetchQoderCreditsView } from "@/lib/qoder-credits-cache";
 import type { Scope } from "@/lib/scope";
 import {
   createQoderAccountData,
@@ -36,7 +37,7 @@ export interface UseQoderAccountDataOptions {
   scope: Scope;
   /** 签到整批成功（读数交给签到模型）。 */
   onCheckin(rows: Record<string, QoderCheckinRow>, unavailable: boolean): void;
-  /** 签到失败或新鲜窗口命中时调用 —— 两者的「已尝试」语义相同。 */
+  /** 签到失败或签到通道新鲜窗口命中时调用 —— 两者的「已尝试」语义相同。 */
   onCheckinFailed(): void;
   /** 额度原始行（页面据此写跨重启展示缓存）。 */
   onCreditsLoaded(rows: readonly QoderCreditsRow[]): void;
@@ -47,7 +48,7 @@ export interface UseQoderAccountDataResult {
   programs: QoderProgramStatus[] | null;
   /** 三路是否在飞（页头「正在同步」判据之一）。 */
   loading: boolean;
-  /** 读一次三路；`force` 绕过 30s 新鲜窗口。 */
+  /** 读一次三路；`force` 绕过新鲜窗口（额度统一 TTL 15 分钟 / 签到 30 秒）。 */
   load: (options?: { force?: boolean }) => Promise<void>;
   /** 作废新鲜窗口（手动刷新写入新读数后调用）。 */
   invalidate: () => void;
@@ -84,7 +85,9 @@ export function useQoderAccountData({
       controllerRef.current = createQoderAccountData({
         loaders: {
           loadPrograms: (target) => api.qoderProgramStatus(target),
-          loadCredits: (target) => api.qoderCredits(target),
+          /* 整区额度走账号页 ↔ 积分页共用的视图缓存：TTL 内另一页刚取过就直接复用，
+             `force` 透传保证强制回读仍打上游。 */
+          loadCredits: (target, options) => fetchQoderCreditsView(target, options),
           loadCheckin: (target) => api.qoderCheckinStatus(target),
         },
         callbacks: {
@@ -93,8 +96,8 @@ export function useQoderAccountData({
           onCreditsLoaded: (rows) => callbacksRef.current.onCreditsLoaded(rows),
           onCheckin: (rows, unavailable) => callbacksRef.current.onCheckin(rows, unavailable),
           onCheckinFailed: () => callbacksRef.current.onCheckinFailed(),
-          // 新鲜窗口命中：本轮没发请求，但「已尝试」的契约同样成立。
-          onFreshSkipped: () => callbacksRef.current.onCheckinFailed(),
+          // 签到通道窗口命中：本轮未重取签到，但「已尝试」的契约同样成立。
+          onCheckinWindowHit: () => callbacksRef.current.onCheckinFailed(),
           onLoadingChange: setLoading,
         },
       });
